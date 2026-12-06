@@ -190,10 +190,9 @@ fn start_core() -> bool {
 /// the last crash if there was one (`platform::crash`).
 fn log_start() {
     defmt::info!(
-        "{} {}.{}: start {}, build {=[u8]:a}, reset cause: {}",
+        "{=str} {=str}: start {}, build {=[u8]:a}, reset cause: {}",
         openseplos::FW_NAME,
-        openseplos::FW_VERSION[0],
-        openseplos::FW_VERSION[1],
+        openseplos::FW_VERSION_STR,
         openseplos::platform::debug_log::with_ring(|r| r.boots()),
         openseplos::platform::debug_log::build_id(),
         openseplos::platform::boot::reset_cause()

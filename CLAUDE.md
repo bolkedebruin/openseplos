@@ -2,7 +2,8 @@
 
 **OpenSeplos**: a Rust (no_std, Embassy) reimplementation of the Seplos 48200
 BMS firmware **V1.43l**, reverse-engineered from the original C binary with
-Ghidra (`FW_NAME` / `FW_VERSION` in `src/lib.rs`; reported version 2.0). The
+Ghidra (`FW_NAME` / `FW_VERSION_STR` in `src/lib.rs`; the version is the
+`openseplos` package version in `Cargo.toml`, 2.0.0: see "Releases" in `README.md`). The
 development pack ran C V1.5D before it; where V1.5D differs and matters, the code
 follows V1.5D and says so.
 The primary goal is **behavioral parity with the C firmware**. Improvements

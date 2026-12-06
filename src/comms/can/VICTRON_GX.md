@@ -123,10 +123,10 @@ A change from 0x359 or 0x35A is published only after the same value arrives in 3
 | Frame | C V1.43l/V1.5D | OpenSeplos | GX path |
 |---|---|---|---|
 | 0x35E | "Victron " (the inverter brand, C's brand table) | "Seplos" (the BMS maker) | /Manufacturer |
-| 0x35F bytes 2-3 | 00 01 | `FW_VERSION` 02 00 | /FirmwareVersion (v2.00) |
+| 0x35F bytes 2-3 | 00 01 | `FW_VERSION` 02 00 (major, minor of the Cargo version; no room for the patch) | /FirmwareVersion (v2.00) |
 | 0x35F bytes 4-5 | the rated capacity (as 0x379) | the remaining capacity, whole Ah (runtime+0x04, rounded; a bank: its online capacity at the bank's SOC). The GX shows installed / available as 290 / e.g. 217 Ah instead of 290 / 290. /Capacity drives no GX logic here (only the Pylontech quirk's CCL floor reads it) | /Capacity ("Available capacity") |
 | 0x380/0x381 | not sent | serial without its two version characters, e.g. "SP05B2401010042", NUL padded | /Serial |
-| 0x383/0x384 | not sent | "OpenSeplos v2.00" (`FW_NAME`, `FW_VERSION`; the Firmware version field is numeric) | /ConnectionInformation |
+| 0x383/0x384 | not sent | "OpenSeplos 2.0.0" (`FW_NAME`, `FW_VERSION_STR`: the full Cargo version; 16 characters, so no "v"; a version too long for the name, e.g. a pre-release, goes alone, cut at 16, NUL-padded. The Firmware version field is numeric) | /ConnectionInformation |
 | 0x35A | one alarm and eight warnings (see [Alarms](#alarms)) | every item at both levels: alarm = BMS protection or failure, warning = BMS alarm (see [Alarms](#alarms)) | /Alarms/* |
 | 0x351 | C limits (57.6 V) | DVCC (`VICTRON_CVL.md`) | /Info/* |
 

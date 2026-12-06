@@ -6,15 +6,61 @@
 /// cycles, so they go through [`cycles_us`].
 pub const SYSCLK_HZ: u32 = 48_000_000;
 
-/// This firmware's version, major and minor, reported where C reports its
-/// own: the GX's FirmwareVersion (0x35F bytes 2-3, C sends 0x0001) and the
-/// first two characters of the serial in Modbus 0x1700 (C V1.5D writes its
-/// "15" there at every start, 0x08014C7E). 2.0: the first Rust release on
-/// the development pack. The exact build is in the log header (Modbus 0x8000).
-pub const FW_VERSION: [u8; 2] = [2, 0];
+/// This firmware's version, as Cargo has it: the `openseplos` package
+/// version in `Cargo.toml`, the one source of truth (a release tag
+/// `vX.Y.Z` must equal it, `.github/workflows/release.yml`). 2.0.0: the
+/// first public release.
+///
+/// Where it goes: the boot log line and the Victron connection
+/// information (0x383/0x384, `comms::can::victron::CONNECTION_INFO`) carry
+/// this string; Modbus FC04 0xA00C-0xA00F ([`fw_version_words`]) the
+/// numbers; the GX's FirmwareVersion (0x35F) and the serial's first two
+/// characters (Modbus 0x1700) only [`FW_VERSION`]. The exact build is the
+/// build id in the log header (Modbus 0x8000, `build.rs`).
+pub const FW_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+
+/// Major and minor version, reported where C reports its own: the GX's
+/// FirmwareVersion (0x35F bytes 2-3, C sends 0x0001) and the first two
+/// characters of the serial in Modbus 0x1700 (C V1.5D writes its "15"
+/// there at every start, 0x08014C7E). Both have room for major and minor
+/// only, one digit each in 0x1700 (`config::secondary::SERIAL_PREFIX`
+/// fails the build past 9.9).
+pub const FW_VERSION: [u8; 2] = [
+    parse_version_part(env!("CARGO_PKG_VERSION_MAJOR")),
+    parse_version_part(env!("CARGO_PKG_VERSION_MINOR")),
+];
+
+/// The patch version (Modbus 0xA00E).
+pub const FW_VERSION_PATCH: u8 = parse_version_part(env!("CARGO_PKG_VERSION_PATCH"));
+
+/// A pre-release (`2.1.0-rc.1`): Cargo's pre-release part is not empty.
+/// Modbus 0xA00F bit 0; the full text is in [`FW_VERSION_STR`].
+pub const FW_PRERELEASE: bool = !env!("CARGO_PKG_VERSION_PRE").is_empty();
+
+/// One decimal part of the Cargo version, at compile time: digits only,
+/// at most 255. Anything else fails the build.
+pub const fn parse_version_part(s: &str) -> u8 {
+    let b = s.as_bytes();
+    assert!(!b.is_empty(), "empty version part");
+    let mut v: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        assert!(b[i].is_ascii_digit(), "version part is not a number");
+        v = v * 10 + (b[i] - b'0') as u32;
+        assert!(v <= 255, "version part above 255");
+        i += 1;
+    }
+    v as u8
+}
+
+/// Modbus FC04 0xA00C-0xA00F: major, minor, patch, flags (bit 0
+/// pre-release). `src/comms/modbus/REGISTERS.md`.
+pub const fn fw_version_words() -> [u16; 4] {
+    [FW_VERSION[0] as u16, FW_VERSION[1] as u16, FW_VERSION_PATCH as u16, FW_PRERELEASE as u16]
+}
 
 /// The firmware's name: OpenSeplos (boot log, Home Assistant, docs; on the
-/// GX "OpenSeplos v2.00" as Connection information, CAN 0x383/0x384,
+/// GX "OpenSeplos 2.0.0" as Connection information, CAN 0x383/0x384,
 /// `comms::can::victron::CONNECTION_INFO`).
 pub const FW_NAME: &str = "OpenSeplos";
 
@@ -47,3 +93,39 @@ pub mod bank;
 pub mod bms_task;
 #[cfg(feature = "hal")]
 pub mod one_ms_task;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use std::format;
+
+    #[test]
+    fn parse_version_part_reads_decimal() {
+        assert_eq!(parse_version_part("0"), 0);
+        assert_eq!(parse_version_part("2"), 2);
+        assert_eq!(parse_version_part("10"), 10);
+        assert_eq!(parse_version_part("255"), 255);
+    }
+
+    #[test]
+    #[should_panic]
+    fn parse_version_part_refuses_256() {
+        parse_version_part("256");
+    }
+
+    #[test]
+    #[should_panic]
+    fn parse_version_part_refuses_text() {
+        parse_version_part("1a");
+    }
+
+    /// The numbers are the string's: one source (Cargo.toml).
+    #[test]
+    fn version_matches_cargo() {
+        let [major, minor] = FW_VERSION;
+        let core = format!("{major}.{minor}.{FW_VERSION_PATCH}");
+        assert!(FW_VERSION_STR == core || FW_VERSION_STR.starts_with(&format!("{core}-")), "{FW_VERSION_STR}");
+        assert_eq!(FW_PRERELEASE, FW_VERSION_STR.contains('-'));
+        assert_eq!(fw_version_words(), [major as u16, minor as u16, FW_VERSION_PATCH as u16, FW_PRERELEASE as u16]);
+    }
+}

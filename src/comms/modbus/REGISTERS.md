@@ -175,7 +175,7 @@ exception 02 (C V1.43l 0x08012512..0x08012994).
 
 | Register | Description | Notes |
 |----------|-------------|-------|
-| 0x1700 | Product identity (calibration page +0x28) | Raw byte order, 0x33 words max (`offset + count > 0x33`: exception 02). C 0x0801299A: the page 0x0803F000 is saved after every write, also after exception 02. The serial's first two characters (+0x50) are the firmware version: C puts its "15" back at every start and after config writes (0x080144FE), Rust its own `FW_VERSION`. |
+| 0x1700 | Product identity (calibration page +0x28) | Raw byte order, 0x33 words max (`offset + count > 0x33`: exception 02). C 0x0801299A: the page 0x0803F000 is saved after every write, also after exception 02. The serial's first two characters (+0x50) are the firmware version: C puts its "15" back at every start and after config writes (0x080144FE), Rust its own `FW_VERSION`, major and minor as one digit each ("20" for 2.0.x; the full version is at FC04 0xA00C). |
 
 ### PCS Protocol (0x1800)
 
@@ -338,7 +338,7 @@ number and CRC-32: the map in `src/storage/history.rs`), reader / writer
 | 0xA009 | R/W | what replaces the backstop on the raw voltage (`src/charge/ccl.rs`; the backstop, `src/charge/derating.rs` `ChargeCurve`: a C-rate of the rated capacity by the room below DVCC's cell stop, 1C from 100 mV below it down, 0.3C at 50 mV, 0.1C at 10 mV, 0 at the stop): 0 auto (the default: the backstop on the cell voltage less I x R and the state-of-power limit, while the resistance is believed, else the backstop on the raw voltage), 1 off (the backstop on the raw voltage; C's curve there before 2026-12-06), 2 the compensated curve only, 3 the state-of-power limit only. In force at once; saved (`charge::ccl::Record`, EEPROM, history slot 8's and 11's tails; `osettings.py --ir-mode`) |
 | 0xA00A | R/W | the cold C-rate limit: 0 on (the default), 1 off. In force at once; saved with 0xA009 (`--cold-limit`) |
 | 0xA00B | W | write 1: forget the learned resistances (relative per cell, the average cell's per band, their spread, the baselines), e.g. after a busbar repair; logged; reads 0 (`--reset-resistance`) |
-| 0xA00C-0xA00F | R | 0 |
+| 0xA00C-0xA00F | R | the firmware's version (since 2.0.0; older builds read 0): major, minor, patch, flags (bit 0 a pre-release, e.g. 2.1.0-rc.1). The `openseplos` package version in `Cargo.toml` (`FW_VERSION_STR`, `src/lib.rs`); the exact build is the build id in the log header (FC04 0x8000). batlog reads 0xA000 x 16 to get it with the settings; `rust_log.py`, `osettings.py` and `install_openseplos.py` print it as "2.0.0 (build a2ccc70)" |
 | 0xA010-0xA029 | R | bank status, below (all 0 with bank mode off) |
 | 0xA02A-0xA02F | R | 0 |
 | 0xA030-0xA03C | R/W | the bank's system block, below (bank mode only) |
@@ -555,6 +555,10 @@ The ring (4 KB) and the record sit in RAM that neither the startup code
 nor the Seplos bootloader clears, so after a crash or a watchdog reset they
 show what happened. In safe mode (`src/platform/boot.rs`) only RS485-1 runs, and these
 registers, 0x1518 and 0x1519 still answer.
+
+The build id is the git commit (7 characters, "+" for a tree with changes,
+`build.rs`); the version it belongs to is at 0xA00C (the header has no
+spare word). The tools show both: "OpenSeplos 2.0.0 (build a2ccc70)".
 
 ## UART4 shared: the PC tools and a bank (Rust only)
 

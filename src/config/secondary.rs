@@ -122,8 +122,11 @@ pub fn from_page(words: &[u32; SECONDARY_CONFIG_WORDS]) -> [u8; SECONDARY_BYTES]
 
 /// The serial's first two characters (+0x50, Modbus 0x1700): the firmware
 /// version. C writes its own ("15" in V1.43l and V1.5D, from its defaults
-/// 0x0801E540 / 0x08020458 + 0x50); Rust writes [`crate::FW_VERSION`].
+/// 0x0801E540 / 0x08020458 + 0x50); Rust writes [`crate::FW_VERSION`],
+/// major and minor, one digit each: "20" for 2.0.x. A two-digit major or
+/// minor fails the build here (decide then what the two characters say).
 pub const SERIAL_PREFIX: [u8; 2] = [b'0' + crate::FW_VERSION[0], b'0' + crate::FW_VERSION[1]];
+const _: () = assert!(crate::FW_VERSION[0] < 10 && crate::FW_VERSION[1] < 10, "0x1700 has one digit each");
 
 /// C apply_config_changes (V1.43l 0x080144FE, V1.5D 0x08014C7E; at every
 /// start and after config writes): if serial bytes +0x50/+0x51 differ from
@@ -367,7 +370,10 @@ mod tests {
     fn serial_prefix_restored() {
         let mut blk = SECONDARY_DEFAULTS; // C's "15"
         assert!(fix_serial_prefix(&mut blk));
-        assert_eq!(&blk[0x50..0x52], b"20");
+        assert_eq!(blk[0x50..0x52], SERIAL_PREFIX);
+        // Major and minor as two digits: "20" for 2.0.x.
+        let [major, minor] = crate::FW_VERSION;
+        assert_eq!(std::str::from_utf8(&SERIAL_PREFIX).unwrap(), std::format!("{major}{minor}"));
         assert!(!fix_serial_prefix(&mut blk));
     }
 

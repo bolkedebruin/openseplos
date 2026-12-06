@@ -25,9 +25,9 @@
 //! | 10-13 | 0x374-0x377 | module of each extreme, "Pack-01#" (`frames.rs`) |
 //! | 14 | 0x378 | charged and discharged energy |
 //! | 15 | 0x379 | installed capacity (`frames.rs`) |
-//! | 16 | 0x383 | "OpenSeplos v2.00", first half (not in C); 0x360 instead while DVCC asks for a full charge |
+//! | 16 | 0x383 | "OpenSeplos 2.0.0" (name and Cargo version), first half (not in C); 0x360 instead while DVCC asks for a full charge |
 //! | 17, 18 | 0x380, 0x381 | serial number (not in C) |
-//! | 19 | 0x384 | "OpenSeplos v2.00", second half (not in C) |
+//! | 19 | 0x384 | "OpenSeplos 2.0.0", second half (not in C) |
 //!
 //! `task.rs` sends the frames. What the GX does with each frame, and every
 //! deliberate difference from C: `VICTRON_GX.md`.
@@ -68,31 +68,40 @@ pub mod id {
     pub const CONNECTION_INFO: u16 = 0x383;
 }
 
-/// 0x383/0x384: the firmware name and version, "OpenSeplos v2.00", for the
-/// GX's /ConnectionInformation (Battery > Details > "Connection
-/// information", shown only once a battery sends it; gui-v2
-/// PageBatteryDetails.qml). The GX's Firmware version field is numeric
-/// (0x35F, [`crate::FW_VERSION`], shown as v2.00) and has no room for the
-/// name. 16 characters: a two-digit major version would not fit (the
-/// build fails). Not sent by C.
-pub const CONNECTION_INFO: [u8; 16] = {
+/// 0x383/0x384: the firmware name and version, "OpenSeplos 2.0.0"
+/// ([`crate::FW_NAME`], [`crate::FW_VERSION_STR`]), for the GX's
+/// /ConnectionInformation (Battery > Details > "Connection information",
+/// shown only once a battery sends it; gui-v2 PageBatteryDetails.qml). The
+/// GX's Firmware version field is numeric (0x35F, [`crate::FW_VERSION`],
+/// major and minor only, shown as v2.00) and has no room for the name or
+/// the patch. Not sent by C. See [`connection_info`] for what happens when
+/// it does not fit the 16 characters.
+pub const CONNECTION_INFO: [u8; 16] = connection_info(crate::FW_NAME, crate::FW_VERSION_STR);
+
+/// The 16 characters of 0x383/0x384: "name version" when it fits
+/// ("OpenSeplos 2.0.0", exactly 16; no "v": "OpenSeplos v2.0.0" is 17),
+/// else the version alone (a pre-release, "2.1.0-rc.1"), cut at 16. The
+/// rest is NUL (Venus stops the string there, as for /Serial).
+pub const fn connection_info(name: &str, version: &str) -> [u8; 16] {
     let mut t = [0u8; 16];
-    let name = crate::FW_NAME.as_bytes();
+    let (n, v) = (name.as_bytes(), version.as_bytes());
+    let mut at = 0;
+    if n.len() + 1 + v.len() <= 16 {
+        while at < n.len() {
+            t[at] = n[at];
+            at += 1;
+        }
+        t[at] = b' ';
+        at += 1;
+    }
     let mut i = 0;
-    while i < name.len() {
-        t[i] = name[i];
+    while i < v.len() && at < 16 {
+        t[at] = v[i];
+        at += 1;
         i += 1;
     }
-    let [major, minor] = crate::FW_VERSION;
-    t[i] = b' ';
-    t[i + 1] = b'v';
-    t[i + 2] = b'0' + major;
-    t[i + 3] = b'.';
-    t[i + 4] = b'0' + minor / 10;
-    t[i + 5] = b'0' + minor % 10;
-    assert!(major < 10);
     t
-};
+}
 
 /// 0x35E: the GX shows it as /Manufacturer.
 ///
@@ -444,7 +453,13 @@ mod tests {
             })
             .unwrap();
             assert_eq!(f.id, *id, "slot {}", slot);
-            assert_eq!(f.data, hex(data), "slot {} id {:#x}", slot, id);
+            let mut want = hex(data);
+            if *id == 0x35F {
+                // The expected bytes are 2.0's; the version is Cargo's.
+                assert_eq!(want[2..4], [2, 0]);
+                want[2..4].copy_from_slice(&crate::FW_VERSION);
+            }
+            assert_eq!(f.data, want, "slot {} id {:#x}", slot, id);
         }
         // C sends nothing in slots 16-19; OpenSeplos its name and version
         // (16, 19) and the serial (17, 18).
@@ -456,9 +471,23 @@ mod tests {
 
     #[test]
     fn connection_info_frames() {
-        assert_eq!(&CONNECTION_INFO, b"OpenSeplos v2.00");
-        assert_eq!((build_connection_info_frame(0).id, &build_connection_info_frame(0).data), (0x383, b"OpenSepl"));
-        assert_eq!((build_connection_info_frame(1).id, &build_connection_info_frame(1).data), (0x384, b"os v2.00"));
+        assert_eq!(&connection_info("OpenSeplos", "2.0.0"), b"OpenSeplos 2.0.0");
+        assert_eq!(&connection_info("OpenSeplos", "2.1"), b"OpenSeplos 2.1\0\0");
+        // Does not fit with the name: the version alone, NUL after it.
+        assert_eq!(&connection_info("OpenSeplos", "2.1.0-rc.1"), b"2.1.0-rc.1\0\0\0\0\0\0");
+        assert_eq!(&connection_info("OpenSeplos", "12.34.56-alpha.7"), b"12.34.56-alpha.7");
+        assert_eq!(&connection_info("OpenSeplos", "12.34.56-alpha.78"), b"12.34.56-alpha.7");
+        // This build's: the Cargo version, after the name if it fits.
+        let s = std::format!("{} {}", crate::FW_NAME, crate::FW_VERSION_STR);
+        if s.len() <= 16 {
+            assert_eq!(&CONNECTION_INFO[..s.len()], s.as_bytes());
+            assert!(CONNECTION_INFO[s.len()..].iter().all(|&b| b == 0));
+        }
+        let mut both = [0u8; 16];
+        both[..8].copy_from_slice(&build_connection_info_frame(0).data);
+        both[8..].copy_from_slice(&build_connection_info_frame(1).data);
+        assert_eq!((build_connection_info_frame(0).id, build_connection_info_frame(1).id), (0x383, 0x384));
+        assert_eq!(both, CONNECTION_INFO);
     }
 
     /// A serial in the factory's format: "15SP05B2401010042" in 0x1700, sent without

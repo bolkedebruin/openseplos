@@ -176,6 +176,11 @@ pub mod openseplos {
     /// W: 1 forgets the learned resistances (per cell and per band, and
     /// the baselines), e.g. after a busbar repair; reads 0.
     pub const RESET_RESISTANCE: u16 = 0xA00B;
+    /// R: this firmware's version (`crate::fw_version_words`), 4 words:
+    /// major, minor, patch, flags (bit 0 a pre-release). The Cargo version
+    /// (`crate::FW_VERSION_STR`); the build is in the log header (0x8000).
+    /// Builds before 2.0.0 read 0 here.
+    pub const FW_VERSION: u16 = 0xA00C;
     /// R: the bank status (`comms::can::bank_link::STATUS`), 0xA010..
     /// [`BANK_FIELDS`]: role (0 bank mode off, 1 listening, 2 follower, 3
     /// candidate, 4 master), own address (0 none yet, 0xFE none free), NAME
