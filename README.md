@@ -84,7 +84,8 @@ battery data, the bank simulator, the settings tools) are in
 CI (`.github/workflows/ci.yml`) runs these on every push and pull request
 and uploads the images of each commit (firmware ELF and `.ehex`, the
 bootloader slots and stage 0, the installer pack) as build artifacts;
-`integration.yml` runs the boot and update paths in the emulator on `main`.
+`integration.yml` runs the boot and update paths in the emulator on `main`;
+`release.yml` makes the releases ("Releases" below).
 
 A few tests use Seplos files you have to provide yourself (the stock
 bootloader); without them they skip that part and say so. See
@@ -107,6 +108,53 @@ with a USB-RS485 adapter; no debugger is needed.
   first; it also explains how to go back to the Seplos firmware.
 - **Bootloader updates** on a pack that has the OpenSeplos bootloader go
   through the running firmware: `tools/blupdate.py`.
+
+## Releases
+
+Released images are on the [Releases page](https://github.com/bolkedebruin/openseplos/releases),
+built by `.github/workflows/release.yml` from the release tag with an
+unpatched cargo registry. Each release has:
+
+| File | What |
+|---|---|
+| `openseplos-installer-X.Y.Z.zip` | The installer pack: start here for a pack that runs the Seplos firmware (its `README.md` says how) |
+| `openseplos-X.Y.Z.ehex` | The firmware update image (the default build), for a pack that runs OpenSeplos |
+| `openseplos-X.Y.Z-bank-can.ehex`, `-c-limits.ehex` | The variants: the bank link on CAN; the C firmware's charge limits |
+| `openseplos-X.Y.Z*.elf` | The ELF of each image: keep the one you flash, the log is decoded with it |
+| `openseplos-bootloader-A.B.C-slot_a.bin`, `-slot_b.bin`, `-stage0.bin` (+ `.elf`) | The OpenSeplos bootloader (its own version), for `tools/blupdate.py` |
+| `SHA256SUMS` | Checksums of all of the above |
+
+Check what you downloaded before you flash it:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify openseplos-X.Y.Z.ehex --repo bolkedebruin/openseplos   # build provenance
+```
+
+The firmware reports its version as "OpenSeplos X.Y.Z": in the boot log,
+as the Victron GX's connection information, at Modbus FC04 0xA00C, and in
+the tools (`rust_log.py`, `osettings.py`, Home Assistant), next to the
+build id (the git commit): "OpenSeplos 2.0.0 (build a2ccc70)". The GX's
+Firmware version field shows major and minor only (v2.00). Images built
+from a commit between releases (CI artifacts, your own builds) report the
+version in `Cargo.toml` and differ from the release by their build id.
+Changes per release: [`CHANGELOG.md`](CHANGELOG.md).
+
+### Cutting a release
+
+1. Set the version in `Cargo.toml` (`[package] version`, the one source:
+   the firmware reports it), update `CHANGELOG.md`, run `cargo test-host`
+   (it updates `Cargo.lock`), and commit. A pre-release is `X.Y.Z-rc.N`.
+   The bootloader keeps its own version (`bootloader/Cargo.toml`).
+2. Optionally a dry run: Actions, "Release", "Run workflow" on the branch
+   (dry run is the default): it builds everything and attaches the assets
+   to the run, without a release. `tools/release_assets.sh` does the same
+   build locally (with a `CARGO_HOME` whose registry is not patched).
+3. Tag and push the tag: `git tag -a vX.Y.Z -m "OpenSeplos X.Y.Z"` and
+   `git push origin vX.Y.Z`. The workflow fails if the tag is not the
+   `Cargo.toml` version, then builds, attests and publishes the release
+   (a pre-release for `-rc.N` tags) with notes listing the commits since
+   the previous tag.
 
 ## Emulator
 
