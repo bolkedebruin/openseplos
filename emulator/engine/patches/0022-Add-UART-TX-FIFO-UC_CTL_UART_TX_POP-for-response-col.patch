@@ -1,0 +1,192 @@
+From ac813a49c40abf31e37bc46a99a83c7fe48036df Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sat, 11 Apr 2026 23:15:11 +0200
+Subject: [PATCH 22/45] Add UART TX FIFO + UC_CTL_UART_TX_POP for response
+ collection
+
+Firmware TX bytes (written to DR via DMA M-to-P) are buffered in
+a 256-byte TX FIFO. Python collects them via ctl_uart_tx_pop().
+
+All 85 tests pass.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ bindings/python/unicorn/unicorn_const.py      |  1 +
+ .../python/unicorn/unicorn_py3/unicorn.py     | 19 +++++++++++++++
+ include/unicorn/unicorn.h                     |  4 ++++
+ qemu/hw/stm32/stm32_uart.c                    | 24 +++++++++++++++++--
+ qemu/include/hw/stm32_uart.h                  | 12 ++++++++++
+ uc.c                                          | 23 ++++++++++++++----
+ 6 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index e0895991..89364389 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -156,6 +156,7 @@ UC_CTL_DMA_SETUP = 22
+ UC_CTL_UART_SETUP = 23
+ UC_CTL_UART_RX_PUSH = 24
+ UC_CTL_UART_SET_IDLE = 25
++UC_CTL_UART_TX_POP = 26
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 5072b1df..04645e16 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1635,6 +1635,25 @@ class Uc(RegStateManager):
+             (ctypes.c_uint64, uart_base)
+         )
+ 
++    def ctl_uart_tx_pop(self, uart_base: int, max_len: int = 256) -> bytes:
++        """Pop transmitted bytes from a UART TX FIFO.
++
++        Returns bytes that the firmware wrote to the UART DR register.
++        """
++        buf = (ctypes.c_uint8 * max_len)()
++        out_len = ctypes.c_uint32(0)
++        status = _uc.uc_ctl(
++            self._uch,
++            uc.UC_CTL_READ(uc.UC_CTL_UART_TX_POP, 4),
++            ctypes.c_uint64(uart_base),
++            ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)),
++            ctypes.c_uint32(max_len),
++            ctypes.byref(out_len)
++        )
++        if status != uc.UC_ERR_OK:
++            raise UcError(status)
++        return bytes(buf[:out_len.value])
++
+ 
+ class UcContext(RegStateManager):
+     """Unicorn internal context.
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 8fcae606..c93b1938 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -669,6 +669,10 @@ typedef enum uc_control_type {
+     // Set UART IDLE flag (simulates line-idle after reception).
+     // Write: (uint64_t uart_base)
+     UC_CTL_UART_SET_IDLE,
++
++    // Pop bytes from UART TX FIFO.
++    // Read: (uint64_t uart_base, uint8_t *buf, uint32_t max_len, uint32_t *out_len)
++    UC_CTL_UART_TX_POP,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/hw/stm32/stm32_uart.c b/qemu/hw/stm32/stm32_uart.c
+index a34aea77..1e325708 100644
+--- a/qemu/hw/stm32/stm32_uart.c
++++ b/qemu/hw/stm32/stm32_uart.c
+@@ -75,9 +75,17 @@ void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
+     case STM32_USART_SR:
+         s->sr &= (uint32_t)value; /* rc_w0 clearing */
+         break;
+-    case STM32_USART_DR:
+-        s->dr = (uint32_t)value & 0xFF;
++    case STM32_USART_DR: {
++        /* TX byte: push to TX FIFO for Python to collect */
++        uint8_t byte = (uint8_t)(value & 0xFF);
++        if (s->tx_count < STM32_UART_RX_FIFO_SIZE) {
++            s->tx_fifo[s->tx_head] = byte;
++            s->tx_head = (s->tx_head + 1) % STM32_UART_RX_FIFO_SIZE;
++            s->tx_count++;
++        }
++        s->dr = byte;
+         break;
++    }
+     case STM32_USART_BRR:  s->brr  = (uint32_t)value; break;
+     case STM32_USART_CR1:  s->cr1  = (uint32_t)value; break;
+     case STM32_USART_CR2:  s->cr2  = (uint32_t)value; break;
+@@ -95,6 +103,18 @@ void stm32_uart_push_rx(UCUARTState *s, const uint8_t *data, uint32_t len)
+     }
+ }
+ 
++/* External API: pop TX bytes for Python to collect */
++uint32_t stm32_uart_pop_tx(UCUARTState *s, uint8_t *buf, uint32_t max_len)
++{
++    uint32_t n = (s->tx_count < max_len) ? s->tx_count : max_len;
++    for (uint32_t i = 0; i < n; i++) {
++        buf[i] = s->tx_fifo[s->tx_tail];
++        s->tx_tail = (s->tx_tail + 1) % STM32_UART_RX_FIFO_SIZE;
++        s->tx_count--;
++    }
++    return n;
++}
++
+ /* External API: set IDLE flag and optionally pend IRQ */
+ void stm32_uart_set_idle(UCUARTState *s)
+ {
+diff --git a/qemu/include/hw/stm32_uart.h b/qemu/include/hw/stm32_uart.h
+index a00f1135..ef1272f2 100644
+--- a/qemu/include/hw/stm32_uart.h
++++ b/qemu/include/hw/stm32_uart.h
+@@ -92,6 +92,12 @@ typedef struct UCUARTState {
+     uint32_t rx_tail;
+     uint32_t rx_count;
+ 
++    /* TX FIFO (firmware writes to DR → DMA M-to-P writes here) */
++    uint8_t tx_fifo[STM32_UART_RX_FIFO_SIZE];
++    uint32_t tx_head;
++    uint32_t tx_tail;
++    uint32_t tx_count;
++
+     /* DMA linkage */
+     struct UCDMAState *dma;    /* Associated DMA controller (NULL if none) */
+     uint32_t dma_rx_channel;   /* DMA channel for RX (1-based, 0 = none) */
+@@ -127,4 +133,10 @@ void stm32_uart_push_rx(UCUARTState *uart, const uint8_t *data, uint32_t len);
+  */
+ void stm32_uart_set_idle(UCUARTState *uart);
+ 
++/*
++ * Pop transmitted bytes from the TX FIFO.
++ * Returns number of bytes copied into buf (up to max_len).
++ */
++uint32_t stm32_uart_pop_tx(UCUARTState *uart, uint8_t *buf, uint32_t max_len);
++
+ #endif /* HW_STM32_UART_H */
+diff --git a/uc.c b/uc.c
+index d4697740..d6c1f48e 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3270,12 +3270,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+     }
+ 
+     case UC_CTL_UART_SET_IDLE: {
+-        /* UC-ADD: set IDLE flag on a UART (simulates line-idle after reception).
+-         * Write: (uint64_t uart_base)
+-         */
+         if (rw == UC_CTL_IO_WRITE) {
+             uint64_t base = va_arg(args, uint64_t);
+-
+             UCUARTState *uart = find_uart(uc, base);
+             if (uart) {
+                 stm32_uart_set_idle(uart);
+@@ -3289,6 +3285,25 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         break;
+     }
+ 
++    case UC_CTL_UART_TX_POP: {
++        if (rw == UC_CTL_IO_READ) {
++            uint64_t base = va_arg(args, uint64_t);
++            uint8_t *buf = va_arg(args, uint8_t *);
++            uint32_t max_len = va_arg(args, uint32_t);
++            uint32_t *out_len = va_arg(args, uint32_t *);
++            UCUARTState *uart = find_uart(uc, base);
++            if (uart && buf && out_len) {
++                *out_len = stm32_uart_pop_tx(uart, buf, max_len);
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_ARG;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++    }
++
+     default:
+         err = UC_ERR_ARG;
+         break;

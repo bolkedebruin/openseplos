@@ -1,0 +1,22 @@
+/target
+__pycache__/
+.venv/
+.DS_Store
+# The emulator's board state from `cargo run-fw` (EEPROM file, BLE module settings)
+/eeprom.bin
+/eeprom.bin.ble.json
+# Seplos files and what is derived from them: local only, never committed
+# (firmware/README.md). Only the README is tracked there.
+/firmware/*
+!/firmware/README.md
+# Build outputs and images kept outside target/ (keep the ELF of every
+# image you flash, but not in the repository)
+*.ehex
+*.elf
+*.hex
+# batlog's recordings and ELFs (tools/batlog/compose.yaml)
+/tools/batlog/data/
+/tools/batlog/elf/
+# CI's output folders (.github/workflows), also when run by hand
+/dist/
+/boot-logs/

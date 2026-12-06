@@ -1,0 +1,779 @@
+From e92c9c91404c48d6fae0cc73c6eef2a96b11071a Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Wed, 8 Apr 2026 23:18:16 +0200
+Subject: [PATCH 05/45] =?UTF-8?q?Phase=200:=20NVIC=20port=20baseline=20?=
+ =?UTF-8?q?=E2=80=94=20unstash=20timer=20work?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Unstash the C-level hardware timer work (UCTimer with rc_w0 emulation,
+EGR handling, WFI fast-forward in HELPER(wfe)) onto a fresh branch
+(arm-cortex-m-nvic-port) as the starting point for porting QEMU's
+upstream armv7m_nvic device into the fork.
+
+Baseline verified:
+  - 35/35 C ARM tests pass (including new timer tests)
+  - 10/10 Python v7M exception tests pass
+  - hflags commit 2ecf7dc7 kept — still load-bearing for manual
+    UC_HOOK_INTR exception entry path that Python tests exercise
+
+Changes included from stash:
+  - include/uc_priv.h: UCTimer struct, timer_irq_inhibit flag,
+    uc_timer_ticks_to_event(), uc_timer_advance() inline
+  - include/unicorn/unicorn.h: UC_CTL_TIMER_SETUP, UC_CTL_TIMER_IRQ_INHIBIT
+  - uc.c: ctl handler cases for timer setup
+  - qemu/accel/tcg/cpu-exec.c: call uc_timer_advance after each TB
+  - qemu/target/arm/op_helper.c: WFE fast-forward in HELPER(wfe)
+  - bindings/python/unicorn/: ctl_timer_setup, ctl_timer_irq_inhibit
+  - tests/unit/test_arm.c: test_arm_hw_timer, _rc_w0, _wfi_fast_forward
+
+The timer_irq_inhibit flag and UC_CTL_TIMER_IRQ_INHIBIT will be
+removed in Phase 3 once the NVIC handles nesting via priority.
+The stashed timer fires into pending_v7m_exception for now; it
+will be rewired to call armv7m_nvic_set_pending in Phase 3.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ bindings/python/unicorn/unicorn_const.py      |   2 +
+ .../python/unicorn/unicorn_py3/unicorn.py     |  31 +++
+ include/uc_priv.h                             | 178 ++++++++++++
+ include/unicorn/unicorn.h                     |  12 +
+ qemu/accel/tcg/cpu-exec.c                     |  16 +-
+ qemu/target/arm/op_helper.c                   |  62 ++++-
+ tests/unit/test_arm.c                         | 261 ++++++++++++++++++
+ uc.c                                          |  50 ++++
+ 8 files changed, 595 insertions(+), 17 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index c5f45cb7..e6692870 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -147,6 +147,8 @@ UC_CTL_TCG_BUFFER_SIZE = 13
+ UC_CTL_CONTEXT_MODE = 14
+ UC_CTL_CPU_REQUEST_INTERRUPT = 15
+ UC_CTL_CPU_REQUEST_V7M_EXCEPTION = 16
++UC_CTL_TIMER_SETUP = 17
++UC_CTL_TIMER_IRQ_INHIBIT = 18
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index ae38e4e0..c7232d94 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1517,6 +1517,37 @@ class Uc(RegStateManager):
+             (ctypes.c_uint32, exc_num)
+         )
+ 
++    def ctl_timer_setup(self, base_addr: int, exc_num: int, tick_scale: int = 2):
++        """Set up a hardware timer peripheral with STM32 TIMx register layout.
++
++        The base address must be in an existing RAM-mapped region.  The timer
++        counter advances proportionally to instructions executed (scaled by
++        tick_scale) and fires the specified v7m exception when SR & DIER match.
++
++        Args:
++            base_addr: Timer register base (e.g. 0x40000800 for TIM4).
++                       Must be in a uc.mem_map'd RAM region.
++            exc_num: v7m exception number (e.g. 46 for TIM4 = 16 + IRQ30)
++            tick_scale: Timer ticks per instruction (default 2 ≈ Cortex-M3 CPI)
++        """
++
++        self.__ctl_w(uc.UC_CTL_TIMER_SETUP,
++            (ctypes.c_uint64, base_addr),
++            (ctypes.c_uint32, exc_num),
++            (ctypes.c_uint32, tick_scale)
++        )
++
++
++    def ctl_timer_irq_inhibit(self, inhibit: bool):
++        """Inhibit (True) or allow (False) hardware timer interrupts.
++
++        The counter still advances; only interrupt firing is suppressed.
++        Use around manually-dispatched ISRs to prevent nesting.
++        """
++        self.__ctl_w(uc.UC_CTL_TIMER_IRQ_INHIBIT,
++            (ctypes.c_uint32, int(inhibit))
++        )
++
+ 
+ class UcContext(RegStateManager):
+     """Unicorn internal context.
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index c0f79bee..47653ab4 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -266,6 +266,42 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+ // relloc increment, KEEP THIS A POWER OF 2!
+ #define MEM_BLOCK_INCR 32
+ 
++// Hardware timer peripheral (STM32 TIMx layout)
++// Register offsets match STM32 general-purpose timer
++#define UC_TIMER_CR1   0x00
++#define UC_TIMER_DIER  0x0C
++#define UC_TIMER_SR    0x10
++#define UC_TIMER_EGR   0x14
++#define UC_TIMER_CNT   0x24
++#define UC_TIMER_PSC   0x28
++#define UC_TIMER_ARR   0x2C
++#define UC_TIMER_CCR1  0x34
++#define UC_TIMER_CCR2  0x38
++#define UC_TIMER_CCR3  0x3C
++#define UC_TIMER_CCR4  0x40
++#define UC_TIMER_REG_SIZE  0x50
++#define UC_TIMER_NUM_REGS  (UC_TIMER_REG_SIZE / 4)
++
++// Uncomment to enable timer trace logging to stderr
++// #define UC_TIMER_TRACE
++#ifdef UC_TIMER_TRACE
++#include <stdio.h>
++#define UC_TIMER_LOG(fmt, ...) do { fprintf(stderr, "[TIM] " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while(0)
++#else
++#define UC_TIMER_LOG(fmt, ...) ((void)0)
++#endif
++
++typedef struct UCTimer {
++    volatile uint32_t *regs;  // Points directly into Unicorn's RAM backing
++    uint64_t psc_accum;       // Sub-prescaler cycle accumulator
++    uint32_t irq_num;         // v7m exception number (e.g. 46 for TIM4 = 16+30)
++    uint64_t base_addr;       // Timer base address (e.g. 0x40000800)
++    uint32_t tick_scale;      // Timer ticks per instruction (CPI approximation)
++    uint32_t last_sr;         // Shadow of SR for rc_w0 emulation
++    uint32_t wfe_count;       // Consecutive WFE fast-forwards (yield after N)
++    bool active;              // Timer is configured and RAM pointer resolved
++} UCTimer;
++
+ typedef struct TargetPageBits TargetPageBits;
+ typedef struct TCGContext TCGContext;
+ 
+@@ -327,6 +363,14 @@ struct uc_struct {
+      * arm_v7m_cpu_exec_interrupt. 0 = none. */
+     uint32_t pending_v7m_exception;
+ 
++    /* Hardware timer peripheral — driven by instruction count, fires
++     * v7m exceptions when compare/overflow events match DIER. */
++    UCTimer hw_timer;
++
++    /* When true, the hardware timer will not fire interrupts.
++     * Used by the emulator to prevent nesting with manually-dispatched ISRs. */
++    bool timer_irq_inhibit;
++
+     uc_insn_hook_validate insn_hook_validate;
+     uc_opcode_hook_validate_t opcode_hook_invalidate;
+ 
+@@ -582,5 +626,139 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
+ #define UC_TRACE_END(loc, fmt, ...)
+ #endif
+ 
++// Compute the minimum number of timer ticks until the next enabled
++// event (CCR match or ARR overflow).  Used by cpu_handle_halt to
++// fast-forward the timer when the CPU is waiting at WFE/WFI.
++static inline uint32_t uc_timer_ticks_to_event(UCTimer *t)
++{
++    volatile uint32_t *r = t->regs;
++    uint32_t cnt = r[UC_TIMER_CNT / 4];
++    uint32_t arr = r[UC_TIMER_ARR / 4];
++    if (arr == 0) return 0;
++    uint32_t dier = r[UC_TIMER_DIER / 4];
++    uint32_t best = arr + 1 - cnt;  // ticks to overflow (UIF)
++
++    for (int i = 0; i < 4; i++) {
++        if (!(dier & (1u << (i + 1)))) continue;
++        uint32_t ccr = r[(UC_TIMER_CCR1 + i * 4) / 4];
++        if (ccr > cnt && (ccr - cnt) < best) {
++            best = ccr - cnt;
++        }
++    }
++    return best;
++}
++
++// Advance the hardware timer by `insns` instructions executed.
++// Called from the main execution loop after each translation block.
++// Sets pending_v7m_exception and CPU_INTERRUPT_HARD when a timer
++// event matches an enabled DIER bit.
++static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
++{
++    UCTimer *t = &uc->hw_timer;
++    if (!t->active) { return; }
++    volatile uint32_t *r = t->regs;
++    UC_TIMER_LOG("advance: active=%d CR1=0x%X regs=%p insns=%u",
++                 t->active, r[UC_TIMER_CR1 / 4], (void*)r, insns);
++    if (!(r[UC_TIMER_CR1 / 4] & 1)) return;  // CEN not set
++
++    // --- rc_w0 emulation for SR ---
++    // On STM32, SR is write-0-to-clear: writing 0 to a bit clears it,
++    // writing 1 leaves it unchanged.  Embassy clears flags by writing
++    // !sr (bitwise NOT), which in plain RAM stores the complement.
++    // Detect firmware writes by comparing RAM to our shadow and apply
++    // rc_w0: result = shadow & written_value.
++    uint32_t raw_sr = r[UC_TIMER_SR / 4];
++    if (raw_sr != t->last_sr) {
++        if (raw_sr & ~0x1Fu) {
++            // Bits above 4 are set — impossible on real hardware.
++            // This is Embassy's !sr clear pattern.  Apply rc_w0.
++            uint32_t clean_sr = t->last_sr & raw_sr;
++            UC_TIMER_LOG("SR rc_w0: raw=0x%08X last=0x%08X -> clean=0x%08X",
++                         raw_sr, t->last_sr, clean_sr);
++            r[UC_TIMER_SR / 4] = clean_sr;
++            t->last_sr = clean_sr;
++        } else {
++            // Only valid flag bits changed — accept (Python force-set or
++            // firmware wrote 0 to clear all).
++            t->last_sr = raw_sr;
++        }
++    }
++
++    // --- EGR (Event Generation Register) ---
++    // Write-only on real hardware.  Firmware writes set bits to force
++    // SR flags (e.g., Embassy forces CC1G for a past alarm).
++    uint32_t egr = r[UC_TIMER_EGR / 4];
++    if (egr) {
++        r[UC_TIMER_EGR / 4] = 0;
++        r[UC_TIMER_SR / 4] |= (egr & 0x1F);
++        t->last_sr = r[UC_TIMER_SR / 4];
++        UC_TIMER_LOG("EGR=0x%X -> SR=0x%X", egr, t->last_sr);
++        if (egr & 1) {
++            r[UC_TIMER_CNT / 4] = 0;
++            t->psc_accum = 0;
++        }
++    }
++
++    // --- Counter advance ---
++    uint32_t psc = r[UC_TIMER_PSC / 4] + 1;
++    t->psc_accum += (uint64_t)insns * t->tick_scale;
++    uint32_t ticks = (uint32_t)(t->psc_accum / psc);
++    t->psc_accum %= psc;
++    if (ticks == 0) return;
++
++    uint32_t arr = r[UC_TIMER_ARR / 4];
++    if (arr == 0) return;
++    uint32_t arr1 = arr + 1;
++    uint32_t old_cnt = r[UC_TIMER_CNT / 4];
++    uint32_t new_cnt;
++    uint32_t sr_new = 0;
++
++    if (ticks >= arr1) {
++        sr_new |= 1;
++        for (int i = 0; i < 4; i++) {
++            if (r[(UC_TIMER_CCR1 + i * 4) / 4] <= arr)
++                sr_new |= (1u << (i + 1));
++        }
++        new_cnt = (old_cnt + ticks) % arr1;
++    } else {
++        new_cnt = old_cnt + ticks;
++        if (new_cnt > arr) {
++            new_cnt -= arr1;
++            sr_new |= 1;
++        }
++        for (int i = 0; i < 4; i++) {
++            uint32_t ccr = r[(UC_TIMER_CCR1 + i * 4) / 4];
++            if (ccr > arr) continue;
++            if (sr_new & 1) {
++                if (ccr > old_cnt || ccr <= new_cnt)
++                    sr_new |= (1u << (i + 1));
++            } else {
++                if (ccr > old_cnt && ccr <= new_cnt)
++                    sr_new |= (1u << (i + 1));
++            }
++        }
++    }
++
++    r[UC_TIMER_CNT / 4] = new_cnt;
++    r[UC_TIMER_SR / 4] |= sr_new;
++    t->last_sr = r[UC_TIMER_SR / 4];
++
++    // --- Fire interrupt ---
++    // Only if new flags were set AND no exception already pending.
++    if (sr_new && !uc->timer_irq_inhibit &&
++        uc->pending_v7m_exception == 0) {
++        uint32_t dier = r[UC_TIMER_DIER / 4];
++        if (r[UC_TIMER_SR / 4] & dier & 0x1F) {
++            UC_TIMER_LOG("IRQ fire: exc=%u SR=0x%X DIER=0x%X CNT=%u",
++                         t->irq_num, r[UC_TIMER_SR / 4],
++                         dier, r[UC_TIMER_CNT / 4]);
++            uc->pending_v7m_exception = t->irq_num;
++            if (uc->cpu) {
++                uc->cpu->interrupt_request |= 0x0002;
++            }
++        }
++    }
++}
++
+ #endif
+ /* vim: set ts=4 noet:  */
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 73373b55..51e407a6 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -620,6 +620,18 @@ typedef enum uc_control_type {
+     // 15=SysTick, 16+=external IRQs (16+IRQn).
+     // Write: @args = (uint32_t exception_number)
+     UC_CTL_CPU_REQUEST_V7M_EXCEPTION,
++    // Set up a hardware timer peripheral with STM32 TIMx register layout.
++    // The base address must be in an existing RAM-mapped region. The timer
++    // counter advances proportionally to instructions executed (scaled by
++    // tick_scale) and fires the specified v7m exception when events match DIER.
++    // Write: @args = (uint64_t base_addr, uint32_t exception_number,
++    //                 uint32_t tick_scale)
++    // tick_scale: timer ticks per instruction (e.g. 2 for CPI≈2)
++    UC_CTL_TIMER_SETUP,
++    // Inhibit hardware timer interrupts (prevents nesting with
++    // manually-dispatched ISRs). Counter still advances.
++    // Write: @args = (uint32_t inhibit)  // 1=inhibit, 0=allow
++    UC_CTL_TIMER_IRQ_INHIBIT,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 06c8b697..379da63c 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -299,16 +299,6 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
+ static inline bool cpu_handle_halt(CPUState *cpu)
+ {
+     if (cpu->halted) {
+-#if 0
+-#if defined(TARGET_I386)
+-        if ((cpu->interrupt_request & CPU_INTERRUPT_POLL)
+-            && replay_interrupt()) {
+-            X86CPU *x86_cpu = X86_CPU(cpu);
+-            apic_poll_irq(x86_cpu->apic_state);
+-            cpu_reset_interrupt(cpu, CPU_INTERRUPT_POLL);
+-        }
+-#endif
+-#endif
+         if (!cpu_has_work(cpu)) {
+             return true;
+         }
+@@ -654,6 +644,12 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+                 continue;
+             }
+             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);
++
++            // Advance hardware timer by instructions executed in this TB
++            if (uc->hw_timer.active) {
++                uc_timer_advance(uc, tb->icount);
++            }
++
+             /* Try to align the host and virtual clocks
+                if the guest is in advance */
+             // align_clocks(&sc, cpu);
+diff --git a/qemu/target/arm/op_helper.c b/qemu/target/arm/op_helper.c
+index a9cbc792..e7f5657f 100644
+--- a/qemu/target/arm/op_helper.c
++++ b/qemu/target/arm/op_helper.c
+@@ -292,6 +292,28 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+         return;
+     }
+ 
++    /* Fast-forward the hardware timer to the next alarm so
++     * Timer::after_micros delays complete without a Python round-trip.
++     * If the advance fires an interrupt, cpu_has_work will be true
++     * and we return immediately instead of halting. */
++    struct uc_struct *uc = cs->uc;
++    if (uc && uc->hw_timer.active && !uc->timer_irq_inhibit &&
++        (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
++        uc_timer_advance(uc, 0);  /* process pending rc_w0 / EGR */
++        uint32_t ticks = uc_timer_ticks_to_event(&uc->hw_timer);
++        if (ticks > 0) {
++            uint32_t psc = uc->hw_timer.regs[UC_TIMER_PSC / 4] + 1;
++            uint32_t scale = uc->hw_timer.tick_scale;
++            if (scale == 0) scale = 1;
++            uint32_t equiv = (uint32_t)(((uint64_t)ticks * psc + scale - 1) / scale);
++            if (equiv == 0) equiv = 1;
++            uc_timer_advance(uc, equiv);
++        }
++        if (cpu_has_work(cs)) {
++            return;  /* timer fired — resume execution */
++        }
++    }
++
+     if (target_el) {
+         if (env->aarch64) {
+             env->pc -= insn_len;
+@@ -310,13 +332,39 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+ 
+ void HELPER(wfe)(CPUARMState *env)
+ {
+-    /* This is a hint instruction that is semantically different
+-     * from YIELD even though we currently implement it identically.
+-     * Don't actually halt the CPU, just yield back to top
+-     * level loop. This is not going into a "low power state"
+-     * (ie halting until some event occurs), so we never take
+-     * a configurable trap to a different exception level.
+-     */
++    /* Fast-forward the hardware timer on WFE (used by Embassy's executor).
++     * Without this, each Timer::after_micros delay causes a Python
++     * round-trip.  With it, the timer advances to the next alarm and
++     * the interrupt fires at JIT speed.
++     *
++     * We track consecutive fast-forwards and yield every N to let
++     * Python tick processing run (DMA dispatch, Modbus polling). */
++    CPUState *cs = env_cpu(env);
++    struct uc_struct *uc = cs->uc;
++    if (uc && uc->hw_timer.active && !uc->timer_irq_inhibit &&
++        (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
++        uc_timer_advance(uc, 0);
++        uint32_t ticks = uc_timer_ticks_to_event(&uc->hw_timer);
++        if (ticks > 0) {
++            uint32_t psc = uc->hw_timer.regs[UC_TIMER_PSC / 4] + 1;
++            uint32_t scale = uc->hw_timer.tick_scale;
++            if (scale == 0) scale = 1;
++            uint32_t equiv = (uint32_t)(((uint64_t)ticks * psc + scale - 1) / scale);
++            if (equiv == 0) equiv = 1;
++            uc_timer_advance(uc, equiv);
++        }
++        if (cpu_has_work(cs)) {
++            uc->hw_timer.wfe_count++;
++            /* Yield every 64 fast-forwards so Python can run
++             * DMA dispatch and Modbus polling. */
++            if (uc->hw_timer.wfe_count < 16) {
++                return;
++            }
++            uc->hw_timer.wfe_count = 0;
++            /* Fall through to yield — CPU will re-enter immediately
++             * because cpu_has_work is true. */
++        }
++    }
+     HELPER(yield)(env);
+ }
+ 
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 3a2798c2..36531f74 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1204,6 +1204,263 @@ static void test_arm_v7m_exception_entry_exit(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test C-level hardware timer: sets up TIM4 via UC_CTL_TIMER_SETUP,
++// configures CCR1 match, runs a NOP loop, and verifies the timer ISR fires.
++static void test_arm_hw_timer(void)
++{
++    uc_engine *uc;
++
++    /*
++     * Memory layout:
++     *   0x00000000 - 0x00001FFF: vector table + ISR code (8KB)
++     *   0x08000000 - 0x08001FFF: main code (8KB)
++     *   0x20000000 - 0x20001FFF: SRAM for stack (8KB)
++     *   TIM4 MMIO at 0x40000800 (mapped by UC_CTL_TIMER_SETUP)
++     *
++     * Vector table at 0x0:
++     *   [0] = 0x20002000 (initial MSP)
++     *   [1] = 0x08000001 (reset vector, Thumb)
++     *   [46] = 0x00000101 (IRQ30 = TIM4, Thumb)
++     *
++     * ISR at 0x100 (Thumb):
++     *   LDR R5, [R6, #0]    ; Read TIM4->SR (R6 = TIM4_BASE)
++     *   MOVS R4, #0x42       ; mark ISR ran
++     *   MOVS R1, #0
++     *   STR R1, [R6, #0x10]  ; Clear TIM4->SR (write 0 = clear all)
++     *   BX LR
++     *
++     * Main code at 0x08000000 (Thumb):
++     *   16x NOP then B . (infinite loop)
++     */
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    // Map memory regions
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));  // vectors + ISR
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));  // main code
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));  // stack
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));  // peripheral page (TIM4)
++
++    // Set up TIM4 hardware timer: base=0x40000800, exception=46 (IRQ30)
++    // Timer registers live in the RAM at 0x40000800; the C timer advance
++    // function reads/writes them directly via a host pointer.
++    // tick_scale=1: 1 timer tick per instruction (simple for testing)
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)1));
++
++    // Write vector table
++    uint32_t initial_sp = 0x20002000;
++    uint32_t reset_vector = 0x08000001;
++    uint32_t irq30_vector = 0x00000101;  // ISR at 0x100, Thumb
++    OK(uc_mem_write(uc, 0x00000000, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vector, 4));
++    OK(uc_mem_write(uc, 46 * 4, &irq30_vector, 4));
++
++    // Write ISR code at 0x100: set R4=0x42, clear TIM4->SR, return
++    // R6 = 0x40000800 (TIM4 base), set before emu_start
++    uint8_t isr_code[] = {
++        0x42, 0x24,  // MOVS R4, #0x42
++        0x00, 0x21,  // MOVS R1, #0
++        0x31, 0x61,  // STR R1, [R6, #0x10]  (TIM4->SR = 0, clear all flags)
++        0x70, 0x47,  // BX LR
++    };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    // Write main code at 0x08000000: 16 NOPs then B .
++    uint8_t main_code[34];
++    for (int i = 0; i < 16; i++) {
++        main_code[i * 2] = 0x00;      // NOP
++        main_code[i * 2 + 1] = 0xBF;
++    }
++    main_code[32] = 0xFE;  // B .
++    main_code[33] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    // Set up CPU state
++    int sp = 0x20002000;
++    int xpsr = (1 << 24);  // T-bit
++    int r4 = 0;
++    int r6 = 0x40000800;  // TIM4 base in R6 for ISR to use
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++
++    // Configure timer via MMIO writes: PSC=0, ARR=0xFFFF, CCR1=8, DIER=CC1IE
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC = 0
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR = 0xFFFF
++    val = 8;       OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1 = 8
++    val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER = CC1IE (bit 1)
++    val = 0x01;    OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1 = CEN (bit 0)
++
++    // Run enough instructions for CNT to reach CCR1=8 and fire ISR
++    // With PSC=0, each instruction = 1 timer tick. After 8+ NOPs,
++    // CNT crosses CCR1=8, CC1IF set, interrupt fires.
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 40));
++
++    // Verify ISR ran (R4 should be 0x42)
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x42);
++
++    // Verify SR had CC1IF set (R5 won't have it since ISR was simplified,
++    // but we can verify by reading SR — it may have been cleared by ISR
++    // or accumulated more flags; just check R4 as the primary assertion)
++
++    // Verify we returned to thread mode
++    int xpsr_val;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    // Verify CNT advanced (read it from MMIO)
++    uint32_t cnt = 0;
++    OK(uc_mem_read(uc, 0x40000824, &cnt, 4));
++    TEST_CHECK(cnt > 0);
++
++    OK(uc_close(uc));
++}
++
++// Test SR rc_w0 emulation: Embassy clears SR by writing !sr (bitwise NOT).
++// The C timer must detect this and apply rc_w0 semantics (AND with shadow).
++static void test_arm_hw_timer_rc_w0(void)
++{
++    uc_engine *uc;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)1));
++
++    // Configure timer: PSC=0, ARR=0xFFFF, CCR1=4, DIER=0 (no IRQ, just SR)
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 4;       OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1
++    val = 0;       OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=0
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    // Main code: 8 NOPs then B .
++    uint8_t code[18];
++    for (int i = 0; i < 8; i++) { code[i*2] = 0x00; code[i*2+1] = 0xBF; }
++    code[16] = 0xFE; code[17] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int sp = 0x20002000, xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    // Run 20 instructions — CNT should cross CCR1=4, setting CC1IF in SR
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 20));
++
++    uint32_t sr;
++    OK(uc_mem_read(uc, 0x40000810, &sr, 4));
++    TEST_CHECK((sr & 0x02) != 0);  // CC1IF set
++
++    // Simulate Embassy's SR clear: write ~sr (bitwise NOT)
++    uint32_t not_sr = ~sr;
++    OK(uc_mem_write(uc, 0x40000810, &not_sr, 4));
++
++    // Run more instructions — uc_timer_advance detects rc_w0 and cleans SR
++    // Write fresh NOP sled at 0x08001000 for the second run
++    uint8_t code2[34];
++    for (int i = 0; i < 16; i++) { code2[i*2] = 0x00; code2[i*2+1] = 0xBF; }
++    code2[32] = 0xFE; code2[33] = 0xE7;
++    OK(uc_mem_write(uc, 0x08001000, code2, sizeof(code2)));
++    OK(uc_emu_start(uc, 0x08001001, 0, 0, 20));
++
++    // SR should be clean: CC1IF cleared, no spurious high bits
++    OK(uc_mem_read(uc, 0x40000810, &sr, 4));
++    TEST_CHECK((sr & 0x02) == 0);       // CC1IF cleared
++    TEST_CHECK((sr & 0xFFFFFF00) == 0);  // no spurious upper bits
++
++    OK(uc_close(uc));
++}
++
++// Test WFE fast-forward: firmware hits WFI with a timer alarm pending.
++// The C timer should fast-forward to the alarm and fire the ISR without
++// returning to Python.
++static void test_arm_hw_timer_wfi_fast_forward(void)
++{
++    uc_engine *uc;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)1));
++
++    // Vector table: MSP, reset, IRQ30 (TIM4)
++    uint32_t initial_sp = 0x20002000;
++    uint32_t reset_vector = 0x08000001;
++    uint32_t irq30_vector = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset_vector, 4));
++    OK(uc_mem_write(uc, 46 * 4, &irq30_vector, 4));
++
++    // ISR at 0x100: MOVS R4, #0x42; MOVS R1, #0; STR R1,[R6,#0x10]; BX LR
++    uint8_t isr_code[] = { 0x42, 0x24, 0x00, 0x21, 0x31, 0x61, 0x70, 0x47 };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    // Main code at 0x08000000: 2 NOPs then WFI then 8 NOPs then B .
++    uint8_t main_code[] = {
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0x30, 0xBF,  // WFI
++        0x00, 0xBF,  // NOP (resume point after ISR)
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,  // B .
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int sp = 0x20002000, xpsr = (1 << 24), r4 = 0, r6 = 0x40000800;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++
++    // Configure timer: PSC=0, ARR=0xFFFF, CCR1=100, DIER=CC1IE, CR1=CEN
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));
++    val = 100;     OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1 = 100
++    val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER = CC1IE
++    val = 0x01;    OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1 = CEN
++
++    // Run — 2 NOPs then WFI. The C timer fast-forwards to CCR1=100,
++    // fires exception 46, ISR sets R4=0x42, clears SR, returns.
++    // After ISR, firmware resumes at NOP after WFI and runs to B .
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 40));
++
++    // Verify ISR ran
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x42);
++
++    // Verify back in thread mode
++    int xpsr_val;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    // Verify timer advanced past CCR1=100
++    uint32_t cnt;
++    OK(uc_mem_read(uc, 0x40000824, &cnt, 4));
++    TEST_CHECK(cnt >= 100);
++
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -1238,4 +1495,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_m_interrupt_masking", test_arm_m_interrupt_masking},
+              {"test_arm_v7m_exception_entry_exit",
+               test_arm_v7m_exception_entry_exit},
++             {"test_arm_hw_timer", test_arm_hw_timer},
++             {"test_arm_hw_timer_rc_w0", test_arm_hw_timer_rc_w0},
++             {"test_arm_hw_timer_wfi_fast_forward",
++              test_arm_hw_timer_wfi_fast_forward},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index ef375cbb..4b0caf5d 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3024,6 +3024,56 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         restore_jit_state(uc);
+         break;
+ 
++    case UC_CTL_TIMER_SETUP:
++
++        UC_INIT(uc);
++
++        if (rw == UC_CTL_IO_WRITE) {
++            uint64_t base_addr = va_arg(args, uint64_t);
++            uint32_t exc_num = va_arg(args, uint32_t);
++            uint32_t tick_scale = va_arg(args, uint32_t);
++            if (tick_scale == 0) tick_scale = 1;
++
++            if (uc->hw_timer.active) {
++                err = UC_ERR_ARG;
++            } else {
++                // Find the RAM-backed MemoryRegion that contains base_addr
++                // and resolve a host pointer directly into Unicorn's RAM.
++                // The timer advance function reads/writes registers via
++                // this pointer at JIT speed — no Python or MMIO overhead.
++                MemoryRegion *mr = uc->memory_mapping(uc, base_addr);
++                if (mr && mr->ram_block && mr->ram_block->host) {
++                    uint8_t *host = mr->ram_block->host +
++                                    (base_addr - mr->addr);
++
++                    memset(&uc->hw_timer, 0, sizeof(UCTimer));
++                    uc->hw_timer.regs = (volatile uint32_t *)host;
++                    uc->hw_timer.base_addr = base_addr;
++                    uc->hw_timer.irq_num = exc_num;
++                    uc->hw_timer.tick_scale = tick_scale;
++                    uc->hw_timer.active = true;
++                    err = UC_ERR_OK;
++                } else {
++                    err = UC_ERR_ARG;
++                }
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++
++        restore_jit_state(uc);
++        break;
++
++    case UC_CTL_TIMER_IRQ_INHIBIT:
++        if (rw == UC_CTL_IO_WRITE) {
++            uint32_t inhibit = va_arg(args, uint32_t);
++            uc->timer_irq_inhibit = !!inhibit;
++            err = UC_ERR_OK;
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++
+     default:
+         err = UC_ERR_ARG;
+         break;

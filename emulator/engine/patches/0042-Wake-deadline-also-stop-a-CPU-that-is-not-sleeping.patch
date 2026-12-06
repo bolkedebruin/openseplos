@@ -1,0 +1,185 @@
+From a33987ea4a8ab38251a73afde27cb910cf20a159 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:11:18 +0100
+Subject: [PATCH 42/45] Wake deadline: also stop a CPU that is not sleeping
+
+Bit-identical while unset.
+
+The deadline only bounded sleeps. A board that woke early for a timer
+interrupt and then stayed busy (OpenSeplos's I2C bit-bang delay loops)
+ran past the CAN hub's quantum boundary, up to 326 us; and a WFE reached
+after that consumed the passed deadline at once, with the clock already
+past it (can-hub's two overshoot cases).
+
+- HELPER(uc_tb_start) now checks the armed deadline after the clocks
+  catch up: at the first TB start at or after it the TB is left before
+  its first instruction and uc_emu_start returns (uc_stop_for_host), at
+  most one TB (32 instructions) late. One-shot, as for a sleep. A
+  deadline at or before the clock therefore stops at the very next TB
+  start.
+
+Measured (seplos_emu 4d689dc): the hub's loop (deadline at the next
+48000-cycle boundary, count = what can reach it) over 3000 quanta,
+82b7d4f: before, 550 quanta ended past the boundary, 8 by more than
+100 us, at most 326 us; now at most 42 cycles (0.9 us), none by more
+than 1 us. C V1.43l never sleeps; it never overshot. Unset: C V1.43l,
+frozen Rust and 82b7d4f, SMA and Pylon, with and without TIM2/TIM3
+handed over: CAN frames, RAM and registers identical to the previous
+commit.
+
+Tests: test_arm_wake_deadline adds a busy B . loop (stops exactly at
+the deadline), 8-instruction TBs (within one TB), and a WFI woken early
+by a timer then busy (stops at the deadline, at most the handler's TB
+late); a past deadline now stops before the first instruction. All ARM
+tests pass; all-target Release fails only
+test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../python/unicorn/unicorn_py3/unicorn.py     |  6 ++-
+ include/uc_priv.h                             |  5 ++-
+ include/unicorn/unicorn.h                     |  8 ++--
+ qemu/accel/tcg/tcg-runtime.c                  | 15 ++++++-
+ tests/unit/test_arm.c                         | 40 ++++++++++++++++++-
+ 5 files changed, 64 insertions(+), 10 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 59cec42c..0ae69c3e 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1586,8 +1586,10 @@ class Uc(RegStateManager):
+         hardware timers' next event and this deadline; at the deadline it
+         stops emulation (emu_start returns) with ctl_guest_cycles() at the
+         deadline's instruction, so the host can pend an interrupt at that
+-        guest time.  One-shot: cleared when it stops a sleep.  A deadline at
+-        or before the clock stops the next sleep at once.
++        guest time.  A CPU that is not sleeping stops at the first TB start
++        at or after the deadline (at most 32 instructions late).  One-shot:
++        cleared when it stops the emulation.  A deadline at or before the
++        clock stops at once.
+         """
+         self.ctl(uc.UC_CTL_WAKE_DEADLINE, uc.UC_CTL_IO_WRITE,
+                  ctypes.c_uint64(guest_cycles))
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index ca238472..2cf1cddd 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -403,8 +403,9 @@ struct uc_struct {
+     uint32_t hw_timer_count;
+     uint32_t wfe_count;       /* consecutive WFE fast-forwards (yield after N) */
+     /* UC-ADD: the host's wake deadline in guest cycles (UC_CTL_WAKE_DEADLINE):
+-     * a WFE/WFI fast-forward stops there and returns to the host.  One-shot;
+-     * UINT64_MAX = none. */
++     * a WFE/WFI fast-forward stops there, and a busy CPU at the first TB
++     * start at or after it (HELPER(uc_tb_start)); either returns to the
++     * host.  One-shot; UINT64_MAX = none. */
+     uint64_t wake_deadline;
+ 
+     /* UC-ADD: STM32 DMA controllers (configured via UC_CTL_DMA_SETUP) */
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 20e5cb14..753ba103 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -708,9 +708,11 @@ typedef enum uc_control_type {
+     // fast-forwards to the earliest of the hardware timers' next event and
+     // this deadline; at the deadline it stops emulation (uc_emu_start
+     // returns) with the clock exactly there, so the host can pend an
+-    // interrupt at that guest time.  One-shot: it is cleared when it
+-    // stops a sleep.  A deadline at or before the clock stops the next
+-    // sleep at once.  Without one nothing changes.
++    // interrupt at that guest time.  A CPU that is not sleeping stops at
++    // the first TB start at or after the deadline (at most one TB, 32
++    // instructions, late).  One-shot: it is cleared when it stops the
++    // emulation.  A deadline at or before the clock stops at once.
++    // Without one nothing changes.
+     // Write: @args = (uint64_t cycles); UINT64_MAX clears it.
+     // Read: @args = (uint64_t *cycles); UINT64_MAX when none is set.
+     UC_CTL_WAKE_DEADLINE,
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 7f4ec34c..720f8516 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -191,7 +191,20 @@ void HELPER(uc_tb_start)(void *p, uint32_t in_delay_slot, uint32_t n_insns) {
+ 
+     uc_clock_sync(uc);
+ 
+-    if (uc->irq_exit_pending && !in_delay_slot) {
++    /* UC-ADD: the host's wake deadline also stops a CPU that is not
++     * sleeping, at the first TB start at or after it: leave before this
++     * TB and end uc_emu_start (one-shot, as for a sleep). */
++    bool deadline = false;
++    if (unlikely(uc->wake_deadline != UINT64_MAX) && !in_delay_slot) {
++        uint32_t cpi = uc->cycles_per_insn ? uc->cycles_per_insn : 1;
++        if (uc->vclock * cpi >= uc->wake_deadline) {
++            uc->wake_deadline = UINT64_MAX;
++            uc_stop_for_host(uc);
++            deadline = true;
++        }
++    }
++
++    if ((deadline || uc->irq_exit_pending) && !in_delay_slot) {
+         TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, GETPC());
+         uc->irq_exit_pending = false;
+         if (uc->nested_level == 1) {
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 4cbd4527..0a3ccaf7 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -4029,12 +4029,14 @@ static void test_arm_wake_deadline(void)
+     TEST_CHECK(timx_get(uc, 0x40000800, 0x24) == 1000000 / 48000);
+     OK(uc_close(uc));
+ 
+-    /* A deadline at or before the clock stops the next sleep at once. */
++    /* A deadline at or before the clock stops at once: at the first TB
++     * start, before the WFI. */
+     uc = wake_open(1, 47999, 0xFFFF, 0, wfi, sizeof(wfi));
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_WAKE_DEADLINE, 1), (uint64_t)0));
+     OK(uc_emu_start(uc, 0x08000001, 0, 0, 100));
+     wake_clock(uc, &ic, &cyc, &dl);
+-    TEST_CHECK(cyc == 2 && ic == 1 && dl == UINT64_MAX);
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    TEST_CHECK(cyc == 0 && ic == 0 && dl == UINT64_MAX && pc == 0x08000000);
+     OK(uc_close(uc));
+ 
+     /* WFE (event register clear) the same; an odd deadline rounds up to
+@@ -4074,6 +4076,40 @@ static void test_arm_wake_deadline(void)
+     TEST_CHECK(cyc == 1000000 && dl == UINT64_MAX);
+     TEST_MSG("then stopped at %llu", (unsigned long long)cyc);
+     OK(uc_close(uc));
++
++    /* A CPU that is not sleeping stops at the first TB start at or after
++     * the deadline.  B . (one-instruction TBs, 1 cycle each): exactly. */
++    uint8_t spin[] = { 0xFE, 0xE7 };
++    uc = wake_open(0, 0, 0, 0, spin, sizeof(spin));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_WAKE_DEADLINE, 1), (uint64_t)50000));
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1000000));
++    wake_clock(uc, &ic, &cyc, &dl);
++    TEST_CHECK(cyc == 50000 && ic == 50000 && dl == UINT64_MAX);
++    TEST_MSG("busy: stopped at %llu", (unsigned long long)cyc);
++    OK(uc_close(uc));
++
++    /* 8-instruction TBs at 2 cycles: within one TB of the deadline. */
++    uint8_t nops[] = { 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++                       0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0xF8, 0xE7 };
++    uc = wake_open(1, 47999, 0xFFFF, 0, nops, sizeof(nops));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_WAKE_DEADLINE, 1), (uint64_t)100001));
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1000000));
++    wake_clock(uc, &ic, &cyc, &dl);
++    TEST_CHECK(cyc >= 100001 && cyc <= 100001 + 16 && dl == UINT64_MAX);
++    TEST_MSG("busy, 8-insn TBs: stopped at %llu", (unsigned long long)cyc);
++    OK(uc_close(uc));
++
++    /* The hub's case: a WFI wakes early for a timer interrupt (every
++     * 1000 cycles), then the CPU stays busy (B .): it still stops at the
++     * deadline, at most a handler TB (3 instructions) late. */
++    uint8_t once[] = { 0x30, 0xBF, 0xFE, 0xE7 };  /* WFI; B . */
++    uc = wake_open(1, 0, 999, 1, once, sizeof(once));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_WAKE_DEADLINE, 1), (uint64_t)1000000));
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1000000));
++    wake_clock(uc, &ic, &cyc, &dl);
++    TEST_CHECK(cyc >= 1000000 && cyc <= 1000000 + 6 && dl == UINT64_MAX);
++    TEST_MSG("wake, then busy: stopped at %llu", (unsigned long long)cyc);
++    OK(uc_close(uc));
+ }
+ 
+ /*

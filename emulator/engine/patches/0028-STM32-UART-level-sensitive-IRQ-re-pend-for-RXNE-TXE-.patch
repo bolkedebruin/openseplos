@@ -1,0 +1,139 @@
+From 79342968af40b8e3f9a0ea002cc127382361a066 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:43:47 +0100
+Subject: [PATCH 28/45] STM32 UART: level-sensitive IRQ re-pend for
+ RXNE/TXE/TC/IDLE
+
+Add uart_update_irq() and call it after DR reads, DR writes, CR1 writes and
+RX pushes, so the NVIC line stays asserted while an enabled source is
+active (as on real hardware). Needed for interrupt-driven UARTs without
+DMA, e.g. F10x UART5, where the ISR drains one byte per entry.
+
+Also add opt-in TRACE_UART_SR / TRACE_UART_WR stderr tracing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ qemu/hw/stm32/stm32_uart.c | 74 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 69 insertions(+), 5 deletions(-)
+
+diff --git a/qemu/hw/stm32/stm32_uart.c b/qemu/hw/stm32/stm32_uart.c
+index 752736f4..94ec9f78 100644
+--- a/qemu/hw/stm32/stm32_uart.c
++++ b/qemu/hw/stm32/stm32_uart.c
+@@ -22,6 +22,32 @@ static inline void uart_rx_push(UCUARTState *s, uint8_t byte)
+     s->rx_count++;
+ }
+ 
++/* Re-evaluate which UART IRQ sources are active and pend the NVIC line
++ * if any enabled source asserts.  Models the level-sensitive behaviour
++ * of the real STM32 USART, where RXNE+RXNEIE / TXE+TXEIE / TC+TCIE /
++ * IDLE+IDLEIE all keep the IRQ asserted as long as the underlying
++ * condition stays true.  Without this, after an ISR ACKs the NVIC and
++ * returns, an unprocessed-FIFO byte (RXNE still high) or an unfinished
++ * SW TX ring (TXEIE still set, TXE always 1 in this model) would never
++ * re-fire the IRQ, and per-byte ISR draining would stall.
++ *
++ * Call from any place that changes RX FIFO occupancy, IDLE state, CR1,
++ * or completes a TX byte. */
++static inline void uart_update_irq(UCUARTState *s)
++{
++    bool fire = false;
++    if ((s->cr1 & USART_CR1_RXNEIE) && s->rx_count > 0) fire = true;
++    if ((s->cr1 & USART_CR1_IDLEIE) && (s->sr & USART_SR_IDLE)) fire = true;
++    /* TXE / TC are pinned to 1 by mmio_read; their IEs alone gate firing. */
++    if (s->cr1 & USART_CR1_TXEIE) fire = true;
++    if (s->cr1 & USART_CR1_TCIE)  fire = true;
++
++    if (fire && s->uc && s->uc->nvic_set_pending_fn && s->uc->nvic_opaque) {
++        s->uc->nvic_set_pending_fn(s->uc->nvic_opaque,
++                                    (int)s->irq_exc, false);
++    }
++}
++
+ static inline uint8_t uart_rx_pop(UCUARTState *s)
+ {
+     if (s->rx_count == 0) return 0;
+@@ -46,15 +72,31 @@ uint64_t stm32_uart_mmio_read(struct uc_struct *uc, uint64_t offset,
+             val |= USART_SR_RXNE;
+         if (s->sr & USART_SR_IDLE)
+             val |= USART_SR_IDLE;
++        if (getenv("TRACE_UART_SR")) {
++            static unsigned long cnt = 0;
++            fprintf(stderr, "[UART_SR_RD #%lu] base=0x%llx val=0x%x rx_count=%u\n",
++                    ++cnt, (unsigned long long)s->base_addr, val, s->rx_count);
++            fflush(stderr);
++        }
+         return val;
+     }
+ 
+-    case STM32_USART_DR:
++    case STM32_USART_DR: {
+         /* STM32F1 v1: reading DR after reading SR clears IDLE */
+         s->sr &= ~USART_SR_IDLE;
+-        if (s->rx_count > 0)
+-            return uart_rx_pop(s);
+-        return 0;
++        uint8_t byte = (s->rx_count > 0) ? uart_rx_pop(s) : 0;
++        if (getenv("TRACE_UART_SR")) {
++            static unsigned long drcnt = 0;
++            fprintf(stderr, "[UART_DR_RD #%lu] base=0x%llx byte=0x%02x rx_after=%u\n",
++                    ++drcnt, (unsigned long long)s->base_addr, byte, s->rx_count);
++            fflush(stderr);
++        }
++        /* Level-sensitive RXNE: if the FIFO still has bytes, the IRQ
++         * line stays asserted on real HW.  Re-pend so the next ISR
++         * fires for the next byte. */
++        uart_update_irq(s);
++        return byte;
++    }
+ 
+     case STM32_USART_BRR:  return s->brr;
+     case STM32_USART_CR1:  return s->cr1;
+@@ -72,6 +114,14 @@ void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
+     UCUARTState *s = (UCUARTState *)user_data;
+     (void)uc; (void)size;
+ 
++    if (getenv("TRACE_UART_WR")) {
++        static unsigned long wcnt = 0;
++        fprintf(stderr, "[UART_WR #%lu] base=0x%llx off=0x%llx val=0x%llx\n",
++                ++wcnt, (unsigned long long)s->base_addr,
++                (unsigned long long)offset, (unsigned long long)value);
++        fflush(stderr);
++    }
++
+     switch (offset) {
+     case STM32_USART_SR:
+         s->sr &= (uint32_t)value; /* rc_w0 clearing */
+@@ -85,10 +135,19 @@ void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
+             s->tx_count++;
+         }
+         s->dr = byte;
++        /* Real HW: TXE goes low while the byte is shifting, then back
++         * high when ready for next.  We pin TXE=1 always, so as long as
++         * TXEIE remains set, the next instruction-boundary should refire
++         * the IRQ to drain the firmware's SW TX ring. */
++        uart_update_irq(s);
+         break;
+     }
+     case STM32_USART_BRR:  s->brr  = (uint32_t)value; break;
+-    case STM32_USART_CR1:  s->cr1  = (uint32_t)value; break;
++    case STM32_USART_CR1:
++        s->cr1  = (uint32_t)value;
++        /* CR1 IE bit changes can newly assert the IRQ line. */
++        uart_update_irq(s);
++        break;
+     case STM32_USART_CR2:  s->cr2  = (uint32_t)value; break;
+     case STM32_USART_CR3:  s->cr3  = (uint32_t)value; break;
+     case STM32_USART_GTPR: s->gtpr = (uint32_t)value; break;
+@@ -190,6 +249,11 @@ void stm32_uart_push_rx(UCUARTState *s, const uint8_t *data, uint32_t len)
+     for (uint32_t i = 0; i < len && s->rx_count < STM32_UART_RX_FIFO_SIZE; i++) {
+         uart_rx_push(s, data[i]);
+     }
++    /* Pend the UART IRQ if RXNEIE is set — required for non-DMA RX
++     * (e.g. STM32F10x UART5, which has no DMA channel and relies on
++     * per-byte RXNE interrupts to drain the FIFO into the firmware's
++     * SW ring buffer). */
++    uart_update_irq(s);
+ }
+ 
+ /* External API: pop TX bytes for Python to collect */

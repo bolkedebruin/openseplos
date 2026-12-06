@@ -1,0 +1,30 @@
+From 12ea1416c8c69efedc67e9e6a87b9476dad47998 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 22:11:27 +0100
+Subject: [PATCH 29/45] STM32 DMA: separate DMA2 ch4/ch5 IRQs when no shared
+ IRQ is given
+
+Connectivity line (F105/F107) has DMA2_Channel4 (IRQ 59) and
+DMA2_Channel5 (IRQ 60); the F103 high-density layout shares them. Pass
+irq_ch45_shared = 0 for separate IRQs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ qemu/hw/stm32/stm32_dma.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/qemu/hw/stm32/stm32_dma.c b/qemu/hw/stm32/stm32_dma.c
+index 9b26262e..c2f3ec6e 100644
+--- a/qemu/hw/stm32/stm32_dma.c
++++ b/qemu/hw/stm32/stm32_dma.c
+@@ -32,7 +32,9 @@ static uint32_t decode_xfer_size(uint32_t field)
+ /* Map channel index to v7m exception number */
+ static uint32_t dma_irq_exc(UCDMAState *s, int ch)
+ {
+-    if (s->num_channels == 5 && ch >= 3) {
++    /* STM32F10x high-density: DMA2 channels 4 and 5 share one IRQ.
++     * Connectivity line (F105/F107) has separate IRQs: pass shared = 0. */
++    if (s->num_channels == 5 && ch >= 3 && s->irq_ch45_shared) {
+         return s->irq_ch45_shared;
+     }
+     return s->irq_base + ch;

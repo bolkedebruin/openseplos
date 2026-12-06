@@ -1,0 +1,179 @@
+From a9a4f7d167969590f5125a5335eb04e1b72f666a Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 22:52:23 +0200
+Subject: [PATCH 17/45] Add WFE fast-forward C tests (PSC=0 and PSC=71)
+
+test_arm_hw_timer_wfe_fast_forward: verifies WFE triggers timer
+fast-forward, ISR fires, execution resumes.  Proves the
+EXCP_YIELD fix works (WFE no longer raises UC_ERR_INSN_INVALID).
+
+test_arm_hw_timer_wfe_psc71: same with PSC=71/tick_scale=2
+(Embassy STM32 config).  CCR1=100 would need 3600 instructions
+without fast-forward; with budget of 100, proves the WFE helper
+jumps directly to the timer event.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ tests/unit/test_arm.c | 142 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 142 insertions(+)
+
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index d58fddc6..0cf46028 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1833,6 +1833,144 @@ static void test_arm_hw_timer_wfi_fast_forward(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test WFE fast-forward: firmware hits WFE with a timer alarm pending.
++// WFE should fast-forward the timer, fire the ISR, and resume execution.
++// This verifies the EXCP_YIELD fix — WFE used to raise UC_ERR_INSN_INVALID.
++static void test_arm_hw_timer_wfe_fast_forward(void)
++{
++    uc_engine *uc;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
++
++    uint32_t initial_sp = 0x20002000;
++    uint32_t reset_vector = 0x08000001;
++    uint32_t nmi_vector = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset_vector, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vector, 4));
++
++    // ISR: MOVS R4, #0x42; MOVS R1, #0; STR R1,[R6,#0x10]; BX LR
++    uint8_t isr_code[] = { 0x42, 0x24, 0x00, 0x21, 0x31, 0x61, 0x70, 0x47 };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    // Main: 2 NOPs, WFE (0xBF20), 8 NOPs, B .
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF,  // 2 NOPs
++        0x20, 0xBF,              // WFE
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,             // B .
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int sp = 0x20002000, xpsr = (1 << 24), r4 = 0, r6 = 0x40000800;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=0
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 100;     OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1=100
++    val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=CC1IE
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 40));
++
++    // ISR must have run (WFE fast-forwarded to CCR1=100, ISR fired)
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x42);
++
++    // Back in thread mode
++    int xpsr_val;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    // Timer advanced past CCR1
++    uint32_t cnt;
++    OK(uc_mem_read(uc, 0x40000824, &cnt, 4));
++    TEST_CHECK(cnt >= 100);
++
++    OK(uc_close(uc));
++}
++
++// Test WFE fast-forward with PSC=71/tick_scale=2 (Embassy config).
++// CCR1=100 needs 3600 instructions normally. WFE should fast-forward
++// directly without executing 3600 NOPs.
++static void test_arm_hw_timer_wfe_psc71(void)
++{
++    uc_engine *uc;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)2));
++
++    uint32_t initial_sp = 0x20002000;
++    uint32_t reset_vector = 0x08000001;
++    uint32_t nmi_vector = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset_vector, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vector, 4));
++
++    uint8_t isr_code[] = { 0x99, 0x24, 0x00, 0x21, 0x31, 0x61, 0x70, 0x47 };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF,
++        0x20, 0xBF,  // WFE
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int sp = 0x20002000, xpsr = (1 << 24), r4 = 0, r6 = 0x40000800;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++
++    uint32_t val;
++    val = 71;      OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=71
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 100;     OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1=100
++    val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=CC1IE
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    // Budget of 100 insns (much less than 3600 needed without fast-forward)
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 100));
++
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x99);
++
++    int xpsr_val;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    uint32_t cnt;
++    OK(uc_mem_read(uc, 0x40000824, &cnt, 4));
++    TEST_CHECK(cnt >= 98);
++
++    OK(uc_close(uc));
++}
++
+ /* ------------------------------------------------------------------
+  * NVIC core logic tests (Phase 2)
+  *
+@@ -3097,6 +3235,10 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               * is now in cpu_loop_exec_tb instead. */
+              {"test_arm_hw_timer_wfi_fast_forward",
+               test_arm_hw_timer_wfi_fast_forward},
++             {"test_arm_hw_timer_wfe_fast_forward",
++              test_arm_hw_timer_wfe_fast_forward},
++             {"test_arm_hw_timer_wfe_psc71",
++              test_arm_hw_timer_wfe_psc71},
+              {"test_arm_nvic_set_clear_basic",
+               test_arm_nvic_set_clear_basic},
+              {"test_arm_nvic_priority_order",

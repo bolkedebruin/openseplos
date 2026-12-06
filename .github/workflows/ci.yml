@@ -1,0 +1,166 @@
+# Every push and pull request: the host tests, the firmware (default and
+# its variants, with the flash budget), the bootloader, the installer pack,
+# and the emulator's unit tests. The images uploaded here are built from an
+# unpatched cargo registry: patches/apply.sh (the emulator-only
+# embassy-stm32 workaround) runs only in integration.yml, whose caches are
+# kept apart (rust-cache `key`).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The app region: 0x08008000 up to the bootloader marker page 0x0803D000
+  # (memory.x, TODO.md "Flash budget").
+  FLASH_BUDGET: 217088
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: host
+      - name: cargo test-host
+        run: cargo test-host
+      - name: cargo test -p bootimage
+        run: cargo test -p bootimage
+      # No `cargo fmt --check`: the tree is not rustfmt-formatted.
+
+  firmware:
+    name: Firmware, bootloader, installer
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install arm-none-eabi binutils
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends binutils-arm-none-eabi
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-unpatched
+      - name: The cargo registry is not patched for the emulator
+        run: |
+          cargo fetch
+          if grep -rqs 'Unicorn-fork TCG DCE' "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/embassy-stm32-0.6.0/src/usart/buffered.rs; then
+            echo "::error::embassy-stm32 in the cargo registry carries patches/apply.sh: not for release images"
+            exit 1
+          fi
+      - name: Short commit
+        run: echo "SHORT_SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+      - name: cargo check-fw
+        run: cargo check-fw
+      - name: Build the firmware (default, bank-can, c-limits, installer)
+        run: |
+          mkdir -p dist
+          for v in default bank-can c-limits stage0-install; do
+            feats=(); [ "$v" = default ] || feats=(--features "$v")
+            env -u DEFMT_LOG cargo build-fw --release "${feats[@]}"
+            case "$v" in
+              default) name="openseplos-$SHORT_SHA" ;;
+              stage0-install) name="openseplos-installer-$SHORT_SHA" ;;
+              *) name="openseplos-$v-$SHORT_SHA" ;;
+            esac
+            cp target/thumbv7m-none-eabi/release/openseplos "dist/$name.elf"
+          done
+      - name: Flash budget
+        run: |
+          {
+            echo "### Flash budget (app region, $FLASH_BUDGET bytes)"
+            echo
+            echo "| Image | text + data | free |"
+            echo "|---|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          over=0
+          for elf in dist/*.elf; do
+            read -r text data _ < <(arm-none-eabi-size -B "$elf" | awk 'NR == 2 { print $1, $2, $3 }')
+            used=$((text + data))
+            free=$((FLASH_BUDGET - used))
+            echo "$(basename "$elf"): $used bytes, $free free"
+            echo "| $(basename "$elf" .elf) | $used | $free |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$free" -lt 0 ]; then
+              echo "::error::$(basename "$elf"): $used bytes, over the $FLASH_BUDGET-byte app region by $((-free))"
+              over=1
+            fi
+          done
+          exit "$over"
+      - name: Update images (mkimage.py)
+        run: |
+          python3 tools/mkimage.py "dist/openseplos-$SHORT_SHA.elf" "dist/openseplos-$SHORT_SHA.ehex"
+          cp "dist/openseplos-$SHORT_SHA.ehex" dist/openseplos.ehex
+          for v in bank-can c-limits; do
+            python3 tools/mkimage.py "dist/openseplos-$v-$SHORT_SHA.elf" "dist/openseplos-$v-$SHORT_SHA.ehex"
+          done
+      - name: Bootloader (osbl.py build)
+        run: python3 tools/osbl/osbl.py build
+      - name: Installer pack (osbl.py pack)
+        run: |
+          python3 tools/osbl/osbl.py pack --no-build \
+            --normal-elf "dist/openseplos-$SHORT_SHA.elf" \
+            --installer-elf "dist/openseplos-installer-$SHORT_SHA.elf"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseplos-firmware-${{ env.SHORT_SHA }}
+          path: |
+            dist/*.elf
+            dist/*.ehex
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseplos-bootloader-${{ env.SHORT_SHA }}
+          path: |
+            target/osbl/slot_a.bin
+            target/osbl/slot_b.bin
+            target/osbl/stage0.bin
+            target/osbl/*.elf
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseplos-installer-${{ env.SHORT_SHA }}
+          path: target/openseplos-installer/
+          if-no-files-found: error
+
+  emulator-unit:
+    name: Emulator unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential cmake pkg-config
+      - name: Cache the engine
+        uses: actions/cache@v4
+        with:
+          path: emulator/engine/build
+          key: unicorn-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('emulator/engine/patches/**', 'emulator/engine/build.sh') }}
+      - name: Build the engine
+        run: emulator/engine/build.sh
+      - uses: astral-sh/setup-uv@v6
+      - name: Emulator venv
+        working-directory: emulator
+        run: LIBUNICORN_PATH="$PWD/engine/build/lib" uv sync --locked
+      - name: Emulator unit tests
+        working-directory: emulator
+        run: LIBUNICORN_PATH="$PWD/engine/build/lib" uv run --no-sync python -m unittest discover -s . -p 'test_*.py'
+      - name: Bridge unit tests
+        working-directory: emulator/bridge
+        run: LIBUNICORN_PATH="$PWD/../engine/build/lib" uv run --project .. --no-sync python -m unittest discover -s . -p 'test_*.py'

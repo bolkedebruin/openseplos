@@ -1,0 +1,49 @@
+Description: Workaround for Unicorn-fork TCG DCE bug affecting UART TX path.
+
+The fork's dead-code-elimination pass incorrectly eliminates instructions in
+the `on_interrupt` TX path when a preceding IT block wrote APSR flags:
+
+  1. The SR reload + lsls.S + bmi chain at the "if sr(r).read().txe()" site
+     gets eliminated because TCG thinks the IT-block's earlier flag write
+     still satisfies the bmi.  Without this chain, the TX branch never fires.
+
+  2. The `tdr(r).write_volatile(buf[0])` MMIO store is also eliminated
+     (separate DCE instance), so DR never gets written even when the branch
+     logic would be correct.
+
+Inserting volatile stores to a dedicated static RAM address provides an
+unambiguous side effect TCG refuses to eliminate, forcing surrounding
+instructions to be retained.
+
+Root cause is in the Unicorn fork's TCG liveness_pass_1 and should be fixed
+there.  This patch is a temporary workaround for emulator testing only; do
+NOT ship this with real firmware.
+
+Affects: embassy-stm32 0.6.0, src/usart/buffered.rs
+
+--- a/src/usart/buffered.rs
++++ b/src/usart/buffered.rs
+@@ -103,6 +103,12 @@ unsafe fn on_interrupt(r: Regs, state: &'static State) {
+     }
+
+     // TX
++    // Workaround for Unicorn-fork TCG DCE bug: force a volatile store to
++    // a dedicated scratch RAM location — unambiguous side effect TCG
++    // refuses to eliminate.  Without this, the SR reload + lsls + bmi
++    // chain below is elided (bmi reads stale APSR from earlier IT block).
++    static mut SCRATCH: u32 = 0;
++    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SCRATCH), 0xA5A5_A5A5); }
+     if sr(r).read().txe() {
+         let mut tx_reader = state.tx_buf.reader();
+         let buf = tx_reader.pop_slice();
+@@ -120,6 +126,10 @@ unsafe fn on_interrupt(r: Regs, state: &'static State) {
+
+             half_duplex_set_rx_tx_before_write(&r, state.half_duplex_readback.load(Ordering::Relaxed));
+
++            // Unicorn-fork TCG DCE workaround: force a volatile scratch
++            // write so the tdr(r).write_volatile below is not elided.
++            static mut SCRATCH2: u32 = 0;
++            unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SCRATCH2), 0x5A5A_5A5A); }
+             tdr(r).write_volatile(buf[0].into());
+             tx_reader.pop_done(1);
+         } else {

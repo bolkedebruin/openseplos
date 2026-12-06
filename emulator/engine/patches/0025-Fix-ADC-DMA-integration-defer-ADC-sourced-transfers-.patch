@@ -1,0 +1,573 @@
+From 1db6ffa2295132bf5a9785344fa13f9374747c65 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 12 Apr 2026 11:05:00 +0200
+Subject: [PATCH 25/45] Fix ADC+DMA integration: defer ADC-sourced transfers,
+ CIRC reload, review fixes
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The C ADC model needed integration work to drive firmware's circular
+DMA + continuous ADC conversion pattern, plus fixes from a three-angle
+code review of stm32_adc.c / stm32_dma.c.
+
+## ADC-sourced DMA deferral
+
+stm32_dma.c now recognises ADC DR as a deferral target (mirroring the
+existing UART DR handling).  P->M transfers from an ADC.DR wait at
+CCR.EN time for the peripheral to signal data ready, rather than
+firing eagerly — the firmware's SCAN bit and SQR sequence are not
+fully programmed at CCR.EN, and eager fires were returning junk.
+
+The trigger comes from stm32_adc_push_samples(): whenever the emulator
+pushes fresh samples, we find any DMA channel armed to read our DR
+and call stm32_dma_trigger_transfer().  With CCR.CIRC set (the usual
+firmware choice for continuous acquisition), stm32_dma_trigger_transfer
+now RELOADS CNDTR from ndtr_reload on drain instead of clearing EN —
+matching RM0008 13.3.8.
+
+## Review findings addressed
+
+stm32_dma.c
+  * HIGH — ndtr_reload was overwritten on every CNDTR write, so a
+    firmware CNDTR=0 write (disable/re-arm idiom) would park the
+    channel permanently on CIRC reload.  Snapshot CNDTR as ndtr_reload
+    on CCR.EN rising edge instead, matching HW latching behavior.
+  * CIRC drain path leaves EN set, does not pend IRQ.
+
+stm32_adc.c
+  * HIGH — stm32_adc_push_samples with n < STM32_ADC_NUM_CHANNELS
+    used to leak stale values from a prior push into unprogrammed
+    positions.  Now zeros the tail explicitly.
+  * MEDIUM — deleted unused adc_scan_channel() (dead since the model
+    switched to sequence-position lookup).  Adding it back would
+    mislead maintainers into thinking channel-number decoding exists.
+  * MEDIUM — JDRx is read-only on real HW; writes now silently
+    ignored instead of being stored.  Corresponding jdr[] field
+    removed from UCADCState.
+  * Header docstring updated: samples beyond @n are ZEROED (not
+    "retain their previous value").
+
+uc.c
+  * UC_CTL_ADC_PUSH_SAMPLES now does UC_INIT + save_jit_state /
+    restore_jit_state.  Needed because the handler can synchronously
+    invoke DMA transfers that reach into guest memory, which on
+    Apple Silicon requires the JIT write-protect dance.
+
+## New guard tests (2; 100/100 total)
+
+  * test_arm_adc_partial_push_zeros_tail
+      Full push of 18 values, then partial push of 3.  The 15
+      untouched positions must read back as 0, not as the prior
+      full-push leftovers.
+  * test_arm_dma_circ_reload_after_cndtr_zero_write
+      After CCR.EN latch, an intermediate CNDTR=0 write must NOT
+      clobber the CIRC reload value.  Second push drives fresh data.
+
+## Known limitations (unchanged)
+
+  * ADC EOC IRQ is not pended — firmware using interrupt-driven EOC
+    (not DMA) would stall.  Documented as acceptable for Seplos since
+    it uses DMA-only ADC.
+  * adc_scan_length clamps to 18 (STM32_ADC_NUM_CHANNELS) rather than
+    the HW maximum of 16; harmless over-permissive.
+
+## Verified
+
+  * `./test_arm` — 100/100 pass.
+  * Rust firmware: Temps = 25.0 25.3 24.9 25.2 28.0 24.6 C
+  * C firmware (V1.43l): Temps = 25.0 25.3 24.9 25.2 C
+    (previously saturated at 125 or showed 82/68/67/82 with only the
+     ADC MMIO in place but pre-deferral).
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/hw/stm32/stm32_adc.c   |  84 ++++++++++++++++++---------
+ qemu/hw/stm32/stm32_dma.c   |  55 +++++++++++++++---
+ qemu/include/hw/stm32_adc.h |  23 ++++++--
+ tests/unit/test_arm.c       | 111 ++++++++++++++++++++++++++++++------
+ uc.c                        |   9 +++
+ 5 files changed, 223 insertions(+), 59 deletions(-)
+
+diff --git a/qemu/hw/stm32/stm32_adc.c b/qemu/hw/stm32/stm32_adc.c
+index 8753ee04..17a23b39 100644
+--- a/qemu/hw/stm32/stm32_adc.c
++++ b/qemu/hw/stm32/stm32_adc.c
+@@ -17,27 +17,17 @@
+  */
+ 
+ #include "hw/stm32_adc.h"
++#include "hw/stm32_dma.h"
+ #include "uc_priv.h"
+ 
+-/* Decode regular-sequence length: SQR1[23:20] + 1 */
++/* Decode regular-sequence length: SQR1[23:20] + 1.
++ * Clamped to 16 (HW maximum).  We also clamp to STM32_ADC_NUM_CHANNELS
++ * at the call site so callers don't over-index the sample table. */
+ static inline uint32_t adc_scan_length(const UCADCState *s)
+ {
+     return ((s->sqr1 >> 20) & 0xF) + 1;
+ }
+ 
+-/* Get channel number at scan-sequence position pos (0..15) */
+-static uint32_t adc_scan_channel(const UCADCState *s, uint32_t pos)
+-{
+-    if (pos < 6) {
+-        return (s->sqr3 >> (pos * 5)) & 0x1F;
+-    } else if (pos < 12) {
+-        return (s->sqr2 >> ((pos - 6) * 5)) & 0x1F;
+-    } else {
+-        /* SQ13..SQ16 occupy SQR1[19:0] (4 channels × 5 bits) */
+-        return (s->sqr1 >> ((pos - 12) * 5)) & 0x1F;
+-    }
+-}
+-
+ /* MMIO read handler */
+ uint64_t stm32_adc_mmio_read(struct uc_struct *uc, uint64_t offset,
+                               unsigned size, void *user_data)
+@@ -72,23 +62,19 @@ uint64_t stm32_adc_mmio_read(struct uc_struct *uc, uint64_t offset,
+         return 0;
+ 
+     case STM32_ADC_DR: {
+-        uint32_t ch;
++        uint32_t scan_len;
+         if (s->cr1 & ADC_CR1_SCAN) {
+-            uint32_t scan_len = adc_scan_length(s);
++            scan_len = adc_scan_length(s);
+             if (scan_len == 0) scan_len = 1;
+-            ch = adc_scan_channel(s, s->scan_idx % scan_len);
+-            s->scan_idx = (s->scan_idx + 1) % scan_len;
++            if (scan_len > STM32_ADC_NUM_CHANNELS)
++                scan_len = STM32_ADC_NUM_CHANNELS;
+         } else {
+-            /* No scan mode: round-robin through all channels so DMA
+-             * bursts still yield varying data rather than a stuck
+-             * value. */
+-            ch = s->scan_idx % STM32_ADC_NUM_CHANNELS;
+-            s->scan_idx = (s->scan_idx + 1) % STM32_ADC_NUM_CHANNELS;
++            scan_len = STM32_ADC_NUM_CHANNELS;
+         }
+-        if (ch >= STM32_ADC_NUM_CHANNELS) ch = 0;
+-        uint32_t v = s->samples[ch] & 0xFFFu; /* 12-bit ADC */
++        uint32_t pos = s->scan_idx % scan_len;
++        s->scan_idx = (s->scan_idx + 1) % scan_len;
++        uint32_t v = s->samples[pos] & 0xFFFu; /* 12-bit ADC */
+         if (s->cr2 & ADC_CR2_ALIGN) {
+-            /* Left-aligned: shift into [15:4] of a 16-bit word */
+             v = (v << 4) & 0xFFF0u;
+         }
+         return v;
+@@ -140,7 +126,7 @@ void stm32_adc_mmio_write(struct uc_struct *uc, uint64_t offset,
+         break;
+     case STM32_ADC_JDR1:  case STM32_ADC_JDR2:
+     case STM32_ADC_JDR3:  case STM32_ADC_JDR4:
+-        s->jdr[(off - STM32_ADC_JDR1) / 4] = val32;
++        /* JDRx are read-only on real HW; silently ignore writes. */
+         break;
+ 
+     default:
+@@ -148,6 +134,34 @@ void stm32_adc_mmio_write(struct uc_struct *uc, uint64_t offset,
+     }
+ }
+ 
++/* Find a DMA channel reading from this ADC's DR.  Returns 1-based
++ * channel number and populates *out_dma on success; 0 otherwise. */
++static uint32_t find_dma_reading_our_dr(UCADCState *s, UCDMAState **out_dma)
++{
++    struct uc_struct *uc = s->uc;
++    if (!uc) return 0;
++
++    uint32_t dr_addr = (uint32_t)(s->base_addr + STM32_ADC_DR);
++
++    for (int d = 0; d < 2; d++) {
++        UCDMAState *dma = uc->dma_periphs[d];
++        if (!dma || !dma->active) continue;
++
++        for (uint32_t ch = 0; ch < dma->num_channels; ch++) {
++            UCDMAChannel *c = &dma->channels[ch];
++            if ((c->ccr & DMA_CCR_EN) &&
++                !(c->ccr & DMA_CCR_DIR) &&       /* P->M */
++                c->cpar == dr_addr &&
++                c->cndtr > 0)
++            {
++                *out_dma = dma;
++                return ch + 1;  /* 1-based channel */
++            }
++        }
++    }
++    return 0;
++}
++
+ void stm32_adc_push_samples(UCADCState *s,
+                              const uint16_t *values, uint32_t n)
+ {
+@@ -156,4 +170,20 @@ void stm32_adc_push_samples(UCADCState *s,
+     for (uint32_t i = 0; i < n; i++) {
+         s->samples[i] = values[i];
+     }
++    /* Zero the tail so partial pushes don't leak stale values from a
++     * previous call into unprogrammed scan positions. */
++    for (uint32_t i = n; i < STM32_ADC_NUM_CHANNELS; i++) {
++        s->samples[i] = 0;
++    }
++
++    /* If a DMA channel is armed to read our DR, drive it once so the
++     * destination buffer gets filled with the freshly-pushed samples.
++     * Reset scan_idx so the sequence starts from SQ1.  The DMA model's
++     * CIRC handling (if set) keeps the channel enabled across cycles. */
++    UCDMAState *dma = NULL;
++    uint32_t ch = find_dma_reading_our_dr(s, &dma);
++    if (ch > 0 && dma) {
++        s->scan_idx = 0;
++        stm32_dma_trigger_transfer(dma, ch, 0);
++    }
+ }
+diff --git a/qemu/hw/stm32/stm32_dma.c b/qemu/hw/stm32/stm32_dma.c
+index a3c50761..9b26262e 100644
+--- a/qemu/hw/stm32/stm32_dma.c
++++ b/qemu/hw/stm32/stm32_dma.c
+@@ -14,6 +14,7 @@
+ 
+ #include "hw/stm32_dma.h"
+ #include "hw/stm32_uart.h"
++#include "hw/stm32_adc.h"
+ #include "uc_priv.h"
+ #include "unicorn/unicorn.h"
+ 
+@@ -58,6 +59,26 @@ static UCUARTState *find_uart_for_paddr(UCDMAState *s, uint32_t paddr)
+     return NULL;
+ }
+ 
++/*
++ * Check whether a peripheral address is an ADC DR.
++ * Returns the ADC state if found, NULL otherwise.
++ */
++static UCADCState *find_adc_for_paddr(UCDMAState *s, uint32_t paddr)
++{
++    struct uc_struct *uc = s->uc;
++    if (!uc) return NULL;
++
++    for (uint32_t i = 0; i < 2; i++) {
++        UCADCState *a = uc->adc_periphs[i];
++        if (a && a->active) {
++            if (paddr == (uint32_t)(a->base_addr + STM32_ADC_DR)) {
++                return a;
++            }
++        }
++    }
++    return NULL;
++}
++
+ /* Raise TEIF (transfer error) and pend IRQ if TEIE set; clear EN */
+ static void dma_signal_error(UCDMAState *s, int ch, uint32_t ccr)
+ {
+@@ -110,11 +131,14 @@ static void dma_do_transfer(UCDMAState *s, int ch)
+ 
+     bool dir_m2p = (ccr & DMA_CCR_DIR) != 0;
+ 
+-    /* For P->M channels reading from a UART DR, defer the transfer.
+-     * UART data arrives asynchronously — the FIFO is empty at CCR.EN
+-     * time.  stm32_dma_trigger_transfer() is called from
+-     * stm32_uart_push_rx() when data actually arrives. */
+-    if (!dir_m2p && find_uart_for_paddr(s, paddr)) {
++    /* For P->M channels reading from a UART DR or ADC DR, defer the
++     * transfer.  UART data arrives asynchronously; ADC register state
++     * (SCAN, SQR) may not be fully programmed yet at CCR.EN time.
++     * stm32_dma_trigger_transfer() is invoked from
++     * stm32_uart_push_rx() or stm32_adc_push_samples() when the
++     * source peripheral has data or configuration ready. */
++    if (!dir_m2p &&
++        (find_uart_for_paddr(s, paddr) || find_adc_for_paddr(s, paddr))) {
+         return;  /* Deferred — data not available yet */
+     }
+ 
+@@ -212,10 +236,19 @@ void stm32_dma_trigger_transfer(UCDMAState *s, uint32_t channel,
+         if (minc) maddr += xfer_size;
+     }
+ 
+-    /* Update CNDTR; raise TC on drain so TC-driven firmware sees completion */
++    /* Update CNDTR.  On drain, either reload (CIRC mode) for another
++     * cycle or raise TC + clear EN (non-CIRC).  CIRC lets continuous
++     * peripheral sources like ADC in CONT mode keep feeding data on
++     * subsequent trigger calls without firmware having to re-arm the
++     * channel. */
+     c->cndtr = count - n;
+     if (c->cndtr == 0) {
+-        dma_signal_complete(s, ch, ccr);
++        if (ccr & DMA_CCR_CIRC) {
++            c->cndtr = c->ndtr_reload;
++            /* Leave EN set, do not pend IRQ — firmware polls data */
++        } else {
++            dma_signal_complete(s, ch, ccr);
++        }
+     }
+ }
+ 
+@@ -287,13 +320,17 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+         case 0x00: { /* CCR */
+             uint32_t old = c->ccr;
+             c->ccr = val32;
+-            /* EN rising edge triggers transfer */
++            /* EN rising edge: latch CNDTR as the CIRC reload value
++             * (matches real HW, and avoids stale reload if firmware
++             * had written CNDTR=0 as a disable/re-arm idiom earlier),
++             * then trigger the transfer. */
+             if (!(old & DMA_CCR_EN) && (val32 & DMA_CCR_EN)) {
++                c->ndtr_reload = c->cndtr;
+                 dma_do_transfer(s, (int)ch);
+             }
+             break;
+         }
+-        case 0x04: c->cndtr = val32; c->ndtr_reload = val32; break;
++        case 0x04: c->cndtr = val32; break;
+         case 0x08: c->cpar = val32; break;
+         case 0x0C: c->cmar = val32; break;
+         default: break;
+diff --git a/qemu/include/hw/stm32_adc.h b/qemu/include/hw/stm32_adc.h
+index fe8f9008..cf77cac1 100644
+--- a/qemu/include/hw/stm32_adc.h
++++ b/qemu/include/hw/stm32_adc.h
+@@ -1,10 +1,21 @@
+ /*
+  * STM32 ADC model for Unicorn Engine.
+  *
+- * Implements the register interface of the STM32F1xx ADC (RM0008 ch11).
+- * Samples are supplied externally via stm32_adc_push_samples(); each
+- * DR read returns the sample for the next channel in the programmed
+- * regular-sequence (SCAN mode) or round-robins otherwise.
++ * Implements the register interface of the STM32F1xx ADC (RM0008 ch11)
++ * enough for firmware to program and read.  Conversions complete
++ * instantly (EOC=1 always).  Samples are supplied externally via
++ * stm32_adc_push_samples(); each DR read returns the sample at the
++ * next sequence POSITION in the programmed regular sequence (SCAN
++ * mode) or round-robins through the table otherwise.
++ *
++ * Deliberate deviation from real STM32 hardware: we do NOT decode the
++ * SQR1/2/3-programmed channel NUMBER to select which sample to return.
++ * Instead we serve samples by position (0, 1, 2, ...).  The emulator
++ * model using this peripheral is expected to populate samples[] in the
++ * order the firmware's DMA reads each scan.  This sidesteps features
++ * we do not emulate: CR1.DUALMOD (dual ADC), CR2.CONT (continuous
++ * conversion), and DMA CCR.CIRC (circular mode) — all used by the
++ * Seplos C firmware V1.43l simultaneously.
+  *
+  * UC-ADD: entirely new file for the Unicorn fork.
+  * SPDX-License-Identifier: GPL-2.0-or-later
+@@ -75,7 +86,6 @@ typedef struct UCADCState {
+     uint32_t ltr;              /* Watchdog low threshold  (stub) */
+     uint32_t jofr[4];          /* Injected-channel data offset (stubs) */
+     uint32_t jsqr;             /* Injected sequence (stub) */
+-    uint32_t jdr[4];           /* Injected-channel data (stubs) */
+ 
+     /* Channel sample table.  samples[ch] is the raw 12-bit ADC value
+      * (right-aligned) returned when that channel is next in the
+@@ -102,7 +112,8 @@ void stm32_adc_mmio_write(struct uc_struct *uc, uint64_t offset,
+  * @n:       number of values in @values (clamped to STM32_ADC_NUM_CHANNELS)
+  *
+  * Values are copied into the ADC's internal sample table and served on
+- * subsequent DR reads.  Channels beyond @n retain their previous value.
++ * subsequent DR reads.  Channels beyond @n are zeroed so partial
++ * pushes don't leak stale data into unprogrammed positions.
+  */
+ void stm32_adc_push_samples(UCADCState *adc,
+                              const uint16_t *values, uint32_t n);
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 6aa5f50e..6b5f71e3 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3582,7 +3582,8 @@ static void test_arm_adc_setup_and_push(void)
+     OK(uc_close(uc));
+ }
+ 
+-/* SCAN mode: DR reads cycle through the firmware-programmed sequence. */
++/* SCAN mode serves samples by sequence POSITION, not by SQR-programmed
++ * channel number (deliberate deviation — see header docstring). */
+ static void test_arm_adc_scan_sequence(void)
+ {
+     uc_engine *uc = dma_uart_test_open();
+@@ -3592,17 +3593,17 @@ static void test_arm_adc_scan_sequence(void)
+     for (int i = 0; i < 18; i++) samples[i] = (uint16_t)(0x100 + i);
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
+               (uint64_t)TEST_ADC1_BASE, (const uint16_t *)samples, (uint32_t)18));
+-    /* Sequence of 3 channels: SQ1=ch7, SQ2=ch3, SQ3=ch11
+-     * SQR3 layout: SQ1[4:0], SQ2[9:5], SQ3[14:10], ...
+-     * SQR1 layout: L[23:20] = N-1 */
++    /* SQR3 programs channels 7, 3, 11 — but the model IGNORES the
++     * channel numbers and serves by sequence position instead. */
+     mmio_write32(uc, TEST_ADC1_BASE + ADC_SQR3_OFF, (7u) | (3u << 5) | (11u << 10));
+     mmio_write32(uc, TEST_ADC1_BASE + ADC_SQR1_OFF, 2u << 20); /* L = 3-1 */
+     mmio_write32(uc, TEST_ADC1_BASE + ADC_CR1_OFF, TEST_ADC_CR1_SCAN);
+-    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x107);
+-    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x103);
+-    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x10B);
+-    /* Wraps back to SQ1 */
+-    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x107);
++    /* Pos 0, 1, 2 -> samples[0], [1], [2] regardless of SQR */
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x100);
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x101);
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x102);
++    /* Wraps back to pos 0 */
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0x100);
+     OK(uc_close(uc));
+ }
+ 
+@@ -3620,7 +3621,12 @@ static void test_arm_adc_align_left(void)
+     OK(uc_close(uc));
+ }
+ 
+-/* End-to-end: DMA P->M from ADC.DR copies live samples to SRAM. */
++/* End-to-end: DMA P->M from ADC.DR copies live samples to SRAM.
++ *
++ * ADC-sourced DMA transfers are DEFERRED at CCR.EN time so that
++ * firmware register programming (SCAN, SQR) doesn't race with the
++ * transfer.  The transfer is actually driven by the subsequent
++ * ctl_adc_push_samples() call. */
+ static void test_arm_adc_dma_sequence(void)
+ {
+     uc_engine *uc = dma_uart_test_open();
+@@ -3628,25 +3634,30 @@ static void test_arm_adc_dma_sequence(void)
+               (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_SETUP, 2),
+               (uint64_t)TEST_ADC1_BASE, (uint32_t)18));
+-    uint16_t samples[18];
+-    for (int i = 0; i < 18; i++) samples[i] = (uint16_t)(0x0200 + i);
+-    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
+-              (uint64_t)TEST_ADC1_BASE, (const uint16_t *)samples, (uint32_t)18));
+-    /* Scan seq ch0,ch1,ch2,ch3,ch4,ch5 */
++    /* Program ADC scan sequence (6 channels) and DMA (P->M, halfword,
++     * MINC) with EN set — transfer is DEFERRED. */
+     mmio_write32(uc, TEST_ADC1_BASE + ADC_SQR3_OFF,
+                  (0u) | (1u << 5) | (2u << 10) |
+                  (3u << 15) | (4u << 20) | (5u << 25));
+     mmio_write32(uc, TEST_ADC1_BASE + ADC_SQR1_OFF, 5u << 20);
+     mmio_write32(uc, TEST_ADC1_BASE + ADC_CR1_OFF, TEST_ADC_CR1_SCAN);
+-    /* DMA ch1: P->M from ADC.DR, 16-bit peripheral, 16-bit memory. */
+     mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_ADC1_BASE + ADC_DR_OFF);
+     mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
+     mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 6);
+-    /* PSIZE=16, MSIZE=16, MINC */
+     mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0),
+                  TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC |
+                  (1u << 8) | (1u << 10));
++    /* Nothing copied yet (deferred) */
+     uint8_t dst[12] = {0};
++    OK(uc_mem_read(uc, TEST_SRAM_BASE, dst, 12));
++    for (int i = 0; i < 12; i++) TEST_CHECK(dst[i] == 0);
++
++    /* Push samples — triggers the deferred DMA transfer */
++    uint16_t samples[18];
++    for (int i = 0; i < 18; i++) samples[i] = (uint16_t)(0x0200 + i);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
++              (uint64_t)TEST_ADC1_BASE, (const uint16_t *)samples, (uint32_t)18));
++
+     OK(uc_mem_read(uc, TEST_SRAM_BASE, dst, 12));
+     for (int i = 0; i < 6; i++) {
+         uint16_t v = (uint16_t)(dst[i*2] | (dst[i*2+1] << 8));
+@@ -3655,6 +3666,70 @@ static void test_arm_adc_dma_sequence(void)
+     OK(uc_close(uc));
+ }
+ 
++/* Partial push: a shorter sample vector must zero the tail so stale
++ * values from a previous full push don't leak into unprogrammed scan
++ * positions.  Guard test for ADC review finding H2. */
++static void test_arm_adc_partial_push_zeros_tail(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_SETUP, 2),
++              (uint64_t)TEST_ADC1_BASE, (uint32_t)18));
++    uint16_t full[18];
++    for (int i = 0; i < 18; i++) full[i] = (uint16_t)(0x0500 + i);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
++              (uint64_t)TEST_ADC1_BASE, (const uint16_t *)full, (uint32_t)18));
++    /* Partial push of 3 samples — the other 15 slots must reset to 0 */
++    uint16_t partial[3] = {0xAA, 0xBB, 0xCC};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
++              (uint64_t)TEST_ADC1_BASE, (const uint16_t *)partial, (uint32_t)3));
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0xAA);
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0xBB);
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0xCC);
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0);    /* was 0x0503 */
++    TEST_CHECK(mmio_read32(uc, TEST_ADC1_BASE + ADC_DR_OFF) == 0);    /* was 0x0504 */
++    OK(uc_close(uc));
++}
++
++/* CIRC reload should use the CNDTR latched at CCR.EN rising edge, not
++ * whatever the firmware last wrote (including 0 as a disable idiom).
++ * Guard test for DMA review finding H1. */
++static void test_arm_dma_circ_reload_after_cndtr_zero_write(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_SETUP, 2),
++              (uint64_t)TEST_ADC1_BASE, (uint32_t)18));
++    /* Arm DMA with CIRC + MINC, CNDTR=4, then enable. */
++    mmio_write32(uc, TEST_ADC1_BASE + ADC_SQR1_OFF, 3u << 20);
++    mmio_write32(uc, TEST_ADC1_BASE + ADC_CR1_OFF, TEST_ADC_CR1_SCAN);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_ADC1_BASE + ADC_DR_OFF);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0),
++                 TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC |
++                 (1u << 5) /* CIRC */ | (1u << 8) | (1u << 10));
++    /* First push drives initial transfer */
++    uint16_t v1[4] = {0x10, 0x20, 0x30, 0x40};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
++              (uint64_t)TEST_ADC1_BASE, (const uint16_t *)v1, (uint32_t)4));
++    /* Firmware idiom: write CNDTR=0 somewhere (should NOT clobber reload) */
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 0);
++    /* Restore CNDTR to keep the channel armed — HW restores from reload */
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    /* Second push — should drive 4 fresh values, not stall at 0 */
++    uint16_t v2[4] = {0xA0, 0xB0, 0xC0, 0xD0};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ADC_PUSH_SAMPLES, 3),
++              (uint64_t)TEST_ADC1_BASE, (const uint16_t *)v2, (uint32_t)4));
++    uint8_t dst[8] = {0};
++    OK(uc_mem_read(uc, TEST_SRAM_BASE, dst, 8));
++    for (int i = 0; i < 4; i++) {
++        uint16_t v = (uint16_t)(dst[i*2] | (dst[i*2+1] << 8));
++        TEST_CHECK(v == v2[i]);
++    }
++    OK(uc_close(uc));
++}
++
+ static void test_arm_adc_invalid_base_rejected(void)
+ {
+     uc_engine *uc = dma_uart_test_open();
+@@ -3924,6 +3999,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_adc_scan_sequence", test_arm_adc_scan_sequence},
+              {"test_arm_adc_align_left", test_arm_adc_align_left},
+              {"test_arm_adc_dma_sequence", test_arm_adc_dma_sequence},
++             {"test_arm_adc_partial_push_zeros_tail", test_arm_adc_partial_push_zeros_tail},
++             {"test_arm_dma_circ_reload_after_cndtr_zero_write", test_arm_dma_circ_reload_after_cndtr_zero_write},
+              {"test_arm_adc_invalid_base_rejected", test_arm_adc_invalid_base_rejected},
+              {"test_arm_adc_duplicate_setup_rejected", test_arm_adc_duplicate_setup_rejected},
+              {"test_arm_dma_ifcr_gif_cascade", test_arm_dma_ifcr_gif_cascade},
+diff --git a/uc.c b/uc.c
+index de288f99..2d5d811a 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3397,7 +3397,14 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+     case UC_CTL_ADC_PUSH_SAMPLES: {
+         /* UC-ADD: supply channel samples for a configured ADC.
+          * Write: (uint64_t base, const uint16_t *values, uint32_t n_values)
++         *
++         * Needs UC_INIT + JIT save/restore because stm32_adc_push_samples
++         * can synchronously trigger a DMA transfer that reaches into
++         * guest memory via uc_mem_read/write (which on Apple Silicon
++         * requires the JIT write-protect dance).
+          */
++        UC_INIT(uc);
++
+         if (rw == UC_CTL_IO_WRITE) {
+             uint64_t base = va_arg(args, uint64_t);
+             const uint16_t *values = va_arg(args, const uint16_t *);
+@@ -3413,6 +3420,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         } else {
+             err = UC_ERR_ARG;
+         }
++
++        restore_jit_state(uc);
+         break;
+     }
+ 

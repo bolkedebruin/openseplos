@@ -1,0 +1,202 @@
+# Seplos BMS monitoring (openseplos tools/batlog/ha). The entities come from
+# batlog over MQTT discovery (device "Seplos BMS", sensor.seplos_bms_* /
+# binary_sensor.seplos_bms_*). Installed as a package:
+#   configuration.yaml: homeassistant: packages: !include_dir_named packages
+
+script:
+  seplos_notify:
+    alias: "Seplos BMS: notify"
+    description: >-
+      Where all Seplos BMS notifications go. Persistent notification in HA;
+      add a mobile_app notify action here to get them on a phone.
+    mode: queued
+    fields:
+      title:
+        description: Title
+      message:
+        description: Text
+    sequence:
+      - action: persistent_notification.create
+        data:
+          title: "{{ title }}"
+          message: "{{ message }}"
+
+sensor:
+  - platform: history_stats
+    name: "Seplos balancing today"
+    unique_id: seplos_bms_balancing_today
+    entity_id: binary_sensor.seplos_bms_balancing
+    state: "on"
+    type: time
+    start: "{{ today_at() }}"
+    end: "{{ now() }}"
+
+template:
+  - binary_sensor:
+      - name: "Seplos DVCC float"
+        unique_id: seplos_bms_dvcc_float
+        icon: mdi:battery-check
+        # DVCC's own phase (Modbus 0xA004, src/charge/dvcc_log.rs). Before
+        # 2026-11-28 this guessed from the GX CVL (< 55.0 V), which the
+        # top-cell regulation also sends in absorption.
+        state: "{{ is_state('sensor.seplos_bms_dvcc_phase', 'float') }}"
+        availability: "{{ has_value('sensor.seplos_bms_dvcc_phase') }}"
+
+automation:
+  - id: seplos_bms_protection
+    alias: "Seplos BMS: protection active"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.seplos_bms_protection
+        to: "on"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "Battery protection"
+          message: >-
+            {{ states('sensor.seplos_bms_protections_text') }}.
+            Cells {{ states('sensor.seplos_bms_cell_min') }}..{{ states('sensor.seplos_bms_cell_max') }} V,
+            {{ states('sensor.seplos_bms_current') }} A,
+            charge MOSFET {{ states('binary_sensor.seplos_bms_fet_charge') }},
+            discharge MOSFET {{ states('binary_sensor.seplos_bms_fet_discharge') }}.
+
+  - id: seplos_bms_alarm
+    alias: "Seplos BMS: alarm for 1 min"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.seplos_bms_alarm
+        to: "on"
+        for: "00:01:00"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "Battery alarm"
+          message: >-
+            {{ states('sensor.seplos_bms_alarms_text') }}
+            {%- set hi = state_attr('sensor.seplos_bms_alarms_text', 'cells_high') -%}
+            {%- set lo = state_attr('sensor.seplos_bms_alarms_text', 'cells_low') -%}
+            {%- if hi %} (high: cell {{ hi | join(', ') }}){% endif -%}
+            {%- if lo %} (low: cell {{ lo | join(', ') }}){% endif %}.
+
+  - id: seplos_bms_restart
+    alias: "Seplos BMS: firmware restarted"
+    triggers:
+      - trigger: state
+        entity_id: sensor.seplos_bms_fw_starts
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.from_state is not none and trigger.from_state.state not in ['unknown', 'unavailable']
+             and trigger.to_state.state not in ['unknown', 'unavailable'] }}
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "BMS firmware restarted"
+          message: >-
+            Start {{ states('sensor.seplos_bms_fw_starts') }}, build {{ states('sensor.seplos_bms_fw_build') }},
+            reset cause: {{ states('sensor.seplos_bms_fw_reset_cause') }}.
+            {%- if is_state('binary_sensor.seplos_bms_fw_crash_in_last_run', 'on') %}
+            The previous run crashed: {{ states('sensor.seplos_bms_fw_crash_text') }}.{% endif %}
+
+  - id: seplos_bms_offline
+    alias: "Seplos BMS: no data"
+    triggers:
+      - trigger: state
+        entity_id: sensor.seplos_bms_soc
+        to: "unavailable"
+        for: "00:02:00"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "BMS not answering"
+          message: >-
+            No data from the BMS over RS485 for 2 minutes (batlog). Is the pack switched off,
+            or is an update running?
+
+  - id: seplos_bms_spread
+    alias: "Seplos BMS: cell spread above 50 mV"
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.seplos_bms_cell_spread_mv
+        above: 50
+        for: "00:10:00"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "Battery cells drifting apart"
+          message: >-
+            Spread {{ states('sensor.seplos_bms_cell_spread_mv') }} mV: highest cell
+            {{ states('sensor.seplos_bms_cell_max_no') }} ({{ states('sensor.seplos_bms_cell_max') }} V),
+            lowest cell {{ states('sensor.seplos_bms_cell_min_no') }} ({{ states('sensor.seplos_bms_cell_min') }} V),
+            balancing: {{ state_attr('sensor.seplos_bms_balancing_count', 'cells') or 'none' }}.
+
+  - id: seplos_bms_top_cell
+    alias: "Seplos BMS: top cell above the DVCC target"
+    # DVCC holds the highest cell at 3.520 V (alarm 3.550 V).
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.seplos_bms_cell_max
+        above: 3.535
+        for: "00:00:30"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "Top cell high"
+          message: >-
+            Cell {{ states('sensor.seplos_bms_cell_max_no') }} at {{ states('sensor.seplos_bms_cell_max') }} V
+            (DVCC target 3.520 V, alarm 3.550 V). GX CVL {{ states('sensor.seplos_bms_gx_cvl') }} V,
+            CCL {{ states('sensor.seplos_bms_gx_ccl') }} A, current {{ states('sensor.seplos_bms_current') }} A.
+
+  - id: seplos_bms_low_cell
+    alias: "Seplos BMS: lowest cell below 2.95 V"
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.seplos_bms_cell_min
+        below: 2.95
+        for: "00:01:00"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "Battery almost empty"
+          message: >-
+            Cell {{ states('sensor.seplos_bms_cell_min_no') }} at {{ states('sensor.seplos_bms_cell_min') }} V,
+            SOC {{ states('sensor.seplos_bms_soc') }} %. DCL goes to 0 at 2.75 V.
+
+  - id: seplos_bms_multi_off
+    alias: "Seplos BMS: MultiPlus switched off"
+    # The GX switches the Multi off itself on "circuit breaker tripped"
+    # (Venus lgbattery.py: battery 0 A while the DC bus differs > 10 %),
+    # and does not switch it back on (25 Nov 2026).
+    triggers:
+      - trigger: state
+        entity_id: sensor.victron_vebus_mode_228
+        to: "4"
+        for: "00:01:00"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "MultiPlus is off"
+          message: >-
+            The MultiPlus mode is Off. If the GX shows "circuit breaker tripped", it switched the Multi
+            off itself when the battery disappeared; switch it back on in the console
+            (Device list, MultiPlus, Switch: On) once the battery is back
+            (BMS MOSFETs: charge {{ states('binary_sensor.seplos_bms_fet_charge') }},
+            discharge {{ states('binary_sensor.seplos_bms_fet_discharge') }}).
+
+  - id: seplos_bms_blocked
+    alias: "Seplos BMS: charging or discharging blocked"
+    triggers:
+      - trigger: state
+        entity_id:
+          - binary_sensor.seplos_bms_charge_blocked
+          - binary_sensor.seplos_bms_discharge_blocked
+        to: "on"
+        for: "00:02:00"
+    actions:
+      - action: script.seplos_notify
+        data:
+          title: "Battery {{ 'charging' if 'charge_blocked' in trigger.entity_id and 'discharge' not in trigger.entity_id else 'discharging' }} blocked"
+          message: >-
+            Protections: {{ states('sensor.seplos_bms_protections_text') }};
+            alarms: {{ states('sensor.seplos_bms_alarms_text') }};
+            cells {{ states('sensor.seplos_bms_cell_min') }}..{{ states('sensor.seplos_bms_cell_max') }} V.

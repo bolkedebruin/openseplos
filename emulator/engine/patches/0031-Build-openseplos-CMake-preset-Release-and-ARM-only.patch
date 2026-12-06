@@ -1,0 +1,65 @@
+From c0e5ec4774911dbe1aa4607e3e9a32af439c7b23 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:30:46 +0100
+Subject: [PATCH 31/45] Build: "openseplos" CMake preset, Release and ARM only
+
+cmake --preset openseplos && cmake --build --preset openseplos
+builds build-release/libunicorn.2.dylib with -O3 -DNDEBUG and only the
+ARM target (the default build is Debug, no -O, all ten targets).
+seplos_emu.py loads it with LIBUNICORN_PATH=<repo>/build-release.
+
+Bit-identical: C V1.43l and both Rust ELFs, SMA and Pylon, give the
+same CAN frames (batch, ID, data, firmware clock, PC), the same RAM
+hash and the same registers as the Debug build. Unit tests: the
+all-target Release build fails only test_mips_simple_coredump_2137,
+which fails the same way in Debug.
+
+Gain (4 runs in parallel): C 301 -> 535 batches/s, Rust ~153 -> ~170
+batches/s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore        |  1 +
+ CMakePresets.json | 21 +++++++++++++++++++++
+ 2 files changed, 22 insertions(+)
+ create mode 100644 CMakePresets.json
+
+diff --git a/.gitignore b/.gitignore
+index d62eca04..91b4d9c4 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -83,6 +83,7 @@ x64/
+ Win32/
+ build/
+ build_*
++build-*/
+ rust_build
+ [Bb]in/
+ [Oo]bj/
+diff --git a/CMakePresets.json b/CMakePresets.json
+new file mode 100644
+index 00000000..315e22ea
+--- /dev/null
++++ b/CMakePresets.json
+@@ -0,0 +1,21 @@
++{
++  "version": 3,
++  "configurePresets": [
++    {
++      "name": "openseplos",
++      "displayName": "OpenSeplos emulator: Release, ARM only",
++      "description": "The library seplos_emu.py loads (LIBUNICORN_PATH=<repo>/build-release). -O3 -DNDEBUG; only the ARM target is built.",
++      "binaryDir": "${sourceDir}/build-release",
++      "cacheVariables": {
++        "CMAKE_BUILD_TYPE": "Release",
++        "UNICORN_ARCH": "arm"
++      }
++    }
++  ],
++  "buildPresets": [
++    {
++      "name": "openseplos",
++      "configurePreset": "openseplos"
++    }
++  ]
++}

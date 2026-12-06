@@ -1,0 +1,793 @@
+# Seplos BMS dashboard (openseplos tools/batlog/ha). YAML mode, registered in
+# configuration.yaml (lovelace: dashboards: battery-bms). Sections views with
+# HA's own cards (heading, tile, sensor, history-graph, entities, markdown)
+# and view badges for the status items. Generated from the earlier layout;
+# edit this file directly.
+#
+# The sensor.victron_* entities come from a Victron GX integration (Modbus
+# TCP); their ids (and the VE.Bus instance in vebus_mode_228) differ per
+# installation: adjust them to yours.
+#
+# GX info: the ESS mode (with / without BatteryLife, keep charged) is not a
+# setting of its own; the GX encodes it in the BatteryLife state
+# (dbus-systemcalc-py delegates/batterylife.py: 1-8 with, 9 keep charged,
+# 10-12 without); the victron integration's "settings ess mode" is Hub4Mode
+# (3 = external control). The active limit is max(minimum SOC, limit),
+# capped at 80 % as the GX does.
+title: Battery BMS
+views:
+- title: Battery
+  path: battery
+  icon: mdi:battery-heart-variant
+  type: sections
+  max_columns: 3
+  sections:
+  - type: grid
+    cards:
+    - type: heading
+      heading: Now
+      icon: mdi:battery-heart-variant
+    - type: tile
+      entity: sensor.seplos_bms_pack_voltage
+      name: Voltage
+    - type: tile
+      entity: sensor.seplos_bms_current
+      name: Current
+    - type: tile
+      entity: sensor.seplos_bms_remaining_ah
+      name: Remaining
+    - type: tile
+      entity: sensor.seplos_bms_cell_spread_mv
+      name: Cell spread
+    - type: tile
+      entity: sensor.seplos_bms_soh
+      name: Health
+    - type: tile
+      entity: sensor.seplos_bms_cycles
+      name: Cycles
+  - type: grid
+    cards:
+    - type: heading
+      heading: Cells
+      icon: mdi:battery-outline
+    - type: markdown
+      content: |-
+        {%- set bal = state_attr('sensor.seplos_bms_balancing_count', 'cells') or [] %}
+        {%- set hi = states('sensor.seplos_bms_cell_max_no') | int(0) %}
+        {%- set lo = states('sensor.seplos_bms_cell_min_no') | int(0) %}
+        {%- macro cell(n) -%}
+        {{ n }} | {{ '%.3f' | format(states('sensor.seplos_bms_cell_' ~ n) | float(0)) }} | {{ '▲' if n == hi else '▼' if n == lo else '' }}{{ ' ⚖' if n in bal else '' }}
+        {%- endmacro %}
+        | Cell | V | | Cell | V | |
+        |---:|---:|:--|---:|---:|:--|
+        {%- for i in range(1, 9) %}
+        | {{ cell(i) }} | {{ cell(i + 8) }} |
+        {%- endfor %}
+
+        Spread **{{ states('sensor.seplos_bms_cell_spread_mv') }} mV**, balancing today
+        {{ (states('sensor.seplos_balancing_today') | float(0)) | round(1) }} h.
+        ▲ highest, ▼ lowest, ⚖ balancing now.
+    - type: history-graph
+      title: Cell voltages (24 h)
+      hours_to_show: 24
+      entities:
+      - entity: sensor.seplos_bms_cell_1
+        name: '1'
+      - entity: sensor.seplos_bms_cell_2
+        name: '2'
+      - entity: sensor.seplos_bms_cell_3
+        name: '3'
+      - entity: sensor.seplos_bms_cell_4
+        name: '4'
+      - entity: sensor.seplos_bms_cell_5
+        name: '5'
+      - entity: sensor.seplos_bms_cell_6
+        name: '6'
+      - entity: sensor.seplos_bms_cell_7
+        name: '7'
+      - entity: sensor.seplos_bms_cell_8
+        name: '8'
+      - entity: sensor.seplos_bms_cell_9
+        name: '9'
+      - entity: sensor.seplos_bms_cell_10
+        name: '10'
+      - entity: sensor.seplos_bms_cell_11
+        name: '11'
+      - entity: sensor.seplos_bms_cell_12
+        name: '12'
+      - entity: sensor.seplos_bms_cell_13
+        name: '13'
+      - entity: sensor.seplos_bms_cell_14
+        name: '14'
+      - entity: sensor.seplos_bms_cell_15
+        name: '15'
+      - entity: sensor.seplos_bms_cell_16
+        name: '16'
+      fit_y_data: true
+      show_names: false
+    - type: history-graph
+      title: Spread and balancing (24 h)
+      hours_to_show: 24
+      entities:
+      - entity: sensor.seplos_bms_cell_spread_mv
+        name: Spread
+      - entity: sensor.seplos_bms_balancing_count
+        name: Cells balancing
+  - type: grid
+    cards:
+    - type: heading
+      heading: Pack (24 h)
+      icon: mdi:chart-line
+    - type: sensor
+      entity: sensor.seplos_bms_soc
+      name: State of charge
+      graph: line
+      detail: 2
+      hours_to_show: 24
+    - type: sensor
+      entity: sensor.seplos_bms_power
+      name: Power
+      graph: line
+      detail: 2
+      hours_to_show: 24
+    - type: sensor
+      entity: sensor.seplos_bms_pack_voltage
+      name: Voltage
+      graph: line
+      detail: 2
+      hours_to_show: 24
+    - type: sensor
+      entity: sensor.seplos_bms_current
+      name: Current
+      graph: line
+      detail: 2
+      hours_to_show: 24
+    - type: heading
+      heading: Temperatures
+      icon: mdi:thermometer
+      heading_style: subtitle
+    - type: history-graph
+      title: Cell temperatures (48 h)
+      hours_to_show: 48
+      fit_y_data: true
+      entities:
+      - entity: sensor.seplos_bms_temp_cell_1
+        name: Cell sensor 1
+      - entity: sensor.seplos_bms_temp_cell_2
+        name: Cell sensor 2
+      - entity: sensor.seplos_bms_temp_cell_3
+        name: Cell sensor 3
+      - entity: sensor.seplos_bms_temp_cell_4
+        name: Cell sensor 4
+    - type: history-graph
+      title: MOSFET and ambient (48 h)
+      hours_to_show: 48
+      fit_y_data: true
+      entities:
+      - entity: sensor.seplos_bms_temp_ambient
+        name: Ambient
+      - entity: sensor.seplos_bms_temp_mosfet
+        name: MOSFET
+  badges:
+  - type: entity
+    entity: sensor.seplos_bms_soc
+    name: SOC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_power
+    name: Power
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_state
+    name: State
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_dvcc_phase
+    name: DVCC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_charge
+    name: Charge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_discharge
+    name: Discharge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_balancing
+    name: Balancing
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_alarms_text
+    name: Alarms
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_protections_text
+    name: Protections
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_heater
+    name: Heater
+    show_name: true
+    show_state: true
+    show_icon: true
+- title: Limits
+  path: limits
+  icon: mdi:car-speed-limiter
+  type: sections
+  max_columns: 3
+  sections:
+  - type: grid
+    cards:
+    - type: heading
+      heading: What the GX gets (48 h)
+      icon: mdi:car-speed-limiter
+    - type: history-graph
+      title: Charge voltage and pack
+      hours_to_show: 48
+      entities:
+      - entity: sensor.seplos_bms_gx_cvl
+        name: CVL
+      - entity: sensor.seplos_bms_pack_voltage
+        name: Pack
+      fit_y_data: true
+    - type: history-graph
+      title: Current limits
+      hours_to_show: 48
+      entities:
+      - entity: sensor.seplos_bms_gx_ccl
+        name: CCL
+      - entity: sensor.seplos_bms_gx_dcl
+        name: DCL
+      min_y_axis: 0
+    - type: history-graph
+      title: Highest and lowest cell
+      hours_to_show: 48
+      entities:
+      - entity: sensor.seplos_bms_cell_max
+        name: Highest
+      - entity: sensor.seplos_bms_cell_min
+        name: Lowest
+      fit_y_data: true
+  - type: grid
+    cards:
+    - type: heading
+      heading: Limits now
+      icon: mdi:speedometer
+    - type: entities
+      entities:
+      - entity: sensor.seplos_bms_gx_cvl
+        name: CVL to the GX
+      - entity: sensor.seplos_bms_gx_ccl
+        name: CCL to the GX
+      - entity: sensor.seplos_bms_gx_dcl
+        name: DCL to the GX
+      - entity: binary_sensor.seplos_dvcc_float
+        name: Float
+      - entity: sensor.seplos_bms_ccl_bms
+        name: CCL (BMS)
+      - entity: sensor.seplos_bms_dcl_bms
+        name: DCL (BMS)
+      - entity: binary_sensor.seplos_bms_charge_blocked
+        name: Charging blocked
+      - entity: binary_sensor.seplos_bms_discharge_blocked
+        name: Discharging blocked
+      - entity: sensor.victron_vebus_mode_228
+        name: MultiPlus mode
+  - type: grid
+    cards:
+    - type: heading
+      heading: Charge current limit
+      icon: mdi:current-dc
+    - type: entities
+      entities:
+      - entity: sensor.seplos_bms_ccl_sent
+        name: CCL
+      - entity: sensor.seplos_bms_ccl_limiter
+        name: Limiter
+      - entity: sensor.seplos_bms_ccl_c_raw
+        name: Backstop
+      - entity: sensor.seplos_bms_ccl_c_comp
+        name: Compensated
+      - entity: sensor.seplos_bms_ccl_sop
+        name: State of power
+      - entity: sensor.seplos_bms_ccl_cold
+        name: Cold limit
+      - entity: sensor.seplos_bms_ccl_mode
+        name: Mode
+      - entity: sensor.seplos_bms_ccl_r_lo
+        name: Cell resistance used
+      - entity: sensor.seplos_bms_ccl_comp_mv
+        name: IR correction
+      - entity: sensor.seplos_bms_ccl_learning
+        name: Resistance learning
+      - entity: binary_sensor.seplos_bms_ccl_anomaly
+        name: Learning anomaly
+      - entity: sensor.seplos_bms_ccl_rising
+        name: Resistance rising
+    - type: history-graph
+      title: Charge limiters (48 h)
+      hours_to_show: 48
+      entities:
+      - entity: sensor.seplos_bms_ccl_sent
+        name: CCL
+      - entity: sensor.seplos_bms_ccl_c_raw
+        name: Backstop
+      - entity: sensor.seplos_bms_ccl_c_comp
+        name: Compensated
+      - entity: sensor.seplos_bms_ccl_sop
+        name: State of power
+      - entity: sensor.seplos_bms_ccl_cold
+        name: Cold limit
+      - entity: sensor.seplos_bms_current
+        name: Current
+      min_y_axis: 0
+    - type: history-graph
+      title: What limits the charge (48 h)
+      hours_to_show: 48
+      entities:
+      - entity: sensor.seplos_bms_ccl_limiter
+        name: Limiter
+      - entity: sensor.seplos_bms_ccl_mode
+        name: Mode
+  - type: grid
+    cards:
+    - type: heading
+      heading: GX
+      icon: mdi:solar-power-variant
+    - type: markdown
+      title: GX info
+      content: |-
+        {%- set st = states('sensor.victron_settings_ess_batterylife_state') | int(-1) %}
+        {%- set hub4 = states('sensor.victron_settings_ess_mode') | int(-1) %}
+        {%- set lim = states('sensor.victron_settings_ess_batterylife_soclimit') | float(0) %}
+        {%- set mn = states('sensor.victron_settings_ess_batterylife_minimumsoc') | float(0) %}
+        {%- set active = mn if mn > 80 else [[mn, lim] | max, 80] | min %}
+        {%- set names = {0: 'ESS not active', 1: 'restart', 2: 'self-consumption', 3: 'above 85 %', 4: 'above 95 %',
+             5: 'discharged', 6: 'slow charge', 7: 'sustain', 8: 'recharge', 9: 'keep charged',
+             10: 'self-consumption', 11: 'at the minimum SOC', 12: 'recharge to the minimum SOC'} %}
+        {%- if hub4 == 3 %}{% set mode = 'External control' %}
+        {%- elif 1 <= st <= 8 %}{% set mode = 'Optimized (with BatteryLife)' %}
+        {%- elif st == 9 %}{% set mode = 'Keep batteries charged' %}
+        {%- elif 10 <= st <= 12 %}{% set mode = 'Optimized (without BatteryLife)' %}
+        {%- else %}{% set mode = 'unknown' %}{% endif %}
+        {%- set dess = {0: 'off', 1: 'auto (VRM)', 2: 'buy', 3: 'sell', 4: 'Node-RED'} %}
+        {%- set so = states.sensor.victron_settings_ess_batterylife_state %}
+        - **ESS mode:** {{ mode }}
+        - **Dynamic ESS:** {{ dess.get(states('sensor.victronsettings_dynamicess_mode100') | int(-1), 'unknown') }}
+        - **ESS state:** {{ names.get(st, st) }}{% if so %} (since {{ as_timestamp(so.last_changed) | timestamp_custom('%a %d %b %H:%M') }}){% endif %}
+        {%- if 1 <= st <= 8 %}
+        - **Active SOC limit:** {{ active | round(0) | int }} %
+        {%- endif %}
+        - **Minimum SOC:** {{ mn | round(0) | int }} %
+        - **GX battery:** {{ states('sensor.victron_system_battery_soc') }} %, {{ states('sensor.victron_system_battery_state') | lower }}
+        - **BMS full-charge request:** {{ 'on' if is_state('binary_sensor.seplos_bms_full_charge_request', 'on') else 'off' }} ({{ states('sensor.seplos_bms_days_since_full') }} of {{ states('sensor.seplos_bms_full_charge_request_days') }} days)
+    - type: history-graph
+      title: SOC and the BatteryLife limit (7 days)
+      hours_to_show: 168
+      entities:
+      - entity: sensor.seplos_bms_soc
+        name: SOC (BMS)
+      - entity: sensor.victron_settings_ess_batterylife_soclimit
+        name: BatteryLife limit
+      - entity: sensor.victron_settings_ess_batterylife_minimumsoc
+        name: Minimum SOC
+      min_y_axis: 0
+      max_y_axis: 100
+  badges:
+  - type: entity
+    entity: sensor.seplos_bms_soc
+    name: SOC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_power
+    name: Power
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_state
+    name: State
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_dvcc_phase
+    name: DVCC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_charge
+    name: Charge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_discharge
+    name: Discharge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_balancing
+    name: Balancing
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_alarms_text
+    name: Alarms
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_protections_text
+    name: Protections
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_heater
+    name: Heater
+    show_name: true
+    show_state: true
+    show_icon: true
+- title: Balancing
+  path: balancing
+  icon: mdi:scale-balance
+  type: sections
+  max_columns: 3
+  sections:
+  - type: grid
+    cards:
+    - type: heading
+      heading: Learned per pack
+      icon: mdi:scale-balance
+    - type: markdown
+      title: Per cell (report-only)
+      content: |-
+        {%- set r = state_attr('sensor.seplos_bms_learn_r_spread', 'cells') or [] %}
+        {%- set lag = state_attr('sensor.seplos_bms_learn_lag_max', 'cells') or [] %}
+        {%- set bl = state_attr('sensor.seplos_bms_learn_bleed_total', 'cells') or [] %}
+        {%- set lk = state_attr('sensor.seplos_bms_learn_leak_spread', 'cells') or [] %}
+        {%- set order = state_attr('sensor.seplos_bms_learn_lag_max', 'order') or [] %}
+        {%- if r %}
+        | Cell | R (mΩ) | Knee lag (Ah) | Bleed (min) | Leakage (µA) |
+        |---:|---:|---:|---:|---:|
+        {%- for i in range(r | count) %}
+        | {{ i + 1 }} | {{ '%+.3f' | format(r[i]) if r[i] is not none else '–' }} | {{ '%.2f' | format(lag[i]) if lag[i] is not none else '–' }} | {{ bl[i] if i < (bl | count) else '–' }} | {{ lk[i] if i < (lk | count) and lk[i] is not none else '–' }} |
+        {%- endfor %}
+
+        {%- set bands = state_attr('sensor.seplos_bms_learn_r_abs_now', 'bands') or {} %}
+        {%- set bw = state_attr('sensor.seplos_bms_learn_r_abs_now', 'windows') or {} %}
+        {%- if bands %}
+
+        **Average cell resistance** (absolute; cell c's is this plus its R below):
+        {%- for k, v in bands.items() %} {{ k }} °C: {{ '%.3f' | format(v) }} mΩ ({{ bw[k] }}){{ ',' if not loop.last }}{%- endfor %}
+        {%- endif %}
+
+        **R**: the cell and its connections, minus the cells' average.
+        **Knee lag**: the charge after the first cell crossed 3.45 V until this
+        one did, in the last knee charge{{ (' (order: ' ~ (order | join(', ')) ~ ')') if order else '' }}.
+        **Bleed**: minutes since that charge. **Leakage**: + loses charge
+        faster than the average (needs two knee charges a day apart).
+        {%- else %}
+        No data yet: OpenSeplos only, read once a minute (FC04 0xA100).
+        {%- endif %}
+    - type: entities
+      entities:
+      - entity: sensor.seplos_bms_learn_charges
+        name: Knee charges seen
+      - entity: sensor.seplos_bms_learn_last_charge
+        name: Last knee charge
+      - entity: sensor.seplos_bms_learn_balance_ma
+        name: Balance current
+      - entity: sensor.seplos_bms_learn_pairs
+        name: Knee charge pairs
+      - entity: sensor.seplos_bms_learn_r_windows
+        name: Resistance windows
+      - entity: sensor.seplos_bms_learn_r_abs_now
+        name: Cell resistance now
+      - entity: sensor.seplos_bms_learn_r_abs_last
+        name: Cell resistance, last window
+      - entity: sensor.seplos_bms_learn_r_abs_windows
+        name: Absolute resistance windows
+    - type: history-graph
+      title: Learning (30 days)
+      hours_to_show: 720
+      entities:
+      - entity: sensor.seplos_bms_learn_r_spread
+        name: Resistance spread
+      - entity: sensor.seplos_bms_learn_lag_max
+        name: Largest knee lag
+  - type: grid
+    cards:
+    - type: heading
+      heading: Full charge
+      icon: mdi:battery-charging-100
+    - type: entities
+      entities:
+      - entity: sensor.seplos_bms_days_since_full
+        name: Days since the last full charge
+      - entity: sensor.seplos_bms_full_charge_request_days
+        name: Request after (days)
+      - entity: binary_sensor.seplos_bms_full_charge_request
+        name: Full-charge request
+      - entity: binary_sensor.seplos_bms_full_charge_request_by_hand
+        name: Manual trigger
+      - entity: sensor.seplos_bms_dvcc_phase
+        name: DVCC phase
+      - entity: sensor.seplos_bms_dvcc_float_reason
+        name: Last float reason
+    - type: history-graph
+      title: Days since the last full charge (30 days)
+      hours_to_show: 720
+      entities:
+      - entity: sensor.seplos_bms_days_since_full
+        name: Days since
+      - entity: sensor.seplos_bms_full_charge_request_days
+        name: Request after
+      min_y_axis: 0
+  - type: grid
+    cards:
+    - type: heading
+      heading: SOC learning
+      icon: mdi:school-outline
+    - type: entities
+      entities:
+      - entity: sensor.seplos_bms_soc_drain_ma
+        name: Standby drain counted
+      - entity: sensor.seplos_bms_soc_drain_estimates
+        name: Drain estimates
+      - entity: sensor.seplos_bms_soc_drain_last_ma
+        name: Last drain estimate
+      - entity: sensor.seplos_bms_soc_sync_error_ah
+        name: Error at the last full sync (+ = read high)
+      - entity: binary_sensor.seplos_bms_soc_interval_open
+        name: Learning interval open
+      - entity: sensor.seplos_bms_soc_interval_h
+        name: Learning interval
+      - entity: sensor.seplos_bms_full_ah
+        name: Capacity (learned)
+      - entity: sensor.seplos_bms_soc_capacity_estimates
+        name: Capacity estimates
+      - entity: sensor.seplos_bms_soc_capacity_last_ah
+        name: Last capacity estimate
+    - type: history-graph
+      title: Standby drain and full-sync error (90 days)
+      hours_to_show: 2160
+      entities:
+      - entity: sensor.seplos_bms_soc_drain_ma
+        name: Drain counted
+      - entity: sensor.seplos_bms_soc_drain_last_ma
+        name: Last estimate
+      - entity: sensor.seplos_bms_soc_sync_error_ah
+        name: Error at the full sync
+  badges:
+  - type: entity
+    entity: sensor.seplos_bms_soc
+    name: SOC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_power
+    name: Power
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_state
+    name: State
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_dvcc_phase
+    name: DVCC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_charge
+    name: Charge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_discharge
+    name: Discharge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_balancing
+    name: Balancing
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_alarms_text
+    name: Alarms
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_protections_text
+    name: Protections
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_heater
+    name: Heater
+    show_name: true
+    show_state: true
+    show_icon: true
+- title: Alarms & firmware
+  path: firmware
+  icon: mdi:chip
+  type: sections
+  max_columns: 3
+  sections:
+  - type: grid
+    cards:
+    - type: heading
+      heading: Alarms
+      icon: mdi:alert-outline
+    - type: markdown
+      content: |-
+        **Protections:** {{ states('sensor.seplos_bms_protections_text') }}
+
+        **Alarms:** {{ states('sensor.seplos_bms_alarms_text') }}
+        {%- set hi = state_attr('sensor.seplos_bms_alarms_text', 'cells_high') -%}
+        {%- set lo = state_attr('sensor.seplos_bms_alarms_text', 'cells_low') -%}
+        {%- if hi %} — high cells: {{ hi | join(', ') }}{% endif -%}
+        {%- if lo %} — low cells: {{ lo | join(', ') }}{% endif %}
+
+        **Balancing:** {{ 'yes, cells ' ~ (state_attr('sensor.seplos_bms_balancing_count', 'cells') | join(', '))
+           if is_state('binary_sensor.seplos_bms_balancing', 'on') else 'no' }}
+        {%- set why = state_attr('sensor.seplos_bms_balancing_count', 'blocked') -%}
+        {%- if why %} (blocked: {{ why }}){% endif %}
+    - type: history-graph
+      title: History (72 h)
+      hours_to_show: 72
+      entities:
+      - entity: binary_sensor.seplos_bms_protection
+        name: Protection
+      - entity: binary_sensor.seplos_bms_alarm
+        name: Alarm
+      - entity: binary_sensor.seplos_bms_charge_blocked
+        name: Charging blocked
+      - entity: binary_sensor.seplos_bms_discharge_blocked
+        name: Discharging blocked
+      - entity: binary_sensor.seplos_bms_balancing
+        name: Balancing
+      - entity: binary_sensor.seplos_dvcc_float
+        name: Float
+  - type: grid
+    cards:
+    - type: heading
+      heading: Firmware
+      icon: mdi:chip
+    - type: entities
+      entities:
+      - entity: sensor.seplos_bms_fw_build
+        name: Build
+      - entity: sensor.seplos_bms_fw_starts
+        name: Starts
+      - entity: sensor.seplos_bms_fw_reset_cause
+        name: Last reset
+      - entity: sensor.seplos_bms_fw_crash_text
+        name: Last crash
+      - entity: binary_sensor.seplos_bms_fw_crash_in_last_run
+        name: Crashed in the last run
+    - type: markdown
+      title: Firmware log (latest first)
+      content: |-
+        {%- set lines = state_attr('sensor.seplos_bms_fw_log_last', 'lines') or [] %}
+        {%- if lines %}
+        ```
+        {{ (lines | reverse | list) | join('\n') }}
+        ```
+        {%- else %}
+        No log yet (the C firmware has none; OpenSeplos's is read every 10 s).
+        {%- endif %}
+  - type: grid
+    cards:
+    - type: heading
+      heading: Debug
+      icon: mdi:bug-outline
+    - type: markdown
+      title: Firmware log, debug (Modbus port counts; latest first)
+      content: |-
+        {%- set lines = state_attr('sensor.seplos_bms_fw_log_debug_last', 'lines') or [] %}
+        {%- if lines %}
+        ```
+        {{ (lines | reverse | list) | join('\n') }}
+        ```
+        {%- else %}
+        No debug lines yet.
+        {%- endif %}
+  badges:
+  - type: entity
+    entity: sensor.seplos_bms_soc
+    name: SOC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_power
+    name: Power
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_state
+    name: State
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_dvcc_phase
+    name: DVCC
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_charge
+    name: Charge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_discharge
+    name: Discharge
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_balancing
+    name: Balancing
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_alarms_text
+    name: Alarms
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: sensor.seplos_bms_protections_text
+    name: Protections
+    show_name: true
+    show_state: true
+    show_icon: true
+  - type: entity
+    entity: binary_sensor.seplos_bms_fet_heater
+    name: Heater
+    show_name: true
+    show_state: true
+    show_icon: true

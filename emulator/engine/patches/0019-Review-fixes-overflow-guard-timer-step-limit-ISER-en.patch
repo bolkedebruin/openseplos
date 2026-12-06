@@ -1,0 +1,111 @@
+From 2c4e8fad0398297858e75e08d878ecd0ed398d8b Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sat, 11 Apr 2026 11:31:06 +0200
+Subject: [PATCH 19/45] Review fixes: overflow guard, timer step limit, ISER
+ enable/disable test
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- cpu-exec.c: compute tb_count * tb->icount in uint64_t to prevent
+  uint32_t overflow on long TB chains (cap at UINT32_MAX)
+- uc_priv.h: raise uc_timer_advance max_iter from 64 to 256 to handle
+  high PSC+ARR combinations without silent under-advance
+- test_arm.c: add test_arm_nvic_iser_enable_disable_cycle — full
+  ISER enable → pend → ICER disable → verify not takeable → re-enable
+  → verify takeable → ICPR clear lifecycle
+
+All 76 ARM tests pass. E2E verified: Rust Embassy, C V1.43l, C V1.5D.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ include/uc_priv.h         |  2 +-
+ qemu/accel/tcg/cpu-exec.c |  4 +++-
+ tests/unit/test_arm.c     | 41 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 74f69274..8943c177 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -799,7 +799,7 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+ 
+     // Advance in steps: each step goes to the next event.
+     // Cap iterations to avoid infinite loop if ticks_to_event returns 0.
+-    int max_iter = 64;
++    int max_iter = 256;  // enough for one full ARR cycle with 4 CCR matches
+     while (ticks_remaining > 0 && max_iter-- > 0) {
+         uc_timer_process_sr_egr(t);  // ISR may have cleared flags
+         uint32_t to_event = uc_timer_ticks_to_event(t);
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 29eb805e..6d0a3c71 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -667,7 +667,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+             if (uc->hw_timer.active) {
+                 uint64_t tb_count = uc->insns_executed - insns_before;
+                 if (tb_count == 0) tb_count = 1;
+-                uc_timer_advance(uc, (uint32_t)(tb_count * tb->icount));
++                uint64_t total_insns = tb_count * (uint64_t)tb->icount;
++                if (total_insns > UINT32_MAX) total_insns = UINT32_MAX;
++                uc_timer_advance(uc, (uint32_t)total_insns);
+             }
+             if (uc->nvic_opaque && uc->nvic_systick_tick_fn) {
+                 uc->nvic_systick_tick_fn(uc->nvic_opaque);
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 3548765f..ffdabc7b 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3276,6 +3276,45 @@ static void test_arm_systick_wrap(void)
+     OK(uc_close(uc));
+ }
+ 
++/* Test: ISER enable → pend → ICER disable → can_take reports nothing;
++ * re-enable via ISER → can_take reports the IRQ again.  Exercises the
++ * full enable/disable/re-enable lifecycle for external IRQs. */
++static void test_arm_nvic_iser_enable_disable_cycle(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* Enable IRQ 30 (exception 46, TIM4). */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 30);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISER0_ADDR) & (1u << 30)) != 0);
++
++    /* Pend it via ISPR. */
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR, 1u << 30);
++    TEST_CHECK(nvic_test_get_pending(uc) == 46);
++
++    /* Disable it via ICER — pending bit stays but the IRQ must not be
++     * takeable. */
++    scs_write32(uc, SCS_NVIC_ICER0_ADDR, 1u << 30);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISER0_ADDR) & (1u << 30)) == 0);
++
++    /* Pending bit is still readable via ISPR even when disabled. */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 30)) != 0);
++
++    /* The NVIC should NOT report a takeable exception because the IRQ is
++     * disabled.  vectpending should be 0 (or at least not 46). */
++    TEST_CHECK(nvic_test_get_pending(uc) != 46);
++
++    /* Re-enable via ISER — the still-pending IRQ becomes takeable again. */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 30);
++    TEST_CHECK(nvic_test_get_pending(uc) == 46);
++
++    /* Finally, clear the pending bit via ICPR.  No longer takeable. */
++    scs_write32(uc, SCS_NVIC_ICPR0_ADDR, 1u << 30);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 30)) == 0);
++    TEST_CHECK(nvic_test_get_pending(uc) == 0);
++
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -3397,4 +3436,6 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_systick_basic},
+              {"test_arm_systick_wrap",
+               test_arm_systick_wrap},
++             {"test_arm_nvic_iser_enable_disable_cycle",
++              test_arm_nvic_iser_enable_disable_cycle},
+              {NULL, NULL}};

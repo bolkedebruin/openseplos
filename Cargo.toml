@@ -1,0 +1,116 @@
+# The firmware is the root package; the bootloader's crates are members
+# (bootloader/DESIGN.md). Plain `cargo` commands and the aliases build the
+# firmware only; `-p bootimage` / `-p openseplos-bl` pick the others.
+[workspace]
+members = ["bootimage", "bootloader"]
+
+[package]
+name = "openseplos"
+version = "0.1.0"
+edition = "2021"
+description = "Open-source firmware for the Seplos BMS 3.0 48200 board (a Rust reimplementation of the C firmware V1.43l; not affiliated with Seplos)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "openseplos"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+default = []
+# CAN 0x351: send the C CVL/CCL/DCL (V1.43l curve and cells-full latch,
+# released as V1.5D)
+# instead of the default dynamic limits from src/charge/dvcc.rs. For parity runs
+# against the C firmware; see src/comms/can/VICTRON_CVL.md.
+c-limits = []
+# The bank's pack-to-pack link (`src/bank/DESIGN.md`, "Links") on CAN2
+# with the inverter, instead of RS485 #1 (UART4, shared with the PC tools).
+# A build carries one link, for flash: bank byte 0xA006 = 1 with it, 3
+# without it (`storage::settings::BANK_ON_BUILT`).
+bank-can = []
+# Test only: the BMS task stops checking in with the watchdog after 11 s,
+# to check the task watchdog in the emulator (emu_bridge reports the IWDG
+# timeout). Never for real hardware.
+wd-stall-test = []
+# Modbus 0x1519 = 0xDEA0 panics, 0xDEA1 faults, 0xDEA2 hangs: emulator tests
+# of src/platform/crash.rs and safe mode. Never for real hardware.
+crash-test = []
+# Never release the power hold (PE9): log the request instead. Diagnostic
+# builds for the development pack, which only a button press brings back after a
+# power-off.
+no-power-off = []
+# The clone flash probe (`platform::flash_probe`, Modbus 0xB080-0xB0BE):
+# run on the development pack 2026-12-02 (results in TODO.md and the bootloader
+# docs); not in normal builds since, for flash (~2.7 KB).
+flash-probe = []
+# The installer image: the normal firmware plus the one-time stage-0
+# install over Modbus (`platform::bl_update::stage0`, `bootimage::install`;
+# its own unlock at 0xB070) from a stock or boot-window Seplos bootloader.
+# Flashed once by `tools/install_openseplos.py`, replaced by the normal
+# image right after (`mkimage.py --installer`); never a normal build.
+stage0-install = []
+hal = [
+    "dep:embassy-stm32",
+    "dep:embassy-executor",
+    "dep:embassy-time",
+    "dep:embedded-hal-async",
+    "dep:embedded-io-async",
+    "dep:static_cell",
+    "dep:embassy-futures",
+    "dep:embassy-sync",
+    "dep:defmt",
+    "dep:critical-section",
+    "dep:cortex-m",
+    "dep:cortex-m-rt",
+]
+
+[dependencies]
+bitflags = "2"
+# The bootloader's shared layout and formats (`platform::bl_update`).
+bootimage = { path = "bootimage" }
+
+# Embedded HAL dependencies (only compiled with "hal" feature)
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32f105vc", "time-driver-any", "rt", "exti", "unstable-pac"], optional = true }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"], optional = true }
+embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime"], optional = true }
+defmt = { version = "1.0.1", optional = true }
+critical-section = { version = "1.2", optional = true }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"], optional = true }
+cortex-m-rt = { version = "0.7.5", features = ["set-vtor"], optional = true }
+embedded-hal-async = { version = "1.0", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
+static_cell = { version = "2", optional = true }
+embassy-futures = { version = "0.1", optional = true }
+embassy-sync = { version = "0.8", optional = true }
+
+
+# Debug builds overflow the 212K app region unoptimized; keep debuginfo but
+# optimize for size so `cargo build-fw` / `run-fw` link.
+[profile.dev]
+opt-level = "s"
+
+# Optimised for size, with fat LTO and one codegen unit (2026-12-02): at 2
+# the firmware with the RS485 bank link and the chain no longer fits the
+# 212 KB before the bootloader marker page (memory.x), and at 3 the bank
+# protocol alone did not. Measured in the emulator on main 4ed6bfa against
+# opt-level 2: 160 596 instead of 203 092 bytes; CPU load 27.5 % instead of
+# 28.1 % (the 1 ms step 10.3 instead of 13.8 µs, the 100 ms pass 0.65
+# instead of 0.59 ms p99); CAN frames and Modbus replies identical apart
+# from the edges of the time window. Not "z": the machine outliner makes
+# the bank pass 70-100 % slower. Opt 2 with fat LTO is larger, not smaller.
+# One codegen unit also makes binaries stable across unrelated changes.
+# Flash headroom: TODO.md, "Flash budget".
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+# The bootloader (bootloader/DESIGN.md): its slot is 10 KB and stage 0 980
+# bytes; nothing in it is time-critical.
+[profile.release.package.openseplos-bl]
+opt-level = "z"
+
+[profile.release.package.bootimage]
+opt-level = "z"

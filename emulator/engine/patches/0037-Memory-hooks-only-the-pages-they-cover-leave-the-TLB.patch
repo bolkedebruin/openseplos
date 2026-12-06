@@ -1,0 +1,381 @@
+From 8ca49bb0e4d737ab7558a9b2d8fa8641c64690ff Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:47:23 +0100
+Subject: [PATCH 37/45] Memory hooks: only the pages they cover leave the TLB
+ fast path
+
+Bit-identical to the previous commit.
+
+With any UC_HOOK_MEM_READ, _READ_AFTER or _WRITE installed, Unicorn
+sent every guest load and store to load_helper / store_helper
+(tcg_uc_has_hookmem: an unconditional branch to the slow path), only to
+find that no hook covered most addresses. seplos_emu hooks the
+bootloader flash and the Python peripheral pages, so every RAM and stack
+access took the slow path: C V1.43l does 0.71 of them per instruction.
+
+Now (ARM): tlb_set_page_with_attrs marks the TLB entry of a page a
+memory hook covers with TLB_WATCHPOINT, for reads and for writes
+separately (uc_mem_hook_page_flags). Unicorn never sets QEMU watchpoints
+(cpu_check_watchpoint is empty), so the flag only makes those accesses
+miss the inline fast path: they run the hooks in load_helper /
+store_helper exactly as before. Accesses to other pages, which no hook
+would have fired for, stay on the fast path. uc_hook_add / uc_hook_del
+flush the TLB for these hook types, so a hook added mid-run also covers
+code translated before it (the unconditional branch did not: such code
+had been translated without it). store_helper reloads its TLB entry
+after the write hooks, as load_helper already did after the read hooks:
+a callback that adds or deletes a memory hook flushes the TLB under it.
+atomic_mmu_lookup's write-only-page check ignores the flag.
+
+Bit-identity: C V1.43l and both Rust ELFs, SMA and Pylon, twice each:
+CAN frames (batch, ID, data, firmware clock, PC, engine clock), RAM hash
+and registers identical to the previous commit. New tests:
+test_arm_mem_hooks_per_page (a read/write hook over 16 bytes sees exactly
+the accesses in its range, aligned and unaligned, also when added
+mid-run, none after deletion; values on the same and on other pages are
+right) and test_arm_mem_hook_flush_in_callback (a write hook that adds a
+read hook and deletes itself: the store lands, the new hook sees the
+loads; without the store_helper reload this crashed). All ARM tests
+pass; the all-target Release build fails only
+test_mips_simple_coredump_2137, as before (test_mem and test_ctl pass).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uc_priv.h       |   3 +
+ qemu/accel/tcg/cputlb.c |  64 +++++++++++++++++
+ qemu/include/tcg/tcg.h  |   8 +++
+ tests/unit/test_arm.c   | 155 ++++++++++++++++++++++++++++++++++++++++
+ uc.c                    |   7 ++
+ 5 files changed, 237 insertions(+)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 64b779e2..bcba5604 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -473,6 +473,9 @@ struct uc_struct {
+     /* UC-ADD: bumped by every UC_HOOK_CODE uc_hook_add; code translated
+      * for the count hook alone checks it (gen_uc_count_insn, ARM). */
+     uint32_t code_hook_gen;
++/* UC-ADD: the memory hooks whose pages the TLB marks (cputlb.c). */
++#define UC_MEM_HOOKS_ON_TLB                                                    \
++    (UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE)
+ 
+     // hook to count number of instructions for uc_emu_start()
+     uc_hook count_hook;
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 3d0bebd3..ed5565a0 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -807,6 +807,49 @@ static void tlb_add_large_page(CPUArchState *env, int mmu_idx,
+  * Called from TCG-generated code, which is under an RCU read-side
+  * critical section.
+  */
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++/*
++ * UC-ADD: Unicorn sends every guest load and store through load_helper /
++ * store_helper as soon as any UC_HOOK_MEM_READ, _READ_AFTER or _WRITE
++ * exists (tcg_uc_has_hookmem), only for them to find that no hook covers
++ * most addresses.  Instead the TLB entry of a page a hook covers carries
++ * TLB_WATCHPOINT for that access (Unicorn sets no QEMU watchpoints, so
++ * cpu_check_watchpoint finds none): its accesses miss the inline fast path
++ * and run the hooks as before; all other pages, which no hook would have
++ * fired for, take the fast path.  uc_hook_add / uc_hook_del flush the TLB
++ * for these hook types.
++ */
++static bool uc_mem_hooks_cover(struct list_item *cur, uint64_t start,
++                               uint64_t end)
++{
++    for (; cur != NULL; cur = cur->next) {
++        struct hook *hk = (struct hook *)cur->data;
++        if (hk->to_delete) {
++            continue;
++        }
++        if (hk->begin > hk->end || (hk->begin <= end && hk->end >= start)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static int uc_mem_hook_page_flags(struct uc_struct *uc, hwaddr page)
++{
++    uint64_t start = page, end = page + TARGET_PAGE_SIZE - 1;
++    int flags = 0;
++    if (uc_mem_hooks_cover(uc->hook[UC_HOOK_MEM_READ_IDX].head, start, end) ||
++        uc_mem_hooks_cover(uc->hook[UC_HOOK_MEM_READ_AFTER_IDX].head, start,
++                           end)) {
++        flags |= BP_MEM_READ;
++    }
++    if (uc_mem_hooks_cover(uc->hook[UC_HOOK_MEM_WRITE_IDX].head, start, end)) {
++        flags |= BP_MEM_WRITE;
++    }
++    return flags;
++}
++#endif
++
+ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+                              hwaddr paddr, MemTxAttrs attrs, int prot,
+                              int mmu_idx, target_ulong size)
+@@ -894,6 +937,9 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+ 
+     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
+                                               TARGET_PAGE_SIZE);
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    wp_flags |= uc_mem_hook_page_flags(cpu->uc, paddr_page);
++#endif
+ 
+     index = tlb_index(env, mmu_idx, vaddr_page);
+     te = tlb_entry(env, mmu_idx, vaddr_page);
+@@ -1449,7 +1495,14 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
+     }
+ 
+     /* Let the guest notice RMW on a write-only page.  */
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    /* UC-ADD: TLB_WATCHPOINT marks memory-hooked pages per access type
++     * (uc_mem_hook_page_flags); it does not make the page write-only. */
++    if (unlikely((tlbe->addr_read & ~TLB_WATCHPOINT) !=
++                 (tlb_addr & ~(TLB_NOTDIRTY | TLB_WATCHPOINT)))) {
++#else
+     if (unlikely(tlbe->addr_read != (tlb_addr & ~TLB_NOTDIRTY))) {
++#endif
+         tlb_fill(env_cpu(env), addr, 1 << s_bits, MMU_DATA_LOAD,
+                  mmu_idx, retaddr);
+         /* Since we don't support reads and writes to different addresses,
+@@ -2210,6 +2263,17 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             if (uc->stop_request)
+                 break;
+         }
++
++        /* UC-ADD: a callback that adds or deletes a memory hook flushes
++         * the TLB (the pages hooks cover are marked there): reload the
++         * entry, as load_helper does after its hooks. */
++        if (tlb_entry_is_empty(entry)) {
++            tlb_fill(env_cpu(env), addr, size, MMU_DATA_STORE,
++                     mmu_idx, retaddr);
++            index = tlb_index(env, mmu_idx, addr);
++            entry = tlb_entry(env, mmu_idx, addr);
++            tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
++        }
+     }
+ 
+     // Unicorn: callback on invalid memory
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index 8fd044d7..3a08a2ef 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -1593,9 +1593,17 @@ void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_le
+ 
+ static inline bool tcg_uc_has_hookmem(TCGContext *s)
+ {
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    /* UC-ADD: no longer every access: the TLB marks the pages a memory
++     * hook covers (uc_mem_hook_page_flags in cputlb.c), so only accesses
++     * to those leave the inline fast path for the hooks in load_helper /
++     * store_helper. */
++    return false;
++#else
+     return HOOK_EXISTS(s->uc, UC_HOOK_MEM_READ) ||
+         HOOK_EXISTS(s->uc, UC_HOOK_MEM_READ_AFTER) ||
+         HOOK_EXISTS(s->uc, UC_HOOK_MEM_WRITE);
++#endif
+ }
+ 
+ #endif /* TCG_H */
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 6ef1375f..2d499f48 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1709,6 +1709,158 @@ static void test_arm_count_inline_sees_new_hook(void)
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * Memory hooks with the TLB marking the pages they cover
++ * (uc_mem_hook_page_flags): a hook over 16 bytes sees exactly the accesses
++ * in its range, whether the page is marked when the hook is added before
++ * the run or mid-run (TLB already filled), and none after it is deleted;
++ * accesses elsewhere in the same page and on other pages keep their
++ * values.  Per loop pass: LDR [r0], LDR.W [r0,#1] (unaligned), STR [r0,#4]
++ * in the range; LDR/STR on another page; LDR.W [r0,#0x100] in the same
++ * page outside the range.
++ */
++static int mem_page_reads, mem_page_writes;
++static void mem_page_hook(uc_engine *uc, uc_mem_type type, uint64_t address,
++                          int size, int64_t value, void *user_data)
++{
++    (void)uc; (void)size; (void)value; (void)user_data;
++    TEST_CHECK(address >= 0x20001000 && address <= 0x2000100F);
++    if (type == UC_MEM_READ) {
++        mem_page_reads++;
++    } else if (type == UC_MEM_WRITE) {
++        mem_page_writes++;
++    }
++}
++
++static void test_arm_mem_hooks_per_page(void)
++{
++    uc_engine *uc;
++    uc_hook hr, hw;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, 0x08000000, 0x1000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x10000, UC_PROT_ALL));
++    /* loop: LDR R2,[R0]; LDR.W R6,[R0,#1]; STR R2,[R0,#4]; LDR R3,[R1];
++     *       STR R3,[R1,#4]; LDR.W R4,[R0,#256]; ADDS R5,#1; B loop */
++    uint8_t code[] = {
++        0x02, 0x68, 0xD0, 0xF8, 0x01, 0x60, 0x42, 0x60, 0x0B, 0x68,
++        0x4B, 0x60, 0xD0, 0xF8, 0x00, 0x41, 0x01, 0x35, 0xF5, 0xE7,
++    };
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++    uint8_t data[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
++    OK(uc_mem_write(uc, 0x20001000, data, sizeof(data)));
++    uint32_t other = 0xCAFEF00D, far = 0x12345678;
++    OK(uc_mem_write(uc, 0x20002000, &other, 4));
++    OK(uc_mem_write(uc, 0x20001100, &far, 4));
++    int r0 = 0x20001000, r1 = 0x20002000, sp = 0x20008000, xpsr = 1 << 24;
++    OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_reg_write(uc, UC_ARM_REG_R1, &r1));
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* 10 passes of 8 instructions without hooks (TLB and TBs filled). */
++    mem_page_reads = mem_page_writes = 0;
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 80));
++    /* Hooks added mid-run: 10 more passes. */
++    OK(uc_hook_add(uc, &hr, UC_HOOK_MEM_READ, (void *)mem_page_hook, NULL,
++                   0x20001000, 0x2000100F));
++    OK(uc_hook_add(uc, &hw, UC_HOOK_MEM_WRITE, (void *)mem_page_hook, NULL,
++                   0x20001000, 0x2000100F));
++    int pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 80));
++    TEST_CHECK(mem_page_reads == 20);
++    TEST_CHECK(mem_page_writes == 10);
++    TEST_MSG("hooks added mid-run: reads %d writes %d", mem_page_reads,
++             mem_page_writes);
++    /* Deleted: no more calls. */
++    OK(uc_hook_del(uc, hr));
++    OK(uc_hook_del(uc, hw));
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 80));
++    TEST_CHECK(mem_page_reads == 20);
++    TEST_CHECK(mem_page_writes == 10);
++
++    uint32_t r2, r3, r4, r5, r6, w0, w1;
++    OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
++    OK(uc_reg_read(uc, UC_ARM_REG_R3, &r3));
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    OK(uc_reg_read(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_reg_read(uc, UC_ARM_REG_R6, &r6));
++    OK(uc_mem_read(uc, 0x20001004, &w0, 4));
++    OK(uc_mem_read(uc, 0x20002004, &w1, 4));
++    TEST_CHECK(r2 == 0x44332211 && w0 == 0x44332211);
++    TEST_CHECK(r6 == 0x11443322);  /* unaligned: 22 33 44 and the STR's 11 */
++    TEST_MSG("r6 = 0x%08x", r6);
++    TEST_CHECK(r3 == 0xCAFEF00D && w1 == 0xCAFEF00D);
++    TEST_CHECK(r4 == 0x12345678);
++    TEST_CHECK(r5 == 30);
++    OK(uc_close(uc));
++}
++
++/*
++ * A memory-hook callback that adds and deletes memory hooks flushes the
++ * TLB in the middle of the access (uc_hook_add / uc_hook_del): the store
++ * must still land, and the new hook must see the next accesses.  The
++ * write hook, on its first call, adds a read hook over the same range and
++ * deletes itself.
++ */
++static uc_hook mem_flush_wr_hook, mem_flush_rd_hook;
++static int mem_flush_writes, mem_flush_reads;
++static void mem_flush_read_cb(uc_engine *uc, uc_mem_type type,
++                              uint64_t address, int size, int64_t value,
++                              void *user_data)
++{
++    (void)uc; (void)type; (void)address; (void)size; (void)value;
++    (void)user_data;
++    mem_flush_reads++;
++}
++
++static void mem_flush_write_cb(uc_engine *uc, uc_mem_type type,
++                               uint64_t address, int size, int64_t value,
++                               void *user_data)
++{
++    (void)type; (void)address; (void)size; (void)value; (void)user_data;
++    if (mem_flush_writes++ == 0) {
++        OK(uc_hook_add(uc, &mem_flush_rd_hook, UC_HOOK_MEM_READ,
++                       (void *)mem_flush_read_cb, NULL, 0x20001000,
++                       0x2000100F));
++        OK(uc_hook_del(uc, mem_flush_wr_hook));
++    }
++}
++
++static void test_arm_mem_hook_flush_in_callback(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, 0x08000000, 0x1000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x10000, UC_PROT_ALL));
++    /* loop: ADDS R2,#1; STR R2,[R0,#4]; LDR R3,[R0,#4]; B loop */
++    uint8_t code[] = { 0x01, 0x32, 0x42, 0x60, 0x43, 0x68, 0xFB, 0xE7 };
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++    int r0 = 0x20001000, r2 = 0, sp = 0x20008000, xpsr = 1 << 24;
++    OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_reg_write(uc, UC_ARM_REG_R2, &r2));
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    mem_flush_writes = mem_flush_reads = 0;
++    OK(uc_hook_add(uc, &mem_flush_wr_hook, UC_HOOK_MEM_WRITE,
++                   (void *)mem_flush_write_cb, NULL, 0x20001000, 0x2000100F));
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 40));  /* 10 passes */
++
++    uint32_t r3 = 0, w = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R3, &r3));
++    OK(uc_mem_read(uc, 0x20001004, &w, 4));
++    TEST_CHECK(mem_flush_writes == 1);
++    TEST_CHECK(mem_flush_reads == 10);
++    TEST_CHECK(w == 10 && r3 == 10);
++    TEST_MSG("writes %d reads %d mem %u r3 %u", mem_flush_writes,
++             mem_flush_reads, w, r3);
++    OK(uc_close(uc));
++}
++
+ // Test: Embassy timer with realistic STM32 prescaler (PSC=71, tick_scale=2).
+ // This matches the actual Rust/Embassy firmware configuration:
+ //   72MHz SYSCLK → PSC=71 → 1MHz timer tick
+@@ -4221,6 +4373,9 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_clock_exact_hook_neutral},
+              {"test_arm_count_inline_sees_new_hook",
+               test_arm_count_inline_sees_new_hook},
++             {"test_arm_mem_hooks_per_page", test_arm_mem_hooks_per_page},
++             {"test_arm_mem_hook_flush_in_callback",
++              test_arm_mem_hook_flush_in_callback},
+              {"test_arm_hw_timer_psc71",
+               test_arm_hw_timer_psc71},
+              {"test_arm_hw_timer_edge_trigger",
+diff --git a/uc.c b/uc.c
+index 255fed3d..7c74c222 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2094,6 +2094,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
+     // TODO: return an error?
+     if (hook->refs == 0) {
+         free(hook);
++    } else if ((type & UC_MEM_HOOKS_ON_TLB) && uc->init_done) {
++        /* UC-ADD: the TLB marks the pages memory hooks cover. */
++        uc->tcg_flush_tlb(uc);
+     }
+ 
+     restore_jit_state(uc);
+@@ -2121,6 +2124,10 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
+             hook->to_delete = true;
+             uc->hooks_count[i]--;
+             hook_append(&uc->hooks_to_del, hook);
++            if (((1 << i) & UC_MEM_HOOKS_ON_TLB) && uc->init_done) {
++                /* UC-ADD: the TLB marks the pages memory hooks cover. */
++                uc->tcg_flush_tlb(uc);
++            }
+         }
+     }
+ 

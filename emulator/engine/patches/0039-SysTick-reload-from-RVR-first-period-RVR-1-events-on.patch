@@ -1,0 +1,209 @@
+From ecbd7fdf4bdbf6e3e5a59ce2c186ea2fd59f7f33 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:48:32 +0100
+Subject: [PATCH 39/45] SysTick: reload from RVR first, period RVR + 1, events
+ on 1 -> 0
+
+Changes the timeline of C V1.43l (and of the Seplos bootloader's
+SysTick delays, both firmwares); deterministic.
+
+The counter fired at the first tick after it was enabled with CVR = 0
+or after a CVR write (CVR 0 counted as an underflow), and reloaded to
+RVR at the event, a period of RVR ticks. ARMv7-M B3.3: a tick with the
+counter at 0 reloads RVR (no event), any other value decrements, and
+the 1 -> 0 transition sets COUNTFLAG and, with TICKINT, pends SysTick.
+nvic_systick_tick now does exactly that: the first event comes RVR + 1
+ticks after the reload, then every RVR + 1 ticks. RVR = 0 stops the
+counter at the next wrap.
+
+Before/after (C 45000 batches, Rust 20000; each run twice, identical):
+
+- seplos_emu 1f8e369 with the engine clock (its spin-wait breaker is
+  then off, so the firmwares' SysTick delays decide): C V1.43l, same
+  160 (SMA) / 140 (Pylon) frames, IDs and data; the first frame 3
+  batches earlier, later ones -14 to +20 batches; C's ms counter at
+  batch 45000 18740 -> 18738 (1 ms is now 48000 cycles, was 47999 plus
+  one tick at enable). Rust 82b7d4f: same ID/data sequence, embassy time
+  +0.2 % (the bootloader's delay).
+- seplos_emu 73e2c1d (breaker on): Rust identical; C's ms counter 18749
+  -> 18748, and from batch 13820 C's 0x35E carries 0x01 for 'r': the
+  73e2c1d breaker wrote 1 to R1+4 at a stuck PC that now falls
+  elsewhere (emu-python's d77c090 restricted it, 1f8e369 turns it off).
+
+Tests: new test_arm_systick_reload: RVR 99, enabled with CVR 0, events
+at instructions 100, 200, 300 (none at enable); COUNTFLAG set and
+read-clear; a CVR write at 350 gives the next events at 450 and 550.
+Fails on the previous commit. All ARM tests pass; all-target Release
+fails only test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ qemu/hw/intc/README.armv7m_nvic.md |  5 ++-
+ qemu/hw/intc/armv7m_nvic.c         | 37 ++++++++++------
+ tests/unit/test_arm.c              | 69 ++++++++++++++++++++++++++++++
+ 3 files changed, 97 insertions(+), 14 deletions(-)
+
+diff --git a/qemu/hw/intc/README.armv7m_nvic.md b/qemu/hw/intc/README.armv7m_nvic.md
+index 542c8f03..9260ecc3 100644
+--- a/qemu/hw/intc/README.armv7m_nvic.md
++++ b/qemu/hw/intc/README.armv7m_nvic.md
+@@ -42,7 +42,10 @@ brought up to date at every TB start (`uc_clock_sync`), as the hardware
+ timer is, so its interrupts do not depend on TB chaining or hooks.
+ This is a deliberate divergence from upstream tagged `UC-PATCH` — it
+ makes emulation deterministic and gives SysTick and the hardware timer
+-one time base.
++one time base.  The counter follows ARMv7-M B3.3: at 0 a tick reloads
++RVR, otherwise it decrements; the 1 -> 0 transition sets COUNTFLAG and,
++with TICKINT, pends SysTick; the period is RVR + 1 ticks, and a CVR
++write (or enabling with CVR = 0) reloads first.
+ 
+ ## Interrupt delivery
+ 
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index 01253f04..cd40ebac 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -1112,32 +1112,43 @@ void nvic_systick_tick(void *opaque)
+     uint64_t delta = now - s->syst_base_ticks;
+     s->syst_base_ticks = now;
+ 
+-    /* The architectural reload uses (RVR + 1) ticks per period.  An
+-     * RVR of 0 disables the timer behavior (we still decrement CVR but
+-     * never reload, matching upstream). */
+-    uint32_t period = s->syst_rvr + 1;
+-
++    /* UC-ADD: ARMv7-M B3.3: each tick, a counter at 0 reloads from RVR
++     * (0 -> RVR: no event), any other value decrements; the 1 -> 0
++     * transition sets COUNTFLAG and, with TICKINT, pends SysTick.  So the
++     * period is RVR + 1 ticks, and a counter at 0 (after a CVR write, or
++     * enabled with CVR = 0) reloads first: its first event is RVR + 1
++     * ticks later.  RVR = 0 stops the counter at the next wrap. */
++    if (s->syst_cvr == 0) {
++        if (s->syst_rvr == 0) {
++            return;
++        }
++        s->syst_cvr = s->syst_rvr;  /* the reload tick */
++        delta--;
++    }
+     if (delta < s->syst_cvr) {
+         s->syst_cvr -= (uint32_t)delta;
+         return;
+     }
+ 
+-    /* Underflow.  Set COUNTFLAG, optionally pend SysTick, reload. */
++    /* At least one 1 -> 0 transition. */
++    delta -= s->syst_cvr;
++    s->syst_cvr = 0;
+     s->syst_csr |= (1u << 16);  /* COUNTFLAG */
+     if (s->syst_csr & (1u << 1)) {
+         /* TICKINT: pend SysTick exception (vector 15) on the NVIC. */
+         do_armv7m_nvic_set_pending(s, ARMV7M_EXCP_SYSTICK, false, false);
+     }
+-
+-    if (s->syst_rvr == 0) {
+-        s->syst_cvr = 0;
++    if (s->syst_rvr == 0 || delta == 0) {
+         return;
+     }
+ 
+-    /* Account for the underflow tick and any whole-period rollovers. */
+-    delta -= s->syst_cvr;
+-    delta %= period;
+-    s->syst_cvr = (s->syst_rvr - (uint32_t)delta) & 0x00FFFFFF;
++    /* Whole periods (reload + RVR decrements, ending at 0 again) pend
++     * the same, still pending exception; then the rest of one. */
++    uint64_t period = (uint64_t)s->syst_rvr + 1;
++    uint64_t rem = delta % period;
++    if (rem) {
++        s->syst_cvr = s->syst_rvr - (uint32_t)(rem - 1);
++    }
+ }
+ 
+ /* ----------------------------------------------------------------
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 012c5a9f..d9968429 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3809,6 +3809,74 @@ static void test_arm_systick_cycles(void)
+              n1, n2, n8);
+ }
+ 
++/*
++ * SysTick reload as ARMv7-M B3.3 specifies: enabled with CVR = 0, or after
++ * a CVR write, the first tick reloads RVR (no event); the 1 -> 0 transition
++ * sets COUNTFLAG and pends SysTick; the period is RVR + 1 ticks.  RVR = 99,
++ * 1 tick per instruction, a loop of one-instruction TBs (B .) so every tick
++ * is seen at its instruction; the handler (BX LR) is one instruction too.
++ * The handler hook reads icount after its TB counted that BX LR: events at
++ * instruction 100, 200, 300 read 101, 201, 301.  Then a CVR write at 350:
++ * reload at 351, events at 450 and 550.
++ */
++static uint64_t systick_reload_at[16];
++static int systick_reload_n;
++static void systick_reload_hook(uc_engine *uc, uint64_t address,
++                                uint32_t size, void *user_data)
++{
++    (void)address; (void)size; (void)user_data;
++    uint64_t ic = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), &ic, NULL, NULL));
++    if (systick_reload_n < 16) {
++        systick_reload_at[systick_reload_n++] = ic;
++    }
++}
++
++static void test_arm_systick_reload(void)
++{
++    uc_engine *uc = nvic_entry_open();
++    uc_hook h;
++    uint32_t vec = 0x00000101;  /* SysTick (exc 15) -> 0x100: BX LR */
++    OK(uc_mem_write(uc, 15 * 4, &vec, 4));
++    uint8_t isr[] = { 0x70, 0x47 };
++    OK(uc_mem_write(uc, 0x100, isr, sizeof(isr)));
++    uint8_t code[] = { 0xFE, 0xE7 };  /* B . */
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)systick_reload_hook, NULL,
++                   0x100, 0x101));
++    systick_reload_n = 0;
++
++    scs_write32(uc, SCS_SYST_RVR_ADDR, 99);
++    scs_write32(uc, SCS_SYST_CVR_ADDR, 0);
++    scs_write32(uc, SCS_SYST_CSR_ADDR, 0x07);  /* ENABLE|TICKINT|CLKSOURCE */
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 350));
++    TEST_CHECK(systick_reload_n == 3);
++    TEST_CHECK(systick_reload_at[0] == 101);
++    TEST_CHECK(systick_reload_at[1] == 201);
++    TEST_CHECK(systick_reload_at[2] == 301);
++    TEST_MSG("events read at %llu %llu %llu (%d)",
++             (unsigned long long)systick_reload_at[0],
++             (unsigned long long)systick_reload_at[1],
++             (unsigned long long)systick_reload_at[2], systick_reload_n);
++    /* COUNTFLAG was set by the 1 -> 0 transitions; reading clears it. */
++    TEST_CHECK(scs_read32(uc, SCS_SYST_CSR_ADDR) & (1u << 16));
++    TEST_CHECK(!(scs_read32(uc, SCS_SYST_CSR_ADDR) & (1u << 16)));
++
++    /* A CVR write: CVR = 0, the next tick reloads. */
++    scs_write32(uc, SCS_SYST_CVR_ADDR, 1234);
++    TEST_CHECK(scs_read32(uc, SCS_SYST_CVR_ADDR) == 0);
++    int pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 250));
++    TEST_CHECK(systick_reload_n == 5);
++    TEST_CHECK(systick_reload_at[3] == 451);
++    TEST_CHECK(systick_reload_at[4] == 551);
++    TEST_MSG("after the CVR write: %llu %llu (%d)",
++             (unsigned long long)systick_reload_at[3],
++             (unsigned long long)systick_reload_at[4], systick_reload_n);
++    OK(uc_close(uc));
++}
++
+ /* Test: SysTick underflow sets COUNTFLAG and, with TICKINT enabled,
+  * pends SysTick on the NVIC.  PRIMASK=1 is held for the whole run so
+  * the exception is never actually taken — otherwise v7m_exception_taken
+@@ -4571,6 +4639,7 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_systick_basic",
+               test_arm_systick_basic},
+              {"test_arm_systick_cycles", test_arm_systick_cycles},
++             {"test_arm_systick_reload", test_arm_systick_reload},
+              {"test_arm_systick_wrap",
+               test_arm_systick_wrap},
+              {"test_arm_nvic_iser_enable_disable_cycle",

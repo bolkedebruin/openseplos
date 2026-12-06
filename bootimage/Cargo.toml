@@ -1,0 +1,13 @@
+[package]
+name = "bootimage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "OpenSeplos bootloader: flash layout, slot and app record formats, CRC, the Seplos update frame (no_std, host-testable)"
+
+[lib]
+test = true
+bench = false
+
+[dependencies]

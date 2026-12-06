@@ -1,0 +1,79 @@
+From fac2ef9d01c73417251f62775d3a496833c38498 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 22:26:59 +0200
+Subject: [PATCH 15/45] WFE: add exit_tb after helper, set icount_decr on IRQ
+ pend
+
+Two fixes for WFE-based timer dispatch:
+
+1. Add tcg_gen_exit_tb(NULL, 0) after gen_helper_wfe in the ARM
+   translator's DISAS_WFE path.  This forces the TB to exit after
+   WFE so cpu_handle_interrupt can dispatch any IRQ pended by the
+   timer fast-forward.  Without this, goto_tb loops back without
+   ever checking interrupt_request.
+
+2. Set icount_decr.u16.high = -1 in HELPER(wfe) and HELPER(wfi)
+   after the timer pends an IRQ, ensuring the brcondi chain break
+   fires immediately.
+
+Note: the Rust firmware's WFE still hits UC_ERR_INSN_INVALID
+(decoded but halted by Unicorn), so the Python handler handles it.
+The HELPER(wfe) fast-forward only helps if the instruction is
+actually executed via the JIT path.  Next step: add
+UC_CTL_TIMER_FAST_FORWARD for Python-side WFE handling.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/target/arm/op_helper.c | 12 +++++++-----
+ qemu/target/arm/translate.c |  3 +++
+ 2 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/qemu/target/arm/op_helper.c b/qemu/target/arm/op_helper.c
+index 25904851..52594305 100644
+--- a/qemu/target/arm/op_helper.c
++++ b/qemu/target/arm/op_helper.c
+@@ -310,7 +310,9 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+             uc_timer_advance(uc, equiv);
+         }
+         if (cpu_has_work(cs)) {
+-            return;  /* timer fired — resume execution */
++            /* Break chain so ISR dispatches. */
++            cs->icount_decr_ptr->u16.high = -1;
++            return;
+         }
+     }
+ 
+@@ -354,15 +356,15 @@ void HELPER(wfe)(CPUARMState *env)
+             uc_timer_advance(uc, equiv);
+         }
+         if (cpu_has_work(cs)) {
++            /* Break the TB chain so cpu_handle_interrupt dispatches
++             * the pended ISR.  Without this, goto_tb loops (WFE; B)
++             * chain forever without checking interrupt_request. */
++            cs->icount_decr_ptr->u16.high = -1;
+             uc->hw_timer.wfe_count++;
+-            /* Yield every 64 fast-forwards so Python can run
+-             * DMA dispatch and Modbus polling. */
+             if (uc->hw_timer.wfe_count < 16) {
+                 return;
+             }
+             uc->hw_timer.wfe_count = 0;
+-            /* Fall through to yield — CPU will re-enter immediately
+-             * because cpu_has_work is true. */
+         }
+     }
+     HELPER(yield)(env);
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index 744d8ff7..a6b95532 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -11739,6 +11739,9 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+         }
+         case DISAS_WFE:
+             gen_helper_wfe(tcg_ctx, tcg_ctx->cpu_env);
++            /* UC-ADD: exit TB so the main loop dispatches any IRQ
++             * pended by the WFE timer fast-forward. */
++            tcg_gen_exit_tb(tcg_ctx, NULL, 0);
+             break;
+         case DISAS_YIELD:
+             gen_helper_yield(tcg_ctx, tcg_ctx->cpu_env);

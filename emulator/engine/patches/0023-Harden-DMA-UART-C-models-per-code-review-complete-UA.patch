@@ -1,0 +1,745 @@
+From fb815084c62bccf267c661b027695fcb58e65a66 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 12 Apr 2026 09:40:29 +0200
+Subject: [PATCH 23/45] Harden DMA/UART C models per code review; complete
+ UART-DMA async RX
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Addresses findings from a four-angle code review (memory safety,
+register fidelity, IRQ/NVIC integration, regression) of the
+stm32_dma/stm32_uart C models introduced in 84c99f7f/03f4c8be/ac813a49,
+and completes the UART→DMA async-RX path the models need to be useful.
+
+stm32_dma.c
+  * Extract dma_signal_complete/dma_signal_error helpers to unify the
+    TC/TE + EN-clear + NVIC-pend logic across dma_do_transfer and
+    stm32_dma_trigger_transfer.
+  * IFCR write: CGIFx now cascades to clear TCIFx/HTIFx/TEIFx of the
+    same channel per RM0008 13.4.2.  Common HAL idiom
+    (DMA->IFCR = CGIF1) was leaving TCIF set, causing spurious ISR
+    re-entry.
+  * CCR.EN rising edge with CNDTR=0: silent no-op (disable channel),
+    no spurious TCIF, no spurious IRQ.
+  * uc_mem_read/uc_mem_write failures now raise TEIF and pend IRQ if
+    TEIE set, instead of silently corrupting data.
+  * stm32_dma_trigger_transfer: when CNDTR drains to 0, raise
+    TCIF+GIF, clear EN, and pend IRQ if TCIE.  Embassy read_exact and
+    other TC-driven DMA consumers now see completion.
+  * Add find_uart_for_paddr so P->M channels with CPAR pointing at a
+    UART DR defer the transfer (data arrives async via push_rx).
+
+stm32_uart.c
+  * Add DMA-RX bypass: when CR3.DMAR is set and a DMA channel is armed
+    reading from this UART's DR, stm32_uart_push_rx writes bytes
+    directly to the DMA destination memory.  Necessary because
+    uc_mem_read from the C side bypasses MMIO callbacks on M3.
+  * Guard ndtr_reload<count underflow (would have produced a wild
+    maddr).
+  * Check uc_mem_write return value; drop rather than crash on
+    unmapped destination.
+  * On drain (CNDTR==0), raise TCIF+GIF, clear EN, pend IRQ if TCIE —
+    so TC-driven firmware (not just IDLE-driven) sees completion.
+
+uc.c (UC_CTL handlers)
+  * UC_CTL_DMA_SETUP: validate base against {DMA1, DMA2} whitelist;
+    reject duplicate setup for the same controller; check
+    uc_mmio_map return and free state on failure.  Previously any
+    non-DMA1 base silently overwrote slot 1 and leaked the previous
+    UCDMAState via a dangling MMIO user_data pointer.
+  * UC_CTL_UART_SETUP: dedup via find_uart before allocating; check
+    uc_mmio_map return and free state on failure.
+  * UC_CTL_UART_RX_PUSH: reject NULL data with non-zero len.
+
+bindings/python
+  * ctl_uart_tx_pop: refactor to use self.ctl() helper for consistency
+    with the other ctl_* methods.
+
+tests/unit/test_arm.c  (+7 guard tests; 92/92 total)
+  * test_arm_dma_ifcr_gif_cascade       — CGIFx clears TCIFx/HTIFx/TEIFx
+  * test_arm_dma_tcie_disabled_no_irq   — TCIE=0 suppresses NVIC pend
+  * test_arm_dma_zero_count_enable      — no TC/IRQ on CNDTR=0 enable
+  * test_arm_dma2_ch45_shared_irq       — DMA2 ch4 pends shared IRQ 59
+  * test_arm_dma_invalid_base_rejected  — non-DMA1/DMA2 base -> UC_ERR_ARG
+  * test_arm_dma_duplicate_setup_rejected
+  * test_arm_uart_duplicate_setup_rejected
+  * Update test_arm_uart_dma_rx to match new DMA+UART interaction
+    (push_rx with DMAR set writes directly to DMA memory; RXNE stays
+    clear, CNDTR decrements).
+
+Known deferrals (documented; firmware unaffected):
+  - DMA CIRC (circular) mode unsupported
+  - DMA HTIF (half-transfer) never raised
+  - UART CR3.DMAT (TX DMA) not gated
+  - UART error flags ORE/PE/FE/NE not modelled
+  - UART CR1.UE/RE gating not enforced
+
+Verified: both firmwares (Rust OpenSeplos and C 48200_APP_V1.43l)
+boot cleanly, Modbus RX/TX flows, cells/SOC/CAN populate.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ .../python/unicorn/unicorn_py3/unicorn.py     |  15 +-
+ qemu/hw/stm32/stm32_dma.c                     | 176 ++++++++++++++++--
+ qemu/hw/stm32/stm32_uart.c                    |  91 ++++++++-
+ tests/unit/test_arm.c                         | 142 +++++++++++++-
+ uc.c                                          |  63 +++++--
+ 5 files changed, 435 insertions(+), 52 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 04645e16..03e83a91 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1642,16 +1642,11 @@ class Uc(RegStateManager):
+         """
+         buf = (ctypes.c_uint8 * max_len)()
+         out_len = ctypes.c_uint32(0)
+-        status = _uc.uc_ctl(
+-            self._uch,
+-            uc.UC_CTL_READ(uc.UC_CTL_UART_TX_POP, 4),
+-            ctypes.c_uint64(uart_base),
+-            ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)),
+-            ctypes.c_uint32(max_len),
+-            ctypes.byref(out_len)
+-        )
+-        if status != uc.UC_ERR_OK:
+-            raise UcError(status)
++        self.ctl(uc.UC_CTL_UART_TX_POP, uc.UC_CTL_IO_READ,
++                 ctypes.c_uint64(uart_base),
++                 ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)),
++                 ctypes.c_uint32(max_len),
++                 ctypes.byref(out_len))
+         return bytes(buf[:out_len.value])
+ 
+ 
+diff --git a/qemu/hw/stm32/stm32_dma.c b/qemu/hw/stm32/stm32_dma.c
+index 4c386162..a3c50761 100644
+--- a/qemu/hw/stm32/stm32_dma.c
++++ b/qemu/hw/stm32/stm32_dma.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include "hw/stm32_dma.h"
++#include "hw/stm32_uart.h"
+ #include "uc_priv.h"
+ #include "unicorn/unicorn.h"
+ 
+@@ -36,6 +37,57 @@ static uint32_t dma_irq_exc(UCDMAState *s, int ch)
+     return s->irq_base + ch;
+ }
+ 
++/*
++ * Check whether a peripheral address belongs to a registered UART.
++ * Returns the UART state if found, NULL otherwise.
++ */
++static UCUARTState *find_uart_for_paddr(UCDMAState *s, uint32_t paddr)
++{
++    struct uc_struct *uc = s->uc;
++    if (!uc) return NULL;
++
++    for (uint32_t i = 0; i < uc->uart_periph_count; i++) {
++        UCUARTState *u = uc->uart_periphs[i];
++        if (u && u->active) {
++            /* UART DR register = base + 0x04 */
++            if (paddr == (uint32_t)(u->base_addr + STM32_USART_DR)) {
++                return u;
++            }
++        }
++    }
++    return NULL;
++}
++
++/* Raise TEIF (transfer error) and pend IRQ if TEIE set; clear EN */
++static void dma_signal_error(UCDMAState *s, int ch, uint32_t ccr)
++{
++    UCDMAChannel *c = &s->channels[ch];
++    s->isr |= (DMA_ISR_TEIF << (ch * 4)) | (DMA_ISR_GIF << (ch * 4));
++    c->ccr &= ~DMA_CCR_EN;
++    if (ccr & DMA_CCR_TEIE) {
++        uint32_t exc = dma_irq_exc(s, ch);
++        struct uc_struct *uc = s->uc;
++        if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
++            uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc, false);
++        }
++    }
++}
++
++/* Raise TCIF and pend IRQ if TCIE set; clear EN */
++static void dma_signal_complete(UCDMAState *s, int ch, uint32_t ccr)
++{
++    UCDMAChannel *c = &s->channels[ch];
++    s->isr |= (DMA_ISR_TCIF << (ch * 4)) | (DMA_ISR_GIF << (ch * 4));
++    c->ccr &= ~DMA_CCR_EN;
++    if (ccr & DMA_CCR_TCIE) {
++        uint32_t exc = dma_irq_exc(s, ch);
++        struct uc_struct *uc = s->uc;
++        if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
++            uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc, false);
++        }
++    }
++}
++
+ /* Execute a synchronous DMA transfer for one channel */
+ static void dma_do_transfer(UCDMAState *s, int ch)
+ {
+@@ -49,43 +101,121 @@ static void dma_do_transfer(UCDMAState *s, int ch)
+ 
+     /* Cap at hardware maximum */
+     if (count > 65536) count = 65536;
+-    if (count == 0) goto done;
++    /* Zero-count enable: per RM0008, no transfer occurs.  Disable the
++     * channel silently without raising TC or pending an IRQ. */
++    if (count == 0) {
++        c->ccr &= ~DMA_CCR_EN;
++        return;
++    }
++
++    bool dir_m2p = (ccr & DMA_CCR_DIR) != 0;
++
++    /* For P->M channels reading from a UART DR, defer the transfer.
++     * UART data arrives asynchronously — the FIFO is empty at CCR.EN
++     * time.  stm32_dma_trigger_transfer() is called from
++     * stm32_uart_push_rx() when data actually arrives. */
++    if (!dir_m2p && find_uart_for_paddr(s, paddr)) {
++        return;  /* Deferred — data not available yet */
++    }
+ 
+     uint32_t psize = decode_xfer_size((ccr >> 8) & 3);
+     uint32_t msize = decode_xfer_size((ccr >> 10) & 3);
+     uint32_t xfer_size = (psize < msize) ? psize : msize;
+ 
+-    bool dir_m2p = (ccr & DMA_CCR_DIR) != 0;
+     bool pinc    = (ccr & DMA_CCR_PINC) != 0;
+     bool minc    = (ccr & DMA_CCR_MINC) != 0;
+ 
+     for (uint32_t i = 0; i < count; i++) {
+         uint8_t buf[4] = {0};
++        uc_err r;
+ 
+         if (dir_m2p) {
+-            uc_mem_read(uc, maddr, buf, xfer_size);
+-            uc_mem_write(uc, paddr, buf, xfer_size);
++            r = uc_mem_read(uc, maddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
++            r = uc_mem_write(uc, paddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
+         } else {
+-            uc_mem_read(uc, paddr, buf, xfer_size);
+-            uc_mem_write(uc, maddr, buf, xfer_size);
++            r = uc_mem_read(uc, paddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
++            r = uc_mem_write(uc, maddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
+         }
+ 
+         if (pinc) paddr += xfer_size;
+         if (minc) maddr += xfer_size;
+     }
+ 
+-done:
+-    /* Transfer complete: zero CNDTR, set TCIF+GIF, clear EN */
+     c->cndtr = 0;
+-    s->isr |= (DMA_ISR_TCIF << (ch * 4)) | (DMA_ISR_GIF << (ch * 4));
+-    c->ccr &= ~DMA_CCR_EN;
++    dma_signal_complete(s, ch, ccr);
++}
+ 
+-    /* Pend IRQ if TCIE set */
+-    if (ccr & DMA_CCR_TCIE) {
+-        uint32_t exc = dma_irq_exc(s, ch);
+-        if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
+-            uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc, false);
++/*
++ * Programmatic partial DMA transfer.
++ *
++ * Used by UART push_rx to transfer 'bytes' items from peripheral to
++ * memory on a specific channel.  Does NOT clear EN or set TC —
++ * leaves the channel armed for additional data.  Updates CNDTR.
++ */
++void stm32_dma_trigger_transfer(UCDMAState *s, uint32_t channel,
++                                 uint32_t bytes)
++{
++    if (!s || !s->uc) return;
++    if (channel < 1 || channel > s->num_channels) return;
++
++    int ch = (int)(channel - 1);
++    UCDMAChannel *c = &s->channels[ch];
++    struct uc_struct *uc = s->uc;
++
++    uint32_t ccr = c->ccr;
++    if (!(ccr & DMA_CCR_EN)) return;  /* Channel not enabled */
++
++    uint32_t count = c->cndtr;
++    if (count == 0) return;
++
++    uint32_t psize = decode_xfer_size((ccr >> 8) & 3);
++    uint32_t msize = decode_xfer_size((ccr >> 10) & 3);
++    uint32_t xfer_size = (psize < msize) ? psize : msize;
++
++    bool dir_m2p = (ccr & DMA_CCR_DIR) != 0;
++    bool pinc    = (ccr & DMA_CCR_PINC) != 0;
++    bool minc    = (ccr & DMA_CCR_MINC) != 0;
++
++    /* Compute how many items to transfer */
++    uint32_t n = (bytes == 0) ? count : bytes;
++    if (n > count) n = count;
++
++    /* Compute current memory offset (original CMAR + items already transferred) */
++    uint32_t ndtr_reload = c->ndtr_reload;
++    uint32_t items_done = (ndtr_reload > count) ? (ndtr_reload - count) : 0;
++    uint32_t paddr = c->cpar;
++    uint32_t maddr = c->cmar;
++    if (minc) maddr += items_done * xfer_size;
++    if (pinc) paddr += items_done * xfer_size;
++
++    for (uint32_t i = 0; i < n; i++) {
++        uint8_t buf[4] = {0};
++        uc_err r;
++
++        if (dir_m2p) {
++            r = uc_mem_read(uc, maddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
++            r = uc_mem_write(uc, paddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
++        } else {
++            r = uc_mem_read(uc, paddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
++            r = uc_mem_write(uc, maddr, buf, xfer_size);
++            if (r != UC_ERR_OK) { dma_signal_error(s, ch, ccr); return; }
+         }
++
++        if (pinc) paddr += xfer_size;
++        if (minc) maddr += xfer_size;
++    }
++
++    /* Update CNDTR; raise TC on drain so TC-driven firmware sees completion */
++    c->cndtr = count - n;
++    if (c->cndtr == 0) {
++        dma_signal_complete(s, ch, ccr);
+     }
+ }
+ 
+@@ -129,9 +259,19 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+ 
+     if (offset == STM32_DMA_ISR) return; /* read-only */
+ 
+-    /* IFCR: write-1-to-clear ISR bits. NO reassertion. */
++    /* IFCR: write-1-to-clear ISR bits. NO reassertion.
++     * Per RM0008 13.4.2, writing 1 to CGIFx (bit 0 of channel group)
++     * also clears CTCIFx/CHTIFx/CTEIFx of that channel.  Expand each
++     * CGIFx bit in the write value to the full 4-bit channel mask. */
+     if (offset == STM32_DMA_IFCR) {
+-        s->isr &= ~val32;
++        uint32_t clear_mask = val32;
++        for (uint32_t ch = 0; ch < s->num_channels; ch++) {
++            if (val32 & (DMA_ISR_GIF << (ch * 4))) {
++                clear_mask |= ((DMA_ISR_GIF | DMA_ISR_TCIF |
++                                DMA_ISR_HTIF | DMA_ISR_TEIF) << (ch * 4));
++            }
++        }
++        s->isr &= ~clear_mask;
+         return;
+     }
+ 
+@@ -153,7 +293,7 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+             }
+             break;
+         }
+-        case 0x04: c->cndtr = val32; break;
++        case 0x04: c->cndtr = val32; c->ndtr_reload = val32; break;
+         case 0x08: c->cpar = val32; break;
+         case 0x0C: c->cmar = val32; break;
+         default: break;
+diff --git a/qemu/hw/stm32/stm32_uart.c b/qemu/hw/stm32/stm32_uart.c
+index 1e325708..752736f4 100644
+--- a/qemu/hw/stm32/stm32_uart.c
++++ b/qemu/hw/stm32/stm32_uart.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "hw/stm32_uart.h"
++#include "hw/stm32_dma.h"
+ #include "uc_priv.h"
+ 
+ /* Ring buffer helpers */
+@@ -95,9 +96,97 @@ void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
+     }
+ }
+ 
+-/* External API: push bytes into RX FIFO */
++/*
++ * Find a DMA channel that reads from this UART's DR register.
++ * Returns the 1-based channel number, or 0 if none found.
++ */
++static uint32_t find_dma_rx_channel(UCUARTState *s, UCDMAState **out_dma)
++{
++    struct uc_struct *uc = s->uc;
++    if (!uc) return 0;
++
++    uint32_t dr_addr = (uint32_t)(s->base_addr + STM32_USART_DR);
++
++    for (int d = 0; d < 2; d++) {
++        UCDMAState *dma = uc->dma_periphs[d];
++        if (!dma || !dma->active) continue;
++
++        for (uint32_t ch = 0; ch < dma->num_channels; ch++) {
++            UCDMAChannel *c = &dma->channels[ch];
++            if ((c->ccr & DMA_CCR_EN) &&      /* enabled */
++                !(c->ccr & DMA_CCR_DIR) &&     /* P->M */
++                c->cpar == dr_addr &&           /* reads from this UART DR */
++                c->cndtr > 0)                   /* has remaining count */
++            {
++                *out_dma = dma;
++                return ch + 1;  /* 1-based */
++            }
++        }
++    }
++    return 0;
++}
++
++/* External API: push bytes into RX path.
++ *
++ * If DMA RX mode is active (CR3.DMAR set and a DMA channel reads from
++ * this UART's DR), the bytes are written directly to the DMA destination
++ * memory (bypassing the FIFO).  The DMA channel's CNDTR is updated.
++ *
++ * NOTE: uc_mem_read/write from the public API do NOT trigger MMIO
++ * callbacks, so the DMA model cannot use them to read from UART DR.
++ * Instead, we write directly to the DMA memory destination here.
++ */
+ void stm32_uart_push_rx(UCUARTState *s, const uint8_t *data, uint32_t len)
+ {
++    struct uc_struct *uc = s->uc;
++
++    /* Check for DMA RX mode: CR3.DMAR set and active DMA channel */
++    if ((s->cr3 & USART_CR3_DMAR) && uc) {
++        UCDMAState *dma = NULL;
++        uint32_t ch = find_dma_rx_channel(s, &dma);
++        if (ch > 0 && dma) {
++            /* DMA RX active: write directly to DMA destination memory */
++            int chi = (int)(ch - 1);
++            UCDMAChannel *c = &dma->channels[chi];
++            uint32_t count = c->cndtr;
++            uint32_t maddr = c->cmar;
++            bool minc = (c->ccr & DMA_CCR_MINC) != 0;
++
++            /* Compute current write position from ndtr_reload.  Guard
++             * against underflow when reload was never programmed or
++             * count somehow exceeds reload. */
++            uint32_t items_done = (c->ndtr_reload > count)
++                                      ? (c->ndtr_reload - count)
++                                      : 0;
++            if (minc) maddr += items_done;
++
++            uint32_t n = (len < count) ? len : count;
++            if (n > 0) {
++                if (uc_mem_write(uc, maddr, data, n) != UC_ERR_OK) {
++                    return;  /* Unmapped target: drop rather than crash */
++                }
++                c->cndtr -= n;
++                /* Raise TC on drain so non-IDLE DMA consumers see completion. */
++                if (c->cndtr == 0) {
++                    uint32_t ccr_before = c->ccr;
++                    dma->isr |= (DMA_ISR_TCIF << (chi * 4)) |
++                                (DMA_ISR_GIF  << (chi * 4));
++                    c->ccr &= ~DMA_CCR_EN;
++                    if ((ccr_before & DMA_CCR_TCIE) &&
++                        uc->nvic_set_pending_fn && uc->nvic_opaque) {
++                        uint32_t exc = (dma->num_channels == 5 && chi >= 3)
++                                           ? dma->irq_ch45_shared
++                                           : (dma->irq_base + chi);
++                        uc->nvic_set_pending_fn(uc->nvic_opaque,
++                                                 (int)exc, false);
++                    }
++                }
++            }
++            return;  /* Data went to DMA memory, not FIFO */
++        }
++    }
++
++    /* No DMA: buffer in the RX FIFO for firmware to read via DR */
+     for (uint32_t i = 0; i < len && s->rx_count < STM32_UART_RX_FIFO_SIZE; i++) {
+         uart_rx_push(s, data[i]);
+     }
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index fc01b806..90172878 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3493,21 +3493,36 @@ static void test_arm_uart_idle_interrupt(void)
+ 
+ static void test_arm_uart_dma_rx(void)
+ {
++    /* UART RX with DMA: arm DMA first, enable CR3.DMAR, then push bytes.
++     * push_rx finds the active DMA channel reading from UART DR and writes
++     * directly into the DMA destination memory (data bypasses the RX FIFO,
++     * so RXNE stays clear and CNDTR decrements). */
+     uc_engine *uc = dma_uart_test_open();
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
+               (uint64_t)TEST_DMA2_BASE, (uint32_t)5, (uint32_t)72, (uint32_t)75));
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
+               (uint64_t)TEST_UART4_BASE, (uint32_t)68));
+-    uint8_t data[8] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+-    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
+-              (uint64_t)TEST_UART4_BASE, (const uint8_t *)data, (uint32_t)8));
++
++    /* Arm DMA2 ch0: P->M, UART4 DR → SRAM, 8 bytes, MINC */
+     mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CPAR(0), TEST_UART4_BASE + UART_DR);
+     mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
+     mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CNDTR(0), 8);
+     mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++
++    /* Enable UART DMA RX mode */
++    mmio_write32(uc, TEST_UART4_BASE + 0x14 /* CR3 */, (1u << 6) /* DMAR */);
++
++    /* Push bytes: flow directly to DMA destination memory */
++    uint8_t data[8] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)TEST_UART4_BASE, (const uint8_t *)data, (uint32_t)8));
++
+     uint8_t dst[8] = {0};
+     OK(uc_mem_read(uc, TEST_SRAM_BASE, dst, 8));
+     for (int i = 0; i < 8; i++) TEST_CHECK(dst[i] == data[i]);
++
++    /* CNDTR decremented to 0; RXNE stays clear (FIFO untouched) */
++    TEST_CHECK(mmio_read32(uc, TEST_DMA2_BASE + DMA_CH_CNDTR(0)) == 0);
+     TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_RXNE) == 0);
+     OK(uc_close(uc));
+ }
+@@ -3537,6 +3552,120 @@ static void test_arm_uart_read_until_idle_loop(void)
+     OK(uc_close(uc));
+ }
+ 
++/* IFCR write to CGIFx (bit 0 of channel group) must also clear
++ * TCIFx/HTIFx/TEIFx per RM0008 13.4.2.  Common HAL idiom. */
++static void test_arm_dma_ifcr_gif_cascade(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[4] = {1, 2, 3, 4};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 4));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++    /* TCIF + GIF now set */
++    uint32_t isr = mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF);
++    TEST_CHECK((isr & TEST_DMA_ISR_TCIF(0)) != 0);
++    TEST_CHECK((isr & TEST_DMA_ISR_GIF(0))  != 0);
++    /* Writing just CGIF1 must clear TCIF1 and HTIF1/TEIF1 (which are 0) too */
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_IFCR_OFF, TEST_DMA_ISR_GIF(0));
++    TEST_CHECK(mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) == 0);
++    OK(uc_close(uc));
++}
++
++/* TCIE clear: completion sets TCIF but does NOT pend IRQ */
++static void test_arm_dma_tcie_disabled_no_irq(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[4] = {9, 9, 9, 9};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 4));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    /* TCIE clear */
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) & TEST_DMA_ISR_TCIF(0)) != 0);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 11)) == 0);
++    OK(uc_close(uc));
++}
++
++/* Zero-count enable: no transfer, no TCIF, no IRQ; EN cleared. */
++static void test_arm_dma_zero_count_enable(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 0);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0),
++                 TEST_DMA_CCR_EN | TEST_DMA_CCR_TCIE | TEST_DMA_CCR_MINC);
++    TEST_CHECK(mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) == 0);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 11)) == 0);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0)) & TEST_DMA_CCR_EN) == 0);
++    OK(uc_close(uc));
++}
++
++/* DMA2 ch4/5 shared IRQ: completing ch4 (index 3) pends the shared exception. */
++static void test_arm_dma2_ch45_shared_irq(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    /* DMA2: irq_base=72 (exc 72 = IRQ 56 = DMA2_Channel1), shared=75 (IRQ 59) */
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA2_BASE, (uint32_t)5, (uint32_t)72, (uint32_t)75));
++    uint8_t src[4] = {0xDE, 0xAD, 0xBE, 0xEF};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 4));
++    /* Channel index 3 == DMA2 ch4 (1-based) */
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CPAR(3), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CMAR(3), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CNDTR(3), 4);
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CCR(3),
++                 TEST_DMA_CCR_EN | TEST_DMA_CCR_TCIE | TEST_DMA_CCR_MINC);
++    /* IRQ 59 = bit (59-32)=27 in ISPR1 (ISPR0 + 4) */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR + 4) & (1u << 27)) != 0);
++    /* Per-channel ch1 IRQ (bit 40 → ISPR1 bit 8) must NOT be pended */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR + 4) & (1u << 24)) == 0);
++    OK(uc_close(uc));
++}
++
++/* Invalid DMA base is rejected. */
++static void test_arm_dma_invalid_base_rejected(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    TEST_CHECK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++                      (uint64_t)0x40030000, (uint32_t)7, (uint32_t)27, (uint32_t)0)
++               == UC_ERR_ARG);
++    OK(uc_close(uc));
++}
++
++/* Duplicate DMA_SETUP for same base is rejected. */
++static void test_arm_dma_duplicate_setup_rejected(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    TEST_CHECK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++                      (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0)
++               != UC_ERR_OK);
++    OK(uc_close(uc));
++}
++
++/* Duplicate UART_SETUP for same base is rejected. */
++static void test_arm_uart_duplicate_setup_rejected(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)TEST_UART4_BASE, (uint32_t)68));
++    TEST_CHECK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++                      (uint64_t)TEST_UART4_BASE, (uint32_t)68)
++               != UC_ERR_OK);
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -3670,4 +3799,11 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_uart_dma_rx", test_arm_uart_dma_rx},
+              {"test_arm_uart_read_until_idle_loop",
+               test_arm_uart_read_until_idle_loop},
++             {"test_arm_dma_ifcr_gif_cascade", test_arm_dma_ifcr_gif_cascade},
++             {"test_arm_dma_tcie_disabled_no_irq", test_arm_dma_tcie_disabled_no_irq},
++             {"test_arm_dma_zero_count_enable", test_arm_dma_zero_count_enable},
++             {"test_arm_dma2_ch45_shared_irq", test_arm_dma2_ch45_shared_irq},
++             {"test_arm_dma_invalid_base_rejected", test_arm_dma_invalid_base_rejected},
++             {"test_arm_dma_duplicate_setup_rejected", test_arm_dma_duplicate_setup_rejected},
++             {"test_arm_uart_duplicate_setup_rejected", test_arm_uart_duplicate_setup_rejected},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index d6c1f48e..3976ee6d 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3185,6 +3185,20 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             uint32_t irq_base = va_arg(args, uint32_t);
+             uint32_t irq_shared = va_arg(args, uint32_t);
+ 
++            /* Validate base against the STM32F1 DMA controller map.
++             * Reject anything else to prevent silent slot overwrite. */
++            int idx;
++            if (base == 0x40020000)       idx = 0; /* DMA1 */
++            else if (base == 0x40020400)  idx = 1; /* DMA2 */
++            else                          { err = UC_ERR_ARG; restore_jit_state(uc); break; }
++
++            /* Reject duplicate setup; the caller should uc_close and reopen. */
++            if (uc->dma_periphs[idx]) {
++                err = UC_ERR_ARG;
++                restore_jit_state(uc);
++                break;
++            }
++
+             UCDMAState *dma = g_new0(UCDMAState, 1);
+             dma->num_channels = nchan;
+             dma->irq_base = irq_base;
+@@ -3193,15 +3207,17 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             dma->uc = uc;
+             dma->active = true;
+ 
+-            /* Store in array: index 0 for DMA1, 1 for DMA2 */
+-            int idx = (base == 0x40020000) ? 0 : 1;
+-            uc->dma_periphs[idx] = dma;
+-
+-            /* Register MMIO (page-aligned 4KB region) */
+-            uc_mmio_map(uc, base, 0x1000,
+-                        stm32_dma_mmio_read, dma,
+-                        stm32_dma_mmio_write, dma);
+-            err = UC_ERR_OK;
++            /* Register MMIO first; only claim the slot on success. */
++            uc_err r = uc_mmio_map(uc, base, 0x400,
++                                   stm32_dma_mmio_read, dma,
++                                   stm32_dma_mmio_write, dma);
++            if (r != UC_ERR_OK) {
++                g_free(dma);
++                err = r;
++            } else {
++                uc->dma_periphs[idx] = dma;
++                err = UC_ERR_OK;
++            }
+         } else {
+             err = UC_ERR_ARG;
+         }
+@@ -3220,7 +3236,10 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             uint64_t base = va_arg(args, uint64_t);
+             uint32_t irq_exc = va_arg(args, uint32_t);
+ 
+-            if (uc->uart_periph_count >= 4) {
++            if (find_uart(uc, base)) {
++                /* Reject duplicate setup; caller must uc_close and reopen. */
++                err = UC_ERR_ARG;
++            } else if (uc->uart_periph_count >= 4) {
+                 err = UC_ERR_RESOURCE;
+             } else {
+                 UCUARTState *uart = g_new0(UCUARTState, 1);
+@@ -3231,13 +3250,17 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+                 /* TXE is always set (transmit buffer always empty) */
+                 uart->sr = USART_SR_TXE | USART_SR_TC;
+ 
+-                uc->uart_periphs[uc->uart_periph_count++] = uart;
+-
+-                /* Register MMIO (page-aligned 4KB region) */
+-                uc_mmio_map(uc, base, 0x1000,
+-                            stm32_uart_mmio_read, uart,
+-                            stm32_uart_mmio_write, uart);
+-                err = UC_ERR_OK;
++                /* Register MMIO first; only claim the slot on success. */
++                uc_err r = uc_mmio_map(uc, base, 0x400,
++                                       stm32_uart_mmio_read, uart,
++                                       stm32_uart_mmio_write, uart);
++                if (r != UC_ERR_OK) {
++                    g_free(uart);
++                    err = r;
++                } else {
++                    uc->uart_periphs[uc->uart_periph_count++] = uart;
++                    err = UC_ERR_OK;
++                }
+             }
+         } else {
+             err = UC_ERR_ARG;
+@@ -3257,11 +3280,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             uint32_t len = va_arg(args, uint32_t);
+ 
+             UCUARTState *uart = find_uart(uc, base);
+-            if (uart) {
++            if (!uart || (len > 0 && !data)) {
++                err = UC_ERR_ARG;
++            } else {
+                 stm32_uart_push_rx(uart, data, len);
+                 err = UC_ERR_OK;
+-            } else {
+-                err = UC_ERR_ARG;
+             }
+         } else {
+             err = UC_ERR_ARG;

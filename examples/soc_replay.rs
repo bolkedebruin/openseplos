@@ -1,0 +1,535 @@
+//! Replay a batlog recording (tools/batlog) through the firmware's SOC
+//! estimator on the host and compare it with the C firmware and with plain
+//! coulomb counting.
+//!
+//!   zcat batlog-*.jsonl.gz | cargo soc-replay [--capacity-ah 290] [--every 60]
+//!
+//! Inputs (sample-and-hold, stepped every second like a slowed-down soc_task):
+//!   current      battery/512/Dc/0/Current   (BMS shunt via CAN, A, + = charge)
+//!   cell voltage battery/512/Dc/0/Voltage / 16 (pack average)
+//!   temperature  battery/512/Dc/0/Temperature (°C)
+//! References:
+//!   soc_c        battery/512/Soc (C V1.43l over CAN, whole %)
+//!   cc_bms       coulomb count of the BMS current from the first C SOC
+//!   cc_vebus     coulomb count of the MultiPlus DC current (vebus/275/Dc/0/Current)
+//!   cc_ref       BMS coulomb count re-anchored to 100 % whenever C reports
+//!                100 % (full detection); the reference for both estimators
+//!
+//! Charge current limit (CCL), compared with what C sent the GX:
+//!   ccl_c        battery/512/Info/MaxChargeCurrent (C V1.43l over CAN, A)
+//!   ccl_rust     what the `c-limits` build sends: derating::compute_charge_
+//!                discharge_limits on battery/512/System/MaxCellVoltage,
+//!                capped at --ccl-max (cfg+0xCC), with the cells-full latch
+//!                (cells_full.rs, released as V1.5D: top cell below
+//!                --ov-recovery-mv, cfg+0x18, and SOC below --release-soc,
+//!                cfg+0xA6; fed with the EKF SOC as in the firmware)
+//!
+//! DVCC (the default firmware limits), open loop: what DVCC would have sent
+//! on the same measurements (the recorded battery followed C's limits, so
+//! this shows decisions, not the closed-loop result). Config as the development pack:
+//! absorption 3500 mV, stop 3550 mV, CCL/DCL --ccl-max, balance window 30 mV.
+//!
+//! Modbus (batlog's `q`/`r` records, adapter on RS485-1, from 2026-11-24):
+//!   0x1000       C SOC at 0.1 %, max/min cell (mV), current, CCL
+//!   0x1100       the 16 cell voltages (spread = max - min)
+//!   0x1200       state (runtime+0x60), FET flags (+0x67), failures (+0x69)
+//!   Where fresh (< 5 s), the C SOC at 0.1 % replaces the whole-% CAN value
+//!   in the comparisons; the summary gets a Modbus section.
+//!
+//! Full charge (summary "cells-full latch"): the EKF SOC when the latch
+//! sets, the latched time with the EKF below 100 % / below --release-soc,
+//! and the syncs to 100 % (jumps beyond what the current explains). The EKF
+//! syncs on the latch as soc_task does; --no-latch-sync turns that off.
+//!
+//! Output: CSV on stdout every `--every` seconds, summary on stderr.
+
+use std::io::{self, BufRead, Write};
+
+use openseplos::config::types::{BmsConfig, BmsRuntimeState};
+use openseplos::soc::system::SocSystem;
+use openseplos::config::status_bits::{current_flow, shutdown::CELLS_FULL};
+
+#[derive(Default, Clone, Copy)]
+struct Inputs {
+    i_a: Option<f64>,
+    v: Option<f64>,
+    t_c: Option<f64>,
+    soc_c: Option<f64>,
+    i_vebus: Option<f64>,
+    max_cell_v: Option<f64>,
+    min_cell_v: Option<f64>,
+    ccl_c: Option<f64>,
+    /// Modbus: C SOC (%, 0.1 % steps), max / min cell (mV), and the time
+    /// of the last 0x1000 reply.
+    mb_soc: Option<f64>,
+    mb_max_mv: Option<f64>,
+    mb_min_mv: Option<f64>,
+    mb_t: f64,
+    /// Modbus 0x1100: cell spread (mV); 0x1200: state, FET flags, failures.
+    mb_spread_mv: Option<f64>,
+    mb_state: Option<u8>,
+    mb_fets: Option<u8>,
+    mb_fail: Option<u8>,
+}
+
+/// Decode one batlog Modbus record into replay events
+/// (`mb/...` pseudo-topics). Bad or unknown replies give nothing.
+fn modbus_events(t: f64, q: &str, r: &str, ev: &mut Vec<(f64, String, f64)>) {
+    let hex = |s: &str| -> Option<Vec<u8>> {
+        (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+    };
+    let (Some(q), Some(r)) = (hex(q), hex(r)) else { return };
+    if q.len() < 6 || r.len() < 5 || r[1] != q[1] || r.len() != 5 + r[2] as usize {
+        return;
+    }
+    let reg = u16::from_be_bytes([q[2], q[3]]);
+    let d = &r[3..3 + r[2] as usize];
+    let w = |i: usize| u16::from_be_bytes([d[2 * i], d[2 * i + 1]]);
+    let mut push = |m: &str, v: f64| ev.push((t, m.to_string(), v));
+    match (q[1], reg) {
+        (4, 0x1000) if d.len() >= 36 => {
+            push("mb/soc", w(5) as f64 / 10.0);
+            push("mb/max_cell_mv", w(10) as f64);
+            push("mb/min_cell_mv", w(11) as f64);
+            push("mb/current_a", w(1) as i16 as f64 / 100.0);
+            push("mb/ccl_a", w(16) as f64);
+        }
+        (4, 0x1100) if d.len() >= 32 => {
+            let cells: Vec<u16> = (0..16).map(w).collect();
+            let (mx, mn) = (*cells.iter().max().unwrap(), *cells.iter().min().unwrap());
+            push("mb/spread_mv", (mx - mn) as f64);
+        }
+        (1, 0x1200) if d.len() >= 18 => {
+            push("mb/state", d[8] as f64);
+            push("mb/fets", d[15] as f64);
+            push("mb/fail", d[17] as f64);
+        }
+        _ => {}
+    }
+}
+
+/// Minimal field extraction for batlog's flat JSON lines.
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let k = format!("\"{}\":", key);
+    let start = line.find(&k)? + k.len();
+    let rest = &line[start..];
+    let end = if rest.starts_with('"') {
+        return rest[1..].find('"').map(|e| &rest[1..1 + e]);
+    } else {
+        rest.find([',', '}']).unwrap_or(rest.len())
+    };
+    Some(rest[..end].trim())
+}
+
+/// Statistics over the seconds with fresh Modbus data.
+#[derive(Default)]
+struct MbStats {
+    n: u64,
+    ekf_vs_c: Vec<f64>,   // |EKF - C SOC at 0.1 %|
+    spread: Vec<f64>,     // cell spread, mV
+    gx_max_diff: Vec<f64>, // |GX max cell - BMS max cell|, mV
+    gx_min_diff: Vec<f64>,
+    top_cell_mv: f64,
+    states: std::collections::BTreeMap<(u8, u8), u64>, // (state, FET flags) -> seconds
+    fail_s: u64,
+}
+
+/// Full-charge behaviour of the EKF against the cells-full latch.
+#[derive(Default)]
+struct FullStats {
+    /// EKF SOC (%) when the latch sets, and (t, SOC, top cell mV, avg mV, A).
+    set_soc: Vec<f64>,
+    set_info: Vec<(f64, f64, f64, i16, f64)>,
+    /// Latched seconds with the EKF below 100 % / below the release SOC
+    /// (cfg+0xA6: C's 0x66 bit5 clears there).
+    latched_below_100: u64,
+    latched_below_release: u64,
+    /// Syncs to 100 %: (t, jump %, latched before, top cell mV, A).
+    syncs: Vec<(f64, f64, bool, f64, f64)>,
+}
+
+#[derive(Default)]
+struct DvccStats {
+    n: u64,
+    float: u64,
+    absorb: u64,
+    by_balanced: u64,
+    by_time: u64,
+    by_stop: u64,
+    by_tail: u64,
+    rebulk: u64,
+    c_latched: u64,
+    c_latched_float: u64,
+    above_c: u64,
+    cvl_sum: f64,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |name: &str, def: f64| -> f64 {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(def)
+    };
+    let cap_ah = arg("--capacity-ah", 290.0);
+    let every = arg("--every", 60.0) as u64;
+    let ccl_max = arg("--ccl-max", 180.0) as u16;
+    let cell_ov_mv = arg("--cell-ov-mv", 3650.0) as u16;
+    let release_soc = arg("--release-soc", 96.0);
+    let ov_recovery_mv = arg("--ov-recovery-mv", 3500.0) as u16;
+    // As the firmware: the EKF syncs to 100 % when the latch sets.
+    let latch_sync = !args.iter().any(|a| a == "--no-latch-sync");
+
+    // Load (t, topic, value) events: MQTT values and decoded Modbus replies.
+    let mut ev: Vec<(f64, String, f64)> = Vec::new();
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        if let (Some(q), Some(r), Some(t)) = (field(&line, "q"), field(&line, "r"), field(&line, "t")) {
+            if let Ok(t) = t.parse::<f64>() {
+                modbus_events(t, q, r, &mut ev);
+            }
+            continue;
+        }
+        let (Some(m), Some(v), Some(t)) = (field(&line, "m"), field(&line, "v"), field(&line, "t")) else {
+            continue;
+        };
+        if let (Ok(v), Ok(t)) = (v.parse::<f64>(), t.parse::<f64>()) {
+            ev.push((t, m.to_string(), v));
+        }
+    }
+    ev.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    if ev.is_empty() {
+        eprintln!("no MQTT values in input");
+        return;
+    }
+
+    let mut inp = Inputs::default();
+    let mut sys = SocSystem::new((cap_ah * 1000.0) as i32);
+    // Tuning overrides
+    if let Some(v) = args.iter().position(|a| a == "--q-soc").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+        sys.ekf.process_noise.soc = v;
+    }
+    if let Some(v) = args.iter().position(|a| a == "--r-v").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+        sys.ekf.measurement_noise.voltage = v;
+    }
+    let mut started = false;
+    let (mut cc_bms, mut cc_vebus) = (0.0f64, 0.0f64);
+    let mut stats = (0u64, 0.0f64, 0.0f64); // samples, sum |ekf-c|, max |ekf-c|
+    let mut cc_ref: Option<f64> = None;
+    let mut cc_raw = 0.0f64; // unclamped count since the last full anchor
+    let mut prev_soc_c = 0.0f64;
+    let mut anchor_err: Vec<f64> = Vec::new(); // cc_ref - 100 when C hits 100 again
+    let mut err_ekf: Vec<f64> = Vec::new(); // |EKF - ref|
+    let mut err_c: Vec<f64> = Vec::new(); // |C - ref|
+    let mut err_ccl: Vec<f64> = Vec::new(); // |Rust CCL - C CCL|, A
+    let mut ccl_worst: Vec<(f64, f64, f64, f64)> = Vec::new(); // t, cell V, C, Rust
+    // DVCC, configured like the development pack.
+    let dvcc_cfg = {
+        let mut c = unsafe { core::mem::MaybeUninit::<openseplos::config::types::BmsConfig>::zeroed().assume_init() };
+        c.cells_in_series = 16;
+        c.cell_high_alarm_mv = 3500;
+        c.cell_ov_protection_mv = cell_ov_mv;
+        c.cell_uv_protection_mv = 2500;
+        c.charge_request_current_a = ccl_max;
+        c.discharge_request_current_a = (-(ccl_max as i16)) as u16;
+        c.balance_stop_diff_mv = 30;
+        c.rated_capacity_ah100 = (cap_ah * 100.0) as u16;
+        openseplos::comms::can::limits::dvcc_config(&c, &openseplos::storage::settings::Settings::DEFAULT)
+    };
+    // Cells-full latch on its own runtime struct and config.
+    let mut cf = openseplos::charge::cells_full::CellsFull::new();
+    let mut cf_rt: BmsRuntimeState = openseplos::shared::zeroed();
+    let mut cf_cfg: BmsConfig = openseplos::shared::zeroed();
+    cf_cfg.cells_in_series = 16;
+    cf_cfg.cell_high_alarm_mv = 3550;
+    cf_cfg.cell_ov_protection_release_mv = ov_recovery_mv;
+    cf_cfg.cell_ov_protection_mv = cell_ov_mv;
+    cf_cfg.full_release_soc = (release_soc * 10.0) as u16;
+    cf_cfg.charge_request_voltage_10mv = 5760;
+    let mut latched_s = 0u64;
+    let mut fs = FullStats::default();
+    let mut prev_latched = false;
+    let mut dvcc = openseplos::charge::dvcc::DvccState::new();
+    dvcc.init(&dvcc_cfg);
+    let mut fb = openseplos::config::types::InverterFeedback::new();
+    fb.handle_keepalive();
+    use openseplos::charge::dvcc::FloatReason;
+    let mut dv = DvccStats::default();
+
+    let out = io::stdout();
+    let mut out = out.lock();
+    writeln!(out, "t,soc_c,soc_ekf,cc_ref,cc_bms,cc_vebus,current_a,cell_mv,temp_c,unc,pred_mv,max_cell_mv,ccl_c,ccl_rust,mb_soc,mb_max_mv,mb_min_mv,mb_spread_mv,mb_state,mb_fets").unwrap();
+    let mut mb = MbStats::default();
+
+    let t0 = ev[0].0.floor();
+    let t_end = ev.last().unwrap().0;
+    let mut k = 0usize;
+    let mut t = t0;
+    let mut step = 0u64;
+    while t <= t_end {
+        while k < ev.len() && ev[k].0 <= t {
+            let (_, ref m, v) = ev[k];
+            match m.as_str() {
+                "battery/512/Dc/0/Current" => inp.i_a = Some(v),
+                "battery/512/Dc/0/Voltage" => inp.v = Some(v),
+                "battery/512/Dc/0/Temperature" => inp.t_c = Some(v),
+                "battery/512/Soc" => inp.soc_c = Some(v),
+                "vebus/275/Dc/0/Current" => inp.i_vebus = Some(v),
+                "battery/512/System/MaxCellVoltage" => inp.max_cell_v = Some(v),
+                "battery/512/System/MinCellVoltage" => inp.min_cell_v = Some(v),
+                "battery/512/Info/MaxChargeCurrent" => inp.ccl_c = Some(v),
+                "mb/soc" => {
+                    inp.mb_soc = Some(v);
+                    inp.mb_t = ev[k].0;
+                }
+                "mb/max_cell_mv" => inp.mb_max_mv = Some(v),
+                "mb/min_cell_mv" => inp.mb_min_mv = Some(v),
+                "mb/spread_mv" => inp.mb_spread_mv = Some(v),
+                "mb/state" => inp.mb_state = Some(v as u8),
+                "mb/fets" => inp.mb_fets = Some(v as u8),
+                "mb/fail" => inp.mb_fail = Some(v as u8),
+                _ => {}
+            }
+            k += 1;
+        }
+        // C SOC at 0.1 % (Modbus) where fresh, else the whole % from CAN.
+        let mb_fresh = inp.mb_soc.is_some() && t - inp.mb_t < 5.0;
+        let soc_c_best = if mb_fresh { inp.mb_soc } else { inp.soc_c };
+        if let (Some(i), Some(v), Some(tc), Some(soc_c)) = (inp.i_a, inp.v, inp.t_c, soc_c_best) {
+            let cell_mv = (v * 1000.0 / 16.0).round() as i16;
+            let temp01 = (tc * 10.0).round() as i16;
+            if !started {
+                sys.init_from_soc((soc_c * 10.0) as i16, temp01);
+                cc_bms = soc_c;
+                cc_vebus = soc_c;
+                started = true;
+            }
+            let prev_soc = sys.ekf.state.soc_permille as f64;
+            let was_latched = prev_latched;
+            if latch_sync {
+                sys.cells_full(was_latched);
+            }
+            let r = sys.update((i * 1000.0).round() as i32, cell_mv, temp01, 1000);
+            // A step to 100 % beyond what the current explains: a full sync.
+            let expected = prev_soc + i / 3600.0 / cap_ah * 1000.0;
+            if r.soc_permille == 1000 && prev_soc < 1000.0 && 1000.0 - expected > 2.0 {
+                fs.syncs.push((t, (1000.0 - expected) / 10.0, was_latched, inp.max_cell_v.unwrap_or(0.0) * 1000.0, i));
+            }
+            if r.capacity_updated {
+                eprintln!("  t={:.0} capacity learned: {} mAh", t, r.capacity_mah);
+            }
+            cc_bms += i / 3600.0 / cap_ah * 100.0;
+            cc_vebus += inp.i_vebus.unwrap_or(i) / 3600.0 / cap_ah * 100.0;
+            let ekf = r.soc_permille as f64 / 10.0;
+            if soc_c >= 100.0 && prev_soc_c < 100.0 {
+                if cc_ref.is_some() {
+                    anchor_err.push(cc_raw - 100.0);
+                }
+                cc_ref = Some(100.0);
+                cc_raw = 100.0;
+            } else if let Some(c) = cc_ref.as_mut() {
+                let d = i / 3600.0 / cap_ah * 100.0;
+                cc_raw += d; // unclamped, for the drift-at-full statistic
+                *c = (*c + d).clamp(0.0, 100.0); // a full pack can't go above 100 %
+            }
+            prev_soc_c = soc_c;
+            if let Some(c) = cc_ref {
+                err_ekf.push((ekf - c).abs());
+                err_c.push((soc_c - c).abs());
+            }
+            // The latch, 10 x 100 ms per replayed second, as the BMS task.
+            {
+                cf_rt.pack_voltage = (v * 100.0).round() as u16;
+                cf_rt.soc_permille = r.soc_permille.clamp(0, 1000);
+                cf_rt.max_cell_voltage = inp.max_cell_v.map_or(3300, |x| (x * 1000.0).round() as u16);
+                cf_rt.min_cell_voltage = inp.min_cell_v.map_or(3300, |x| (x * 1000.0).round() as u16);
+                cf_rt.filtered_current_10ma = (i * 100.0).round() as i16;
+                cf_rt.current_flow =
+                    if i > 0.5 { current_flow::CHARGING } else if i < -0.5 { current_flow::DISCHARGING } else { 0 };
+                cf_rt.total_cell_voltage_mv = (v * 1000.0).round() as u32;
+                for _ in 0..10 {
+                    let mut rg = openseplos::alarms::Regs { rt: &mut cf_rt, cfg: &cf_cfg };
+                    cf.rest_check(&mut rg);
+                    cf.release_check(&mut rg);
+                }
+            }
+            let latched = cf_rt.shutdown_flags & CELLS_FULL != 0;
+            if latched { latched_s += 1; }
+            if latched && ekf < 100.0 { fs.latched_below_100 += 1; }
+            if latched && ekf < release_soc { fs.latched_below_release += 1; }
+            let ccl_rust = inp.max_cell_v.map(|mv| {
+                let l = openseplos::charge::derating::compute_charge_discharge_limits(
+                    0, 0, latched, (mv * 1000.0).round() as u16, ccl_max, -(ccl_max as i16), cell_ov_mv,
+                );
+                cf.on_curve_zero(&mut openseplos::alarms::Regs { rt: &mut cf_rt, cfg: &cf_cfg }, l.cells_full);
+                l.charge_limit as f64
+            });
+            if let (Some(a), Some(b), Some(mv)) = (inp.ccl_c, ccl_rust, inp.max_cell_v) {
+                let e = (a - b).abs();
+                err_ccl.push(e);
+                if e >= 5.0 && ccl_worst.last().map_or(true, |w| t - w.0 > 600.0) {
+                    ccl_worst.push((t, mv, a, b));
+                }
+            }
+            if let (Some(mx), Some(mn)) = (inp.max_cell_v, inp.min_cell_v) {
+                let (mx, mn) = ((mx * 1000.0).round() as u16, (mn * 1000.0).round() as u16);
+                let inputs = openseplos::charge::dvcc::DvccInputs::from_feedback(
+                    mx, mn, temp01, temp01, r.soc_permille.clamp(0, 1000) as u16, &fb,
+                )
+                .with_pack((v * 100.0).round() as u16, (i * 10.0).round() as i16);
+                let was_float = dvcc.in_float;
+                dvcc.update(&dvcc_cfg, &inputs);
+                dv.n += 1;
+                if dvcc.in_float { dv.float += 1; }
+                if dvcc.in_float && !was_float {
+                    match dvcc.float_reason {
+                        FloatReason::Balanced => dv.by_balanced += 1,
+                        FloatReason::AbsorptionTime => dv.by_time += 1,
+                        FloatReason::CellStop => dv.by_stop += 1,
+                        FloatReason::TailCurrent | FloatReason::TopCellTail => dv.by_tail += 1,
+                        FloatReason::None => {}
+                    }
+                }
+                if was_float && !dvcc.in_float { dv.rebulk += 1; }
+                // DVCC's charge curve (the backstop; C's with `c-limits`).
+                let curve = dvcc_cfg.charge_curve.map_or(u16::MAX, |c| c.limit_da(mx));
+                if dvcc.ccl > curve.min(ccl_max * 10) { dv.above_c += 1; }
+                if let Some(cc) = inp.ccl_c {
+                    if cc == 0.0 {
+                        dv.c_latched += 1;
+                        if dvcc.in_float { dv.c_latched_float += 1; }
+                    }
+                }
+                if mx >= 3500 && !dvcc.in_float { dv.absorb += 1; }
+                dv.cvl_sum += dvcc.cvl as f64;
+            }
+            let now_latched = cf_rt.shutdown_flags & CELLS_FULL != 0;
+            if now_latched && !prev_latched {
+                fs.set_soc.push(ekf);
+                fs.set_info.push((t, ekf, inp.max_cell_v.unwrap_or(0.0) * 1000.0, cell_mv, i));
+            }
+            prev_latched = now_latched;
+            let d = (ekf - soc_c).abs();
+            stats = (stats.0 + 1, stats.1 + d, stats.2.max(d));
+            if mb_fresh {
+                mb.n += 1;
+                mb.ekf_vs_c.push(d);
+                if let Some(sp) = inp.mb_spread_mv { mb.spread.push(sp); }
+                if let (Some(g), Some(b)) = (inp.max_cell_v, inp.mb_max_mv) {
+                    mb.gx_max_diff.push((g * 1000.0 - b).abs());
+                    mb.top_cell_mv = mb.top_cell_mv.max(b);
+                }
+                if let (Some(g), Some(b)) = (inp.min_cell_v, inp.mb_min_mv) {
+                    mb.gx_min_diff.push((g * 1000.0 - b).abs());
+                }
+                if let (Some(st), Some(f)) = (inp.mb_state, inp.mb_fets) {
+                    *mb.states.entry((st, f)).or_default() += 1;
+                }
+                if inp.mb_fail.unwrap_or(0) != 0 { mb.fail_s += 1; }
+            }
+            if step % every == 0 {
+                let o = |x: Option<f64>| x.filter(|_| mb_fresh).unwrap_or(f64::NAN);
+                writeln!(
+                    out,
+                    "{:.0},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{},{:.1},{:.1},{},{:.0},{:.0},{:.0},{:.1},{:.0},{:.0},{:.0},{},{}",
+                    t, soc_c, ekf, cc_ref.unwrap_or(f64::NAN), cc_bms, cc_vebus, i, cell_mv, tc,
+                    r.uncertainty_permille as f64 / 10.0, r.predicted_voltage_mv,
+                    inp.max_cell_v.map_or(f64::NAN, |v| v * 1000.0),
+                    inp.ccl_c.unwrap_or(f64::NAN), ccl_rust.unwrap_or(f64::NAN),
+                    o(inp.mb_soc), o(inp.mb_max_mv), o(inp.mb_min_mv), o(inp.mb_spread_mv),
+                    inp.mb_state.filter(|_| mb_fresh).map_or(String::new(), |x| format!("0x{x:02X}")),
+                    inp.mb_fets.filter(|_| mb_fresh).map_or(String::new(), |x| format!("0x{x:02X}"))
+                )
+                .unwrap();
+            }
+        }
+        t += 1.0;
+        step += 1;
+    }
+    let summary = |name: &str, v: &mut Vec<f64>| {
+        if v.is_empty() {
+            return;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        eprintln!(
+            "  {:<22} mean {:5.1}  p50 {:5.1}  p95 {:5.1}  max {:5.1}  (n={})",
+            name, mean, v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1], v.len()
+        );
+    };
+    eprintln!("vs anchored coulomb reference (%-points):");
+    summary("|EKF - ref|", &mut err_ekf);
+    summary("|C - ref|", &mut err_c);
+    if !err_ccl.is_empty() {
+        let n = err_ccl.len() as f64;
+        let within = |a: f64| err_ccl.iter().filter(|&&e| e <= a).count() as f64 / n * 100.0;
+        eprintln!("CCL Rust vs C (A): exact {:.1} %, within 1 A {:.1} %, within 5 A {:.1} %",
+            within(0.0), within(1.0), within(5.0));
+        summary("|CCL Rust - C|", &mut err_ccl);
+        for (t, mv, a, b) in ccl_worst.iter().take(12) {
+            eprintln!("    t={:.0} max cell {:.3} V: C {:.0} A, Rust {:.0} A", t, mv, a, b);
+        }
+        if ccl_worst.len() > 12 {
+            eprintln!("    ... {} more episodes with |diff| >= 5 A", ccl_worst.len() - 12);
+        }
+    }
+    if dv.n > 0 {
+        let pct = |x: u64| x as f64 / dv.n as f64 * 100.0;
+        eprintln!("DVCC (open loop): float {:.1} % of the time, absorption (top cell >= 3.5 V) {:.2} %, mean CVL {:.2} V",
+            pct(dv.float), pct(dv.absorb), dv.cvl_sum / dv.n as f64 / 10.0);
+        eprintln!("  float entries: {} balanced, {} tail current, {} absorption time, {} cell stop; {} re-bulks; full charge due at the end: {}",
+            dv.by_balanced, dv.by_tail, dv.by_time, dv.by_stop, dv.rebulk, dvcc.full_charge_due);
+        eprintln!("  while C held CCL 0: DVCC in float {:.1} % of that time",
+            if dv.c_latched > 0 { dv.c_latched_float as f64 / dv.c_latched as f64 * 100.0 } else { 0.0 });
+        eprintln!("  CCL above the charge curve (the backstop): {} s (must be 0)", dv.above_c);
+    }
+    let mut abs_anchor: Vec<f64> = anchor_err.iter().map(|x| x.abs()).collect();
+    summary("|ref drift at full|", &mut abs_anchor);
+    if !anchor_err.is_empty() {
+        eprintln!("  mean signed drift at full: {:+.1} % ({} cycles)",
+            anchor_err.iter().sum::<f64>() / anchor_err.len() as f64, anchor_err.len());
+    }
+    if mb.n > 0 {
+        eprintln!("Modbus ({:.1} h with fresh BMS data):", mb.n as f64 / 3600.0);
+        summary("|EKF - C 0.1 %|", &mut mb.ekf_vs_c);
+        summary("cell spread mV", &mut mb.spread);
+        summary("|GX - BMS| max cell mV", &mut mb.gx_max_diff);
+        summary("|GX - BMS| min cell mV", &mut mb.gx_min_diff);
+        eprintln!("  highest cell {:.0} mV; failure bits set {} s", mb.top_cell_mv, mb.fail_s);
+        let tot: u64 = mb.states.values().sum();
+        for ((st, f), n) in &mb.states {
+            eprintln!("  state 0x{st:02X} FETs 0x{f:02X}: {:5.1} %", *n as f64 * 100.0 / tot as f64);
+        }
+    }
+    eprintln!("cells-full latch (Rust c-limits): held {:.1} % of the time", latched_s as f64 * 100.0 / stats.0.max(1) as f64);
+    {
+        let n = fs.set_soc.len();
+        let below = fs.set_soc.iter().filter(|&&x| x < 99.95).count();
+        eprintln!("  {} latch sets, EKF below 100 % at {} of them; latched with EKF < 100 %: {} s, < {:.0} %: {} s",
+            n, below, fs.latched_below_100, release_soc, fs.latched_below_release);
+        for (t, soc, top, avg, a) in fs.set_info.iter().filter(|x| x.1 < 99.95).take(10) {
+            eprintln!("    t={:.0} EKF {:.1} %, top cell {:.0} mV, avg {} mV, {:+.1} A", t, soc, top, avg, a);
+        }
+        let mut jumps: Vec<f64> = fs.syncs.iter().map(|s| s.1).collect();
+        eprintln!("  syncs to 100 %: {} ({} on the latch)", fs.syncs.len(), fs.syncs.iter().filter(|s| s.2).count());
+        summary("sync jump %", &mut jumps);
+        for (t, j, l, top, a) in fs.syncs.iter().filter(|s| s.1 >= 3.0).take(10) {
+            eprintln!("    t={:.0} jump {:.1} %, latched {}, top cell {:.0} mV, {:+.1} A", t, j, l, top, a);
+        }
+    }
+    eprintln!("capacity: tracker {} mAh, EKF {} mAh, {} estimates",
+        sys.capacity.capacity_mah, sys.ekf.params.capacity_mah, sys.capacity.estimate_count);
+    if stats.0 > 0 {
+        eprintln!(
+            "{:.1} h replayed: |EKF - C| mean {:.1} %, max {:.1} %; end EKF {:.1} %, C {:.0} %, cc_bms {:.1} %, cc_vebus {:.1} %",
+            stats.0 as f64 / 3600.0,
+            stats.1 / stats.0 as f64,
+            stats.2,
+            sys.ekf.state.soc_permille as f64 / 10.0,
+            inp.soc_c.unwrap_or(0.0),
+            cc_bms,
+            cc_vebus
+        );
+    }
+}

@@ -1,0 +1,419 @@
+From 13698244df7885bf0bafea4afb30c61515a7b22a Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:24:30 +0100
+Subject: [PATCH 35/45] TIM4: the exact instruction clock, not the TB-chain
+ estimate
+
+Changes the timeline (Rust; C V1.43l does not use TIM4 and is
+bit-identical to the previous commit); deterministic, and adding or
+deleting hooks no longer moves it.
+
+TIM4 advanced at the end of each TB chain by (TB starts + hooked
+instructions in the chain) x the first TB's length: 1.5-1.8x fast for
+the Rust firmware, and dependent on chaining.
+
+- uc_clock_sync advances TIM4 to vclock as well, at every TB start and
+  in WFE/WFI; the chain-end advance and insns_executed are gone.
+  WFE/WFI's fast-forward is vclock += the idle instructions, so TIM4,
+  SysTick and ctl_guest_cycles see the same skipped time.
+
+Before/after:
+
+- Rust: embassy time at batch 20000: 70.10 -> 39.90 s (frozen ELF SMA),
+  57.91 -> 39.50 s (deployed SMA), x0.57-0.68. Frames 1285 -> 783
+  (frozen SMA), 971 -> 559 (frozen Pylon); the ID and data sequence is
+  unchanged over the common part except one Pylon 0x35C (request flags
+  c0 -> 00 at the same position, 3.46 s instead of 3.68 s).
+- C V1.43l: frames, RAM and registers identical.
+- A UC_HOOK_BLOCK, or a UC_HOOK_CODE over code that runs, added at one
+  batch and deleted later: before (the Release + guard engine), 84/236 C
+  and ~575-700 Rust frames moved and the Rust frame count changed
+  (1056 -> 1091); now every frame, firmware timestamp, PC, the engine
+  clock, RAM and the registers are identical, C and both Rust ELFs.
+
+Tests: new test_arm_clock_exact_hook_neutral (20 batches of 500: exactly
+10000 instructions; a block or code hook added and deleted mid-run
+leaves the alarm count, CNT and registers unchanged). The Embassy-pattern
+and PSC=71 tests see 15 and 27 handler runs, the counts their comments
+derive; the Embassy bound is 50 again. All ARM tests pass; all-target
+Release fails only test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../python/unicorn/unicorn_py3/unicorn.py     |   8 +-
+ include/uc_priv.h                             |  29 ++--
+ include/unicorn/unicorn.h                     |   2 +-
+ qemu/accel/tcg/cpu-exec.c                     |  27 +---
+ qemu/accel/tcg/tcg-runtime.c                  |   7 +-
+ qemu/hw/intc/README.armv7m_nvic.md            |  10 +-
+ tests/unit/test_arm.c                         | 135 +++++++++++++++++-
+ 7 files changed, 162 insertions(+), 56 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index d824869a..09f6c75d 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1562,8 +1562,8 @@ class Uc(RegStateManager):
+     def ctl_icount(self) -> Tuple[int, int, int]:
+         """The emulated clock: (instructions executed, instruction clock,
+         guest cycles).  The instruction clock adds the instructions
+-        WFE/WFI skip when they fast-forward to the next timer event;
+-        SysTick runs from it.  Guest cycles = that clock
++        WFE/WFI skip when they fast-forward to the next timer event; the
++        hardware timer and SysTick run from it.  Guest cycles = that clock
+         times the ctl_timer_setup tick_scale.  Exact at every TB start.
+         """
+         icount = ctypes.c_uint64(0)
+@@ -1574,8 +1574,8 @@ class Uc(RegStateManager):
+         return (icount.value, vclock.value, cycles.value)
+ 
+     def ctl_guest_cycles(self) -> int:
+-        """Guest CPU cycles: the clock behind SysTick, the executed
+-        instructions plus the WFE/WFI fast-forward,
++        """Guest CPU cycles: the clock behind the hardware timer (TIM4) and
++        SysTick, the executed instructions plus the WFE/WFI fast-forward,
+         times tick_scale.  See ctl_icount.
+         """
+         return self.ctl_icount()[2]
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 4a4cd14f..1b3b45a2 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -407,8 +407,8 @@ struct uc_struct {
+      *             that exits early did not run.  So it is exact at
+      *             every TB start, whatever the chaining and the hooks.
+      *   vclock  - icount plus the idle instructions WFE/WFI skip when
+-     *             they fast-forward to the next timer event.  SysTick
+-     *             runs from it.
++     *             they fast-forward to the next timer event.  The
++     *             hardware timer (TIM4) and SysTick run from it.
+      *   vclock_synced - the vclock value the timers were last advanced
+      *             to (uc_clock_sync, at every TB start and in WFE/WFI).
+      *   cycles_per_insn - CPU cycles per instruction: SysTick (processor
+@@ -423,9 +423,6 @@ struct uc_struct {
+     uint64_t vclock_synced;
+     uint32_t cycles_per_insn;
+     bool icount_unwind_only; /* cpu_restore_state: correct icount, keep the CPU state */
+-    /* UC-ADD: TB starts plus hooked instructions: what the hardware timer's
+-     * chain-end estimate still counts (cpu-exec.c). */
+-    uint64_t insns_executed;
+     /* UC-ADD: the NVIC raised CPU_INTERRUPT_HARD since cpu_handle_interrupt
+      * last ran (nvic_irq_update).  The next TB start leaves the TB chain
+      * for it (HELPER(uc_tb_start)); cpu_handle_interrupt clears it. */
+@@ -802,7 +799,7 @@ static inline void uc_timer_step(struct uc_struct *uc, uint32_t ticks)
+ }
+ 
+ // Advance the hardware timer by `insns` instructions executed.
+-// Called from cpu_loop_exec_tb at chain boundaries.
++// Called by uc_clock_sync (every TB start) and the WFE/WFI fast-forward.
+ //
+ // To correctly model Embassy's time driver (which expects one ISR per
+ // overflow/half-overflow event), we advance CNT in steps — each step
+@@ -844,21 +841,32 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+     }
+ }
+ 
+-// UC-ADD: bring SysTick up to uc->vclock.  Called at every TB start
++// UC-ADD: bring the instruction-driven clocks (the hardware timer and
++// SysTick) up to uc->vclock.  Called at every TB start
+ // (HELPER(uc_tb_start)) and by the WFE/WFI fast-forward, never at chain
+-// boundaries, so when a SysTick event pends its interrupt depends only on
++// boundaries, so when a timer event pends its interrupt depends only on
+ // the instructions executed: not on TB chaining, TB flushes or hooks.
+ static inline void uc_clock_sync(struct uc_struct *uc)
+ {
++    uint64_t d = uc->vclock - uc->vclock_synced;
+     uc->vclock_synced = uc->vclock;
++    if (uc->hw_timer.active) {
++        while (d > UINT32_MAX) {
++            uc_timer_advance(uc, UINT32_MAX);
++            d -= UINT32_MAX;
++        }
++        uc_timer_advance(uc, (uint32_t)d);
++    }
+     if (uc->nvic_opaque && uc->nvic_systick_tick_fn) {
+         uc->nvic_systick_tick_fn(uc->nvic_opaque);
+     }
+ }
+ 
+ // UC-ADD: WFE/WFI with the hardware timer running: the CPU idles until
+-// the timer's next event.  The timer jumps there; the emulated clock
+-// skips the same idle instructions, so SysTick sees them too.
++// the timer's next event.  The clocks first catch up with the
++// instructions executed (this TB included: WFE/WFI ends it), then the
++// emulated clock skips the idle instructions up to the event, for the
++// timer and SysTick alike.
+ static inline void uc_wfx_fast_forward(struct uc_struct *uc)
+ {
+     uc_clock_sync(uc);
+@@ -870,7 +878,6 @@ static inline void uc_wfx_fast_forward(struct uc_struct *uc)
+         if (scale == 0) scale = 1;
+         uint32_t equiv = (uint32_t)(((uint64_t)ticks * psc + scale - 1) / scale);
+         if (equiv == 0) equiv = 1;
+-        uc_timer_advance(uc, equiv);
+         uc->vclock += equiv;
+         uc_clock_sync(uc);
+     }
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 8047034c..6c26b347 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -692,7 +692,7 @@ typedef enum uc_control_type {
+     UC_CTL_NVIC_SYSRESETREQ,
+ 
+     // The emulated clock (Cortex-M): guest instructions executed, the
+-    // instruction clock SysTick runs from (the
++    // instruction clock the hardware timer and SysTick run from (the
+     // executed instructions plus those WFE/WFI skip when idle), and that
+     // clock in CPU cycles (times the UC_CTL_TIMER_SETUP tick_scale).
+     // Exact at every TB start.  Any pointer may be NULL.
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index b5527fdd..bc934097 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -646,33 +646,10 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+                 continue;
+             }
+ 
+-            /* UC-ADD: save per-TB counter before the chain so we can
+-             * compute the chain length after it completes. */
+-            uint64_t insns_before = uc->insns_executed;
+-
+             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);
+ 
+-            /* UC-ADD: advance the hardware timer by the total
+-             * instructions in the chain, estimated as:
+-             *   chain_tb_count × last_tb_icount
+-             *
+-             * insns_executed increments by 1 per TB inside
+-             * HELPER(check_exit_request) — safe against longjmp
+-             * because it runs before the exit check.  The delta
+-             * gives the exact TB count for the chain.  Multiplying
+-             * by tb->icount (last TB's instruction count) is an
+-             * approximation but ~500x better than the old
+-             * tb->icount-only advance that undercounted by the
+-             * full chain length.
+-             */
+-            if (uc->hw_timer.active) {
+-                uint64_t tb_count = uc->insns_executed - insns_before;
+-                if (tb_count == 0) tb_count = 1;
+-                uint64_t total_insns = tb_count * (uint64_t)tb->icount;
+-                if (total_insns > UINT32_MAX) total_insns = UINT32_MAX;
+-                uc_timer_advance(uc, (uint32_t)total_insns);
+-            }
+-            /* UC-ADD: SysTick is not advanced here but at every TB start
++            /* UC-ADD: the hardware timer and SysTick are not advanced
++             * here, at the end of a TB chain, but at every TB start
+              * (HELPER(uc_tb_start)), by the instructions executed. */
+ 
+             /* Try to align the host and virtual clocks
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 35450068..7f4ec34c 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -169,8 +169,8 @@ void HELPER(exit_atomic)(CPUArchState *env)
+  * UC-ADD: the start of every TB (gen_tb_start), after its exit-request
+  * check.
+  *
+- * First SysTick catches up with the instructions executed before this TB
+- * (uc_clock_sync).  Then, if the NVIC raised an
++ * First the hardware timer and SysTick catch up with the instructions
++ * executed before this TB (uc_clock_sync).  Then, if the NVIC raised an
+  * interrupt since cpu_handle_interrupt last ran (a timer event just now,
+  * an MMIO write, a DMA or UART model in the previous TB), leave before
+  * the TB's first instruction so cpu_handle_interrupt takes it here,
+@@ -189,7 +189,6 @@ void HELPER(uc_tb_start)(void *p, uint32_t in_delay_slot, uint32_t n_insns) {
+     uc_engine *uc = p;
+     CPUState *cpu = uc->cpu;
+ 
+-    uc->insns_executed++;
+     uc_clock_sync(uc);
+ 
+     if (uc->irq_exit_pending && !in_delay_slot) {
+@@ -217,8 +216,6 @@ void HELPER(uc_tb_start)(void *p, uint32_t in_delay_slot, uint32_t n_insns) {
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 
+-    uc->insns_executed++;
+-
+     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+         // There are stil something we have to before exiting to be compatible with previous behaviors
+ 
+diff --git a/qemu/hw/intc/README.armv7m_nvic.md b/qemu/hw/intc/README.armv7m_nvic.md
+index 3c3b347e..542c8f03 100644
+--- a/qemu/hw/intc/README.armv7m_nvic.md
++++ b/qemu/hw/intc/README.armv7m_nvic.md
+@@ -38,11 +38,11 @@ the guest instructions executed (counted per TB in
+ `HELPER(uc_tb_start)`, corrected for early TB exits in
+ `cpu_restore_state_from_tb`) plus the idle instructions WFE/WFI skip,
+ times `uc->cycles_per_insn` (the hardware timer's `tick_scale`).  It is
+-brought up to date at every TB start (`uc_clock_sync`), so its
+-interrupts do not depend on TB chaining or hooks.  This is a deliberate
+-divergence from upstream tagged `UC-PATCH` — it makes emulation
+-deterministic and counts the cycles the hardware timer's `tick_scale`
+-assumes.
++brought up to date at every TB start (`uc_clock_sync`), as the hardware
++timer is, so its interrupts do not depend on TB chaining or hooks.
++This is a deliberate divergence from upstream tagged `UC-PATCH` — it
++makes emulation deterministic and gives SysTick and the hardware timer
++one time base.
+ 
+ ## Interrupt delivery
+ 
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index f2f8ee37..5170a29c 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1530,15 +1530,138 @@ static void test_arm_hw_timer_embassy_pattern(void)
+     // A storm bug would show 100+.
+     fprintf(stderr, "embassy_isr_count = %d\n", embassy_isr_count);
+     TEST_CHECK(embassy_isr_count >= 5);
+-    /* The TIM4 estimate at the end of a TB chain (TBs in the chain plus
+-     * hooked instructions, times the first TB's length) runs several
+-     * times fast; with interrupts taken at the next TB start that shows
+-     * as about 60 alarms here.  A storm is 1000+. */
+-    TEST_CHECK(embassy_isr_count <= 100);
++    TEST_CHECK(embassy_isr_count <= 50);
+ 
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * The emulated clock (uc->icount / vclock, UC_CTL_UC_ICOUNT) is exact, and
++ * the timeline does not depend on hooks: the timer and SysTick catch up at
++ * every TB start and interrupts are taken at a TB start, so adding and
++ * deleting an unrelated UC_HOOK_BLOCK or UC_HOOK_CODE mid-run (which
++ * flushes the TBs and so changes the chaining) must leave every timer
++ * interrupt at the same instruction.  20 batches of 500 instructions, the
++ * Embassy alarm pattern on TIM4 (CCR2 = CNT + 100 in the handler).
++ */
++static void clock_noop_block(uc_engine *uc, uint64_t address, uint32_t size,
++                             void *user_data)
++{
++    (void)uc; (void)address; (void)size; (void)user_data;
++}
++
++struct clock_run {
++    uint64_t icount, vclock;
++    int isr_count;
++    uint32_t cnt, r0, pc;
++};
++
++static void clock_hook_run(int extra, struct clock_run *out)
++{
++    uc_engine *uc;
++    uc_hook h_isr, h_extra = 0;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)2));
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 0x8000;  OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1
++    val = 100;     OK(uc_mem_write(uc, 0x40000838, &val, 4));  // CCR2
++    val = 0x07;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    uint32_t sp = 0x20002000, reset = 0x08000001, nmi = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi, 4));
++    uint8_t isr[] = { 0x70, 0x47 };  // BX LR
++    OK(uc_mem_write(uc, 0x100, isr, sizeof(isr)));
++
++    /* loop: ADDS R0,#1; 6x NOP; CMP R0,#200; BNE loop; MOVS R0,#0; B loop */
++    uint8_t code[] = {
++        0x01, 0x30, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0xC8, 0x28, 0xF6, 0xD1, 0x00, 0x20,
++        0xF4, 0xE7,
++    };
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int r_sp = 0x20002000, r_xpsr = (1 << 24), r0 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &r_sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &r_xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
++
++    embassy_isr_count = 0;
++    OK(uc_hook_add(uc, &h_isr, UC_HOOK_CODE, (void *)embassy_style_isr,
++                   NULL, 0x100, 0x102));
++
++    uint32_t pc = 0x08000001;
++    for (int b = 0; b < 20; b++) {
++        if (extra && b == 5) {
++            if (extra == 1) {
++                OK(uc_hook_add(uc, &h_extra, UC_HOOK_BLOCK,
++                               (void *)clock_noop_block, NULL, 1, 0));
++            } else {
++                /* Over an address the code never reaches. */
++                OK(uc_hook_add(uc, &h_extra, UC_HOOK_CODE,
++                               (void *)clock_noop_block, NULL, 0x08001000,
++                               0x08001002));
++            }
++        }
++        if (extra && b == 12) {
++            OK(uc_hook_del(uc, h_extra));
++        }
++        OK(uc_emu_start(uc, pc, 0, 0, 500));
++        OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++        pc |= 1;
++    }
++
++    uint64_t cycles = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), &out->icount,
++              &out->vclock, &cycles));
++    TEST_CHECK(cycles == out->vclock * 2);  /* tick_scale 2 */
++    out->isr_count = embassy_isr_count;
++    OK(uc_mem_read(uc, 0x40000824, &out->cnt, 4));
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &out->r0));
++    out->pc = pc;
++    OK(uc_close(uc));
++}
++
++static void test_arm_clock_exact_hook_neutral(void)
++{
++    struct clock_run plain, blk, code;
++    clock_hook_run(0, &plain);
++    clock_hook_run(1, &blk);
++    clock_hook_run(2, &code);
++
++    /* uc_emu_start(count = 500) x 20: exactly 10000 instructions. */
++    TEST_CHECK(plain.icount == 10000);
++    TEST_MSG("icount = %llu", (unsigned long long)plain.icount);
++    /* No WFE/WFI: the clock is the instruction count. */
++    TEST_CHECK(plain.vclock == plain.icount);
++    /* tick_scale 2, PSC 0: 20000 timer ticks, an alarm every ~100. */
++    TEST_CHECK(plain.isr_count >= 150 && plain.isr_count <= 200);
++    TEST_MSG("isr_count = %d", plain.isr_count);
++
++    struct clock_run *v[2] = { &blk, &code };
++    for (int i = 0; i < 2; i++) {
++        TEST_CHECK(v[i]->icount == plain.icount);
++        TEST_CHECK(v[i]->vclock == plain.vclock);
++        TEST_CHECK(v[i]->isr_count == plain.isr_count);
++        TEST_CHECK(v[i]->cnt == plain.cnt);
++        TEST_CHECK(v[i]->r0 == plain.r0);
++        TEST_CHECK(v[i]->pc == plain.pc);
++        TEST_MSG("%s: isr %d vs %d, cnt %u vs %u, r0 %u vs %u",
++                 i ? "code hook" : "block hook", v[i]->isr_count,
++                 plain.isr_count, v[i]->cnt, plain.cnt, v[i]->r0, plain.r0);
++    }
++}
++
+ // Test: Embassy timer with realistic STM32 prescaler (PSC=71, tick_scale=2).
+ // This matches the actual Rust/Embassy firmware configuration:
+ //   72MHz SYSCLK → PSC=71 → 1MHz timer tick
+@@ -4047,6 +4170,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_hw_timer_rc_w0", test_arm_hw_timer_rc_w0},
+              {"test_arm_hw_timer_embassy_pattern",
+               test_arm_hw_timer_embassy_pattern},
++             {"test_arm_clock_exact_hook_neutral",
++              test_arm_clock_exact_hook_neutral},
+              {"test_arm_hw_timer_psc71",
+               test_arm_hw_timer_psc71},
+              {"test_arm_hw_timer_edge_trigger",

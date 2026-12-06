@@ -1,0 +1,222 @@
+From 053f9add88e4f9af3747651ec7564ec654e66f19 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 19:29:10 +0200
+Subject: [PATCH 14/45] Fix multi-wrap desync: step-based timer advance
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Replace single-shot uc_timer_advance with step-based loop that
+advances CNT only to the next event (CCR match or ARR overflow),
+then pends the IRQ and repeats.  This ensures each UIF and CC1F
+generates a separate SR flag + IRQ pend, matching real hardware
+where Embassy's time driver expects one ISR per wrap event.
+
+The previous code set UIF as a single bit regardless of how many
+wraps occurred, causing Embassy's period counter to desync when
+CNT jumped by hundreds of ticks per update.
+
+Also split uc_timer_advance into:
+- uc_timer_process_sr_egr(): SR rc_w0 and EGR processing
+- uc_timer_step(): single-step CNT advance with flag generation
+- uc_timer_advance(): step loop (max 64 iterations)
+
+Add test_arm_hw_timer_psc71: realistic Embassy STM32 prescaler
+test (PSC=71, tick_scale=2).  Passes with 31 ISR fires (expected
+~27).  All 73 tests pass.
+
+Rust firmware Timer::after still doesn't resolve — further
+investigation needed into WFE fast-forward interaction with
+Embassy's calc_now().
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ include/uc_priv.h | 134 +++++++++++++++++++++++-----------------------
+ 1 file changed, 67 insertions(+), 67 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 47dfba35..74f69274 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -695,95 +695,58 @@ static inline uint32_t uc_timer_insns_to_event(struct uc_struct *uc)
+     return insns > 0 ? insns : 1;
+ }
+ 
+-// Advance the hardware timer by `insns` instructions executed.
+-// Called from cpu_loop_exec_tb after each icount budget expiry.
+-// Pends the timer's exception on the NVIC when a timer event matches
+-// an enabled DIER bit.  The NVIC handles priority, masking, tail-chain,
+-// and nesting; this function never looks at interrupt state itself.
+-static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
++// Process firmware writes to SR (rc_w0) and EGR without advancing CNT.
++static inline void uc_timer_process_sr_egr(UCTimer *t)
+ {
+-    UCTimer *t = &uc->hw_timer;
+-    if (!t->active) { return; }
+     volatile uint32_t *r = t->regs;
+-    UC_TIMER_LOG("advance: active=%d CR1=0x%X regs=%p insns=%u",
+-                 t->active, r[UC_TIMER_CR1 / 4], (void*)r, insns);
+-    if (!(r[UC_TIMER_CR1 / 4] & 1)) return;  // CEN not set
+-
+-    // --- rc_w0 emulation for SR ---
+-    // On STM32, SR is write-0-to-clear: writing 0 to a bit clears it,
+-    // writing 1 leaves it unchanged.  Embassy clears flags by writing
+-    // !sr (bitwise NOT), which in plain RAM stores the complement.
+-    // Detect firmware writes by comparing RAM to our shadow and apply
+-    // rc_w0: result = shadow & written_value.
+     uint32_t raw_sr = r[UC_TIMER_SR / 4];
+     if (raw_sr != t->last_sr) {
+         if (raw_sr & ~0x1Fu) {
+-            // Bits above 4 are set — impossible on real hardware.
+-            // This is Embassy's !sr clear pattern.  Apply rc_w0.
+             uint32_t clean_sr = t->last_sr & raw_sr;
+             UC_TIMER_LOG("SR rc_w0: raw=0x%08X last=0x%08X -> clean=0x%08X",
+                          raw_sr, t->last_sr, clean_sr);
+             r[UC_TIMER_SR / 4] = clean_sr;
+             t->last_sr = clean_sr;
+         } else {
+-            // Only valid flag bits changed — accept (Python force-set or
+-            // firmware wrote 0 to clear all).
+             t->last_sr = raw_sr;
+         }
+     }
+-
+-    // --- EGR (Event Generation Register) ---
+-    // Write-only on real hardware.  Firmware writes set bits to force
+-    // SR flags (e.g., Embassy forces CC1G for a past alarm).
+     uint32_t egr = r[UC_TIMER_EGR / 4];
+     if (egr) {
+         r[UC_TIMER_EGR / 4] = 0;
+         r[UC_TIMER_SR / 4] |= (egr & 0x1F);
+         t->last_sr = r[UC_TIMER_SR / 4];
+         UC_TIMER_LOG("EGR=0x%X -> SR=0x%X", egr, t->last_sr);
+-        if (egr & 1) {
+-            r[UC_TIMER_CNT / 4] = 0;
+-            t->psc_accum = 0;
+-        }
++        if (egr & 1) { r[UC_TIMER_CNT / 4] = 0; t->psc_accum = 0; }
+     }
++}
+ 
+-    // --- Counter advance ---
+-    uint32_t psc = r[UC_TIMER_PSC / 4] + 1;
+-    t->psc_accum += (uint64_t)insns * t->tick_scale;
+-    uint32_t ticks = (uint32_t)(t->psc_accum / psc);
+-    t->psc_accum %= psc;
+-    if (ticks == 0) return;
+-
++// Advance CNT by exactly `ticks`, set SR flags, pend IRQ.
++// Caller ensures ticks <= ticks_to_next_event (no multi-wrap).
++static inline void uc_timer_step(struct uc_struct *uc, uint32_t ticks)
++{
++    UCTimer *t = &uc->hw_timer;
++    volatile uint32_t *r = t->regs;
+     uint32_t arr = r[UC_TIMER_ARR / 4];
+-    if (arr == 0) return;
++    if (arr == 0 || ticks == 0) return;
+     uint32_t arr1 = arr + 1;
+     uint32_t old_cnt = r[UC_TIMER_CNT / 4];
+-    uint32_t new_cnt;
++    uint32_t new_cnt = old_cnt + ticks;
+     uint32_t sr_new = 0;
+ 
+-    if (ticks >= arr1) {
+-        sr_new |= 1;
+-        for (int i = 0; i < 4; i++) {
+-            if (r[(UC_TIMER_CCR1 + i * 4) / 4] <= arr)
++    if (new_cnt > arr) {
++        new_cnt -= arr1;
++        sr_new |= 1;  // UIF
++    }
++    for (int i = 0; i < 4; i++) {
++        uint32_t ccr = r[(UC_TIMER_CCR1 + i * 4) / 4];
++        if (ccr > arr) continue;
++        if (sr_new & 1) {
++            if (ccr > old_cnt || ccr <= new_cnt)
++                sr_new |= (1u << (i + 1));
++        } else {
++            if (ccr > old_cnt && ccr <= new_cnt)
+                 sr_new |= (1u << (i + 1));
+-        }
+-        new_cnt = (old_cnt + ticks) % arr1;
+-    } else {
+-        new_cnt = old_cnt + ticks;
+-        if (new_cnt > arr) {
+-            new_cnt -= arr1;
+-            sr_new |= 1;
+-        }
+-        for (int i = 0; i < 4; i++) {
+-            uint32_t ccr = r[(UC_TIMER_CCR1 + i * 4) / 4];
+-            if (ccr > arr) continue;
+-            if (sr_new & 1) {
+-                if (ccr > old_cnt || ccr <= new_cnt)
+-                    sr_new |= (1u << (i + 1));
+-            } else {
+-                if (ccr > old_cnt && ccr <= new_cnt)
+-                    sr_new |= (1u << (i + 1));
+-            }
+         }
+     }
+ 
+@@ -791,12 +754,6 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+     r[UC_TIMER_SR / 4] |= sr_new;
+     t->last_sr = r[UC_TIMER_SR / 4];
+ 
+-    // --- Fire interrupt ---
+-    // Pend on the NVIC whenever a newly-set SR flag is enabled in DIER.
+-    // The NVIC handles masking, priority, nesting and tail-chaining; if
+-    // the exception is already pending or active the set_pending call is
+-    // idempotent, and if it becomes takeable the NVIC raises
+-    // CPU_INTERRUPT_HARD on our behalf.
+     if (sr_new) {
+         uint32_t dier = r[UC_TIMER_DIER / 4];
+         if (r[UC_TIMER_SR / 4] & dier & 0x1F) {
+@@ -810,5 +767,48 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+     }
+ }
+ 
++// Advance the hardware timer by `insns` instructions executed.
++// Called from cpu_loop_exec_tb at chain boundaries.
++//
++// To correctly model Embassy's time driver (which expects one ISR per
++// overflow/half-overflow event), we advance CNT in steps — each step
++// goes only to the next event (CCR match or ARR overflow).  This
++// ensures each UIF and CC1F generates a separate SR flag set + IRQ
++// pend, matching real hardware behavior where each event fires its
++// own interrupt.  Without this, a large advance that spans multiple
++// wraps would set UIF only once, causing Embassy's period counter
++// to desync from the actual elapsed time.
++static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
++{
++    UCTimer *t = &uc->hw_timer;
++    if (!t->active) return;
++    volatile uint32_t *r = t->regs;
++    if (!(r[UC_TIMER_CR1 / 4] & 1)) return;
++
++    uc_timer_process_sr_egr(t);
++
++    // Convert instructions to timer ticks
++    uint32_t psc = r[UC_TIMER_PSC / 4] + 1;
++    t->psc_accum += (uint64_t)insns * t->tick_scale;
++    uint32_t ticks_remaining = (uint32_t)(t->psc_accum / psc);
++    t->psc_accum %= psc;
++    if (ticks_remaining == 0) return;
++
++    uint32_t arr = r[UC_TIMER_ARR / 4];
++    if (arr == 0) return;
++
++    // Advance in steps: each step goes to the next event.
++    // Cap iterations to avoid infinite loop if ticks_to_event returns 0.
++    int max_iter = 64;
++    while (ticks_remaining > 0 && max_iter-- > 0) {
++        uc_timer_process_sr_egr(t);  // ISR may have cleared flags
++        uint32_t to_event = uc_timer_ticks_to_event(t);
++        if (to_event == 0) to_event = arr + 1;  // safety
++        uint32_t step = (ticks_remaining < to_event) ? ticks_remaining : to_event;
++        uc_timer_step(uc, step);
++        ticks_remaining -= step;
++    }
++}
++
+ #endif
+ /* vim: set ts=4 noet:  */

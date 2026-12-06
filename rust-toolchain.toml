@@ -1,0 +1,6 @@
+# Pinned so a toolchain upgrade is a deliberate, separate commit.
+[toolchain]
+channel = "1.100.0"
+targets = ["thumbv7m-none-eabi"]
+components = ["rustfmt", "clippy", "llvm-tools"]
+profile = "minimal"

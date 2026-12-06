@@ -1,0 +1,596 @@
+From 80dcf41e93466591332ef39f39e108626447f7d2 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:24:09 +0100
+Subject: [PATCH 33/45] Cortex-M: an interrupt pended inside a TB is taken at
+ the next TB start
+
+Changes the timeline (C and Rust alike); deterministic.
+
+Unicorn's cpu_interrupt only sets interrupt_request; upstream QEMU also
+requests a TB exit. So an NVIC exception pended inside a TB (an MMIO
+write, the DMA/UART/ADC models) waited until the TB chain happened to
+end, and TB chaining changes whenever hooks are deleted (their TBs are
+invalidated). A chained loop never took it at all.
+
+- nvic_irq_update sets uc->irq_exit_pending with CPU_INTERRUPT_HARD;
+  cpu_handle_interrupt clears it.
+- HELPER(uc_tb_start), new, runs at every TB start (gen_tb_start, after
+  the exit-request check). With the flag set it leaves before the TB's
+  first instruction: PC = the TB's start, the rest of the CPU state (IT
+  bits included) untouched, no restore_state_to_opc. It also takes over
+  the per-TB insns_executed increment.
+- Not icount_decr: Unicorn checks that after every memory access and
+  would exit inside the instruction that pended the exception, which
+  then runs again after the handler.
+- ARM TBs are at most UC_TB_MAX_INSNS (32) instructions: a TB also ends
+  when the op buffer fills (4000 ops), and a code hook adds ~20 ops per
+  instruction, so long straight-line TBs ended at a different
+  instruction with and without hooks.
+
+Before/after (seplos_emu at 73e2c1d, bootloader; C 45000 and Rust 20000
+batches of 10000 instructions; each run twice, identical):
+
+- C V1.43l: every SMA and Pylon frame at the same batch with the same ID
+  and data; SysTick ms at the end 15227 -> 15220 (SMA), 15248 -> 15255
+  (Pylon).
+- Rust: the same ID/data sequence; embassy time at the end -1 % to +3 %
+  (67.40 -> 68.86 s frozen ELF SMA, 56.75 -> 58.23 s deployed SMA),
+  frames 1253 -> 1267 (frozen SMA). TIM4 still runs on the chain-end
+  estimate, so the timeline still moves with hook changes.
+
+Tests: new test_arm_nvic_pend_in_chained_loop: PendSV pended by an ICSR
+store inside a loop whose TBs are chained; before, it was never taken.
+test_arm_hw_timer_embassy_pattern now sees 60 alarms (the chain-end
+TIM4 estimate runs fast and the interrupts are now taken); its bound is
+100 until the TIM4 commit. All ARM tests pass; all-target Release fails
+only test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uc_priv.h                  |  6 ++
+ qemu/aarch64.h                     |  2 +
+ qemu/accel/tcg/cpu-exec.c          |  2 +
+ qemu/accel/tcg/tcg-runtime.c       | 35 ++++++++++++
+ qemu/accel/tcg/tcg-runtime.h       |  3 +-
+ qemu/accel/tcg/translate-all.c     | 15 +++++
+ qemu/arm.h                         |  2 +
+ qemu/hw/intc/README.armv7m_nvic.md | 16 ++++++
+ qemu/hw/intc/armv7m_nvic.c         | 10 ++++
+ qemu/include/exec/gen-icount.h     |  5 +-
+ qemu/m68k.h                        |  2 +
+ qemu/mips.h                        |  2 +
+ qemu/mips64.h                      |  2 +
+ qemu/mips64el.h                    |  2 +
+ qemu/mipsel.h                      |  2 +
+ qemu/ppc.h                         |  2 +
+ qemu/ppc64.h                       |  2 +
+ qemu/riscv32.h                     |  2 +
+ qemu/riscv64.h                     |  2 +
+ qemu/s390x.h                       |  2 +
+ qemu/sparc.h                       |  2 +
+ qemu/sparc64.h                     |  2 +
+ qemu/tricore.h                     |  2 +
+ qemu/x86_64.h                      |  2 +
+ symbols.sh                         |  2 +
+ tests/unit/test_arm.c              | 88 +++++++++++++++++++++++++++++-
+ 26 files changed, 210 insertions(+), 4 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 6fe53169..1bf81547 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -410,6 +410,12 @@ struct uc_struct {
+      * Reset by uc_open(); persists across uc_emu_start invocations.
+      */
+     uint64_t insns_executed;
++    /* UC-ADD: the NVIC raised CPU_INTERRUPT_HARD since cpu_handle_interrupt
++     * last ran (nvic_irq_update).  The next TB start leaves the TB chain
++     * for it (HELPER(uc_tb_start)); cpu_handle_interrupt clears it. */
++    bool irq_exit_pending;
++/* UC-ADD: the most instructions in one ARM TB (tb_gen_code). */
++#define UC_TB_MAX_INSNS 32
+     uint32_t timer_insns_pending;  /* UC-ADD: per-TB icount accumulator,
+                                     * flushed to uc_timer_advance at chain
+                                     * boundary.  Set by HELPER, drained by
+diff --git a/qemu/aarch64.h b/qemu/aarch64.h
+index 96b1095f..a35c109b 100644
+--- a/qemu/aarch64.h
++++ b/qemu/aarch64.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _aarch64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_aarch64
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_aarch64
++#define uc_tb_start uc_tb_start_aarch64
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_aarch64
+ #define reg_read reg_read_aarch64
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 6d0a3c71..f18901f0 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -470,6 +470,8 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+      * cpu->interrupt_request (see also smp_wmb in cpu_exit())
+      */
+     cpu_neg(cpu)->icount_decr.u16.high = 0;
++    /* UC-ADD: interrupts pended until now are looked at here. */
++    cpu->uc->irq_exit_pending = false;
+ 
+     if (unlikely(cpu->interrupt_request)) {
+         int interrupt_request;
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 01315bc3..290866bf 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -165,6 +165,41 @@ void HELPER(exit_atomic)(CPUArchState *env)
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+ }
+ 
++/*
++ * UC-ADD: the start of every TB (gen_tb_start), after its exit-request
++ * check.  If the NVIC raised an interrupt since cpu_handle_interrupt last
++ * ran (an MMIO write, a DMA or UART model, a timer), leave before the
++ * TB's first instruction so cpu_handle_interrupt takes it here, at the
++ * next TB start, whatever the TB chaining.  Nothing of this TB has run:
++ * the PC becomes its start and the rest of the CPU state (the IT bits
++ * included, which arm_tr_tb_start only clears after this call) is kept,
++ * so it exits without restore_state_to_opc.
++ */
++void HELPER(uc_tb_start)(void *p, uint32_t in_delay_slot) {
++    uc_engine *uc = p;
++    CPUState *cpu = uc->cpu;
++
++    uc->insns_executed++;
++
++    if (uc->irq_exit_pending && !in_delay_slot) {
++        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, GETPC());
++        uc->irq_exit_pending = false;
++        if (uc->nested_level == 1) {
++            tb_exec_unlock(uc);
++        }
++        cpu->tcg_exit_req = 0;
++        if (tb && !uc->skip_sync_pc_on_exit) {
++            CPUClass *cc = CPU_GET_CLASS(cpu);
++            if (cc->synchronize_from_tb) {
++                cc->synchronize_from_tb(cpu, tb);
++            } else {
++                cc->set_pc(cpu, tb->pc);
++            }
++        }
++        cpu_loop_exit(cpu);
++    }
++}
++
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 
+diff --git a/qemu/accel/tcg/tcg-runtime.h b/qemu/accel/tcg/tcg-runtime.h
+index 8ba10e18..c8f1f416 100644
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -260,4 +260,5 @@ DEF_HELPER_FLAGS_4(gvec_leu64, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
+ 
+ DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
+ 
+-DEF_HELPER_2(check_exit_request, void, ptr, i32)
+\ No newline at end of file
++DEF_HELPER_2(check_exit_request, void, ptr, i32)
++DEF_HELPER_2(uc_tb_start, void, ptr, i32)
+\ No newline at end of file
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 71b6b2b1..66cec535 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1726,6 +1726,21 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     if (max_insns > TCG_MAX_INSNS) {
+         max_insns = TCG_MAX_INSNS;
+     }
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    /* UC-ADD: TB boundaries must not depend on the hooks.  Interrupts
++     * pended inside a TB are taken at the next TB start (HELPER(uc_tb_start)),
++     * so a boundary that moves moves them.  translator_loop also ends a TB
++     * when the op buffer fills (tcg_op_buf_full, 4000 ops), and a
++     * UC_HOOK_CODE adds some 20 ops per instruction (about 33 per
++     * instruction seen with the count hook in firmware TBs of 94
++     * instructions): long straight-line TBs would end at a different
++     * instruction with and without hooks.  At most UC_TB_MAX_INSNS
++     * instructions keeps every TB far below that limit, so only the code
++     * decides where TBs end. */
++    if (max_insns > UC_TB_MAX_INSNS) {
++        max_insns = UC_TB_MAX_INSNS;
++    }
++#endif
+     if (cpu->singlestep_enabled) {
+         max_insns = 1;
+     }
+diff --git a/qemu/arm.h b/qemu/arm.h
+index 51a786b5..5659cb9b 100644
+--- a/qemu/arm.h
++++ b/qemu/arm.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _arm
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_arm
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_arm
++#define uc_tb_start uc_tb_start_arm
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_arm
+ #define reg_read reg_read_arm
+diff --git a/qemu/hw/intc/README.armv7m_nvic.md b/qemu/hw/intc/README.armv7m_nvic.md
+index 3e985733..0a3a76eb 100644
+--- a/qemu/hw/intc/README.armv7m_nvic.md
++++ b/qemu/hw/intc/README.armv7m_nvic.md
+@@ -39,6 +39,22 @@ not wallclock timers.  This is a deliberate divergence from upstream
+ tagged `UC-PATCH` — it makes emulation deterministic and matches the
+ stashed UCTimer's tick source.
+ 
++## Interrupt delivery
++
++Unicorn's `cpu_interrupt` only sets `interrupt_request`; it does not
++request a TB exit as upstream QEMU does.  So when `nvic_irq_update`
++raises `CPU_INTERRUPT_HARD` it also sets `uc->irq_exit_pending`, and
++the next TB start (`HELPER(uc_tb_start)`) leaves the TB chain before
++the TB's first instruction; `cpu_handle_interrupt` takes the exception
++and clears the flag.  An exception pended inside a TB (an MMIO write,
++the DMA/UART/ADC models, a timer event at the TB start) is therefore
++taken at the next TB start, however the TBs are chained.  It is not
++`icount_decr`: Unicorn checks that after every memory access, which
++would exit inside the instruction that pended the exception and run it
++again after the handler.  ARM TBs are at most `UC_TB_MAX_INSNS` (32)
++instructions, so TB boundaries, and with them these points, do not
++depend on the hooks.
++
+ ## Tracing
+ 
+ Two compile-time trace macros are available.  Both default OFF and
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index 65784bd5..e40f13d3 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -377,6 +377,16 @@ static void nvic_irq_update(NVICState *s)
+         CPUState *cs = CPU(s->cpu);
+         if (lvl) {
+             cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++            /* UC-ADD: Unicorn's cpu_interrupt only sets interrupt_request
++             * (upstream QEMU also requests a TB exit on the vCPU thread),
++             * so a chained TB loop did not return to cpu_handle_interrupt
++             * and the exception waited for the TB chain to end: TB
++             * chaining and TB flushes (hook changes) decided when it was
++             * taken.  Not icount_decr: the exit checks after every memory
++             * access would then exit inside the instruction that pended
++             * it and run it again after the handler.  The next TB start
++             * leaves the chain instead (HELPER(uc_tb_start)). */
++            s->cpu->env.uc->irq_exit_pending = true;
+         } else {
+             cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+         }
+diff --git a/qemu/include/exec/gen-icount.h b/qemu/include/exec/gen-icount.h
+index a0c2d266..ab6141df 100644
+--- a/qemu/include/exec/gen-icount.h
++++ b/qemu/include/exec/gen-icount.h
+@@ -61,14 +61,15 @@ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+     tcg_temp_free_i32(tcg_ctx, count);
+ 
+     /* UC-ADD: per-TB Unicorn helper for insns_executed (SysTick)
+-     * and exit-request checking. */
++     * and for the interrupts pended inside the previous TB
++     * (HELPER(uc_tb_start)). */
+     {
+         TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+         TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+         if (tcg_ctx->delay_slot_flag != NULL) {
+             tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
+         }
+-        gen_helper_check_exit_request(tcg_ctx, puc, tmp);
++        gen_helper_uc_tb_start(tcg_ctx, puc, tmp);
+         tcg_temp_free_i32(tcg_ctx, tmp);
+         tcg_temp_free_ptr(tcg_ctx, puc);
+     }
+diff --git a/qemu/m68k.h b/qemu/m68k.h
+index 5899c7d5..8a393d89 100644
+--- a/qemu/m68k.h
++++ b/qemu/m68k.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _m68k
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_m68k
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_m68k
++#define uc_tb_start uc_tb_start_m68k
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_m68k
+ #define reg_read reg_read_m68k
+diff --git a/qemu/mips.h b/qemu/mips.h
+index ace3f028..cce974a6 100644
+--- a/qemu/mips.h
++++ b/qemu/mips.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _mips
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mips
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_mips
++#define uc_tb_start uc_tb_start_mips
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_mips
+ #define reg_read reg_read_mips
+diff --git a/qemu/mips64.h b/qemu/mips64.h
+index 0be7e46b..a467f90f 100644
+--- a/qemu/mips64.h
++++ b/qemu/mips64.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _mips64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mips64
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_mips64
++#define uc_tb_start uc_tb_start_mips64
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_mips64
+ #define reg_read reg_read_mips64
+diff --git a/qemu/mips64el.h b/qemu/mips64el.h
+index d923ec91..6903ac0b 100644
+--- a/qemu/mips64el.h
++++ b/qemu/mips64el.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _mips64el
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mips64el
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_mips64el
++#define uc_tb_start uc_tb_start_mips64el
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_mips64el
+ #define reg_read reg_read_mips64el
+diff --git a/qemu/mipsel.h b/qemu/mipsel.h
+index adc837d0..ae7c3972 100644
+--- a/qemu/mipsel.h
++++ b/qemu/mipsel.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _mipsel
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mipsel
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_mipsel
++#define uc_tb_start uc_tb_start_mipsel
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_mipsel
+ #define reg_read reg_read_mipsel
+diff --git a/qemu/ppc.h b/qemu/ppc.h
+index 47d434ed..af20b642 100644
+--- a/qemu/ppc.h
++++ b/qemu/ppc.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _ppc
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_ppc
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_ppc
++#define uc_tb_start uc_tb_start_ppc
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_ppc
+ #define reg_read reg_read_ppc
+diff --git a/qemu/ppc64.h b/qemu/ppc64.h
+index 22e73751..00f8d8f6 100644
+--- a/qemu/ppc64.h
++++ b/qemu/ppc64.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _ppc64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_ppc64
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_ppc64
++#define uc_tb_start uc_tb_start_ppc64
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_ppc64
+ #define reg_read reg_read_ppc64
+diff --git a/qemu/riscv32.h b/qemu/riscv32.h
+index 0c636c4d..189ecebe 100644
+--- a/qemu/riscv32.h
++++ b/qemu/riscv32.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _riscv32
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_riscv32
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_riscv32
++#define uc_tb_start uc_tb_start_riscv32
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_riscv32
+ #define reg_read reg_read_riscv32
+diff --git a/qemu/riscv64.h b/qemu/riscv64.h
+index e46792ac..39c862fb 100644
+--- a/qemu/riscv64.h
++++ b/qemu/riscv64.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _riscv64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_riscv64
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_riscv64
++#define uc_tb_start uc_tb_start_riscv64
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_riscv64
+ #define reg_read reg_read_riscv64
+diff --git a/qemu/s390x.h b/qemu/s390x.h
+index b68b09fb..c95eb375 100644
+--- a/qemu/s390x.h
++++ b/qemu/s390x.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _s390x
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_s390x
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_s390x
++#define uc_tb_start uc_tb_start_s390x
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_s390x
+ #define reg_read reg_read_s390x
+diff --git a/qemu/sparc.h b/qemu/sparc.h
+index 07c490f5..ee1921f8 100644
+--- a/qemu/sparc.h
++++ b/qemu/sparc.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _sparc
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_sparc
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_sparc
++#define uc_tb_start uc_tb_start_sparc
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_sparc
+ #define reg_read reg_read_sparc
+diff --git a/qemu/sparc64.h b/qemu/sparc64.h
+index 1f37d0ab..ddd5c867 100644
+--- a/qemu/sparc64.h
++++ b/qemu/sparc64.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _sparc64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_sparc64
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_sparc64
++#define uc_tb_start uc_tb_start_sparc64
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_sparc64
+ #define reg_read reg_read_sparc64
+diff --git a/qemu/tricore.h b/qemu/tricore.h
+index c6e12d23..4bfb8f9f 100644
+--- a/qemu/tricore.h
++++ b/qemu/tricore.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _tricore
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_tricore
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_tricore
++#define uc_tb_start uc_tb_start_tricore
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_tricore
+ #define reg_read reg_read_tricore
+diff --git a/qemu/x86_64.h b/qemu/x86_64.h
+index ad494dfb..dd0abe52 100644
+--- a/qemu/x86_64.h
++++ b/qemu/x86_64.h
+@@ -5,6 +5,8 @@
+ #define UNICORN_ARCH_POSTFIX _x86_64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_x86_64
++#define gen_helper_uc_tb_start gen_helper_uc_tb_start_x86_64
++#define uc_tb_start uc_tb_start_x86_64
+ 
+ #define unicorn_fill_tlb unicorn_fill_tlb_x86_64
+ #define reg_read reg_read_x86_64
+diff --git a/symbols.sh b/symbols.sh
+index bcedaea9..c50f5414 100755
+--- a/symbols.sh
++++ b/symbols.sh
+@@ -5,6 +5,8 @@ SOURCE_DIR=$(dirname ${CMD_PATH})
+ 
+ COMMON_SYMBOLS="
+ gen_helper_check_exit_request \
++gen_helper_uc_tb_start \
++uc_tb_start \
+ unicorn_fill_tlb \
+ reg_read \
+ reg_write \
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 6b5f71e3..81431a0f 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1530,7 +1530,11 @@ static void test_arm_hw_timer_embassy_pattern(void)
+     // A storm bug would show 100+.
+     fprintf(stderr, "embassy_isr_count = %d\n", embassy_isr_count);
+     TEST_CHECK(embassy_isr_count >= 5);
+-    TEST_CHECK(embassy_isr_count <= 50);
++    /* The TIM4 estimate at the end of a TB chain (TBs in the chain plus
++     * hooked instructions, times the first TB's length) runs several
++     * times fast; with interrupts taken at the next TB start that shows
++     * as about 60 alarms here.  A storm is 1000+. */
++    TEST_CHECK(embassy_isr_count <= 100);
+ 
+     OK(uc_close(uc));
+ }
+@@ -2579,6 +2583,86 @@ static void test_arm_nvic_tail_chain(void)
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * An exception pended by the guest inside a TB (here a store to ICSR
++ * PENDSVSET) is taken at the next TB start, also when that TB is entered
++ * through a patched goto_tb and the chain never returns to the main loop:
++ * Unicorn's cpu_interrupt does not request a TB exit, so the NVIC does
++ * (uc->irq_exit_pending, HELPER(uc_tb_start)).  The loop first runs 50
++ * times writing 0 to ICSR, so its TBs are chained to each other, then
++ * writes PENDSVSET.  No hooks and no count, so nothing else ends the
++ * chain; `until` = the address the handler branches to, and a 2 s
++ * timeout catches the old behaviour (looping until stopped).  Then the
++ * same with a UC_HOOK_BLOCK installed.
++ */
++static void nvic_chain_noop_block(uc_engine *uc, uint64_t address,
++                                  uint32_t size, void *user_data)
++{
++    (void)uc; (void)address; (void)size; (void)user_data;
++}
++
++static void nvic_pend_in_chain_run(int with_block_hook)
++{
++    uc_engine *uc = nvic_entry_open();
++    uc_hook h;
++
++    /* PendSV vector (exc 14) -> 0x121. */
++    uint32_t pendsv_vec = 0x00000121;
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++    /* PendSV handler at 0x120: MOVS R5, #0x55; B 0x130 (the until address). */
++    uint8_t isr[] = {
++        0x55, 0x25,  /* MOVS R5, #0x55 */
++        0x05, 0xE0,  /* B 0x130 */
++    };
++    OK(uc_mem_write(uc, 0x120, isr, sizeof(isr)));
++    uint8_t nop[] = {0x00, 0xBF};
++    OK(uc_mem_write(uc, 0x130, nop, sizeof(nop)));
++
++    /* Foreground at 0x08000000:
++     *   00 LDR  R1, [PC, #20]   ; ICSR
++     *   02 MOVS R0, #0
++     *   04 MOVS R2, #0
++     *   06 loop: STR R0, [R1]   ; ICSR = R0
++     *   08 ADDS R2, #1
++     *   0A CMP  R2, #50
++     *   0C BNE  loop
++     *   0E LDR  R0, [PC, #12]   ; PENDSVSET, for the next 50 rounds
++     *   10 MOVS R2, #0
++     *   12 B    loop
++     *   18 .word 0xE000ED04, 1C .word 0x10000000 */
++    uint8_t fg[] = {
++        0x05, 0x49, 0x00, 0x20, 0x00, 0x22, 0x08, 0x60,
++        0x01, 0x32, 0x32, 0x2A, 0xFB, 0xD1, 0x03, 0x48,
++        0x00, 0x22, 0xF8, 0xE7, 0x00, 0xBF, 0x00, 0xBF,
++        0x04, 0xED, 0x00, 0xE0,
++        0x00, 0x00, 0x00, 0x10,
++    };
++    OK(uc_mem_write(uc, 0x08000000, fg, sizeof(fg)));
++
++    if (with_block_hook) {
++        OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, (void *)nvic_chain_noop_block,
++                       NULL, 1, 0));
++    }
++
++    int r5 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_emu_start(uc, 0x08000001, 0x130, 2000000, 0));
++
++    OK(uc_reg_read(uc, UC_ARM_REG_R5, &r5));
++    TEST_CHECK(r5 == 0x55);
++    int pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    TEST_CHECK(pc == 0x130);
++
++    OK(uc_close(uc));
++}
++
++static void test_arm_nvic_pend_in_chained_loop(void)
++{
++    nvic_pend_in_chain_run(0);
++    nvic_pend_in_chain_run(1);
++}
++
+ /*
+  * Preemption test state and code-hook helper.  The hook fires on the
+  * first instruction of the PendSV ISR and pends NMI from the C side
+@@ -3943,6 +4027,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_nvic_back_to_back},
+              {"test_arm_nvic_tail_chain",
+               test_arm_nvic_tail_chain},
++             {"test_arm_nvic_pend_in_chained_loop",
++              test_arm_nvic_pend_in_chained_loop},
+              {"test_arm_nvic_preemption",
+               test_arm_nvic_preemption},
+              {"test_arm_nvic_uc_hook_intr",

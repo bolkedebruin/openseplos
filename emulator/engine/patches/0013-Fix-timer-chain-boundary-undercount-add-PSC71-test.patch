@@ -1,0 +1,208 @@
+From f6f1746d95a834e7807b756f30d14b6dfebe7066 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 18:08:19 +0200
+Subject: [PATCH 13/45] Fix timer chain-boundary undercount, add PSC71 test
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Replace the single-TB `uc_timer_advance(uc, tb->icount)` at chain
+boundaries with `tb_count * tb->icount` where tb_count is computed
+from the per-TB `insns_executed` delta across the chain.  This fixes
+the ~500x undercount that caused the PSC=71 timer to barely advance.
+
+Add test_arm_hw_timer_psc71: Embassy-style timer test with realistic
+STM32 prescaler (PSC=71, tick_scale=2, 36 insns/tick).  Expects
+~27 CC2 matches in 100K instructions.  Result: 31 (passes).
+
+Also add timer_insns_pending field to uc_struct (for future per-TB
+accumulator approach if chain-length estimation proves insufficient).
+
+All 73 tests pass.  C firmware works.  Rust firmware Timer::after
+still doesn't resolve — Embassy's 64-bit timestamp tracking
+appears to desync when timer advances are bursty (large jumps per
+chain boundary vs continuous per-instruction on real hardware).
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ include/uc_priv.h         |  4 ++
+ qemu/accel/tcg/cpu-exec.c | 37 ++++++++--------
+ tests/unit/test_arm.c     | 90 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 114 insertions(+), 17 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 8abf4fa8..47dfba35 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -394,6 +394,10 @@ struct uc_struct {
+      * Reset by uc_open(); persists across uc_emu_start invocations.
+      */
+     uint64_t insns_executed;
++    uint32_t timer_insns_pending;  /* UC-ADD: per-TB icount accumulator,
++                                    * flushed to uc_timer_advance at chain
++                                    * boundary.  Set by HELPER, drained by
++                                    * cpu_loop_exec_tb. */
+ 
+     uc_insn_hook_validate insn_hook_validate;
+     uc_opcode_hook_validate_t opcode_hook_invalidate;
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index dbffb315..29eb805e 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -643,28 +643,31 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+             if (unlikely(cpu->exit_request)) {
+                 continue;
+             }
++
++            /* UC-ADD: save per-TB counter before the chain so we can
++             * compute the chain length after it completes. */
++            uint64_t insns_before = uc->insns_executed;
++
+             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);
+ 
+-            /*
+-             * UC-NOTE: `uc->insns_executed` is updated per-TB inside
+-             * HELPER(check_exit_request) via `uc->last_tb` (see
+-             * qemu/include/exec/gen-icount.h and
+-             * qemu/accel/tcg/tcg-runtime.c).  Updating here is wrong
+-             * because TB chaining executes many TBs per outer-loop
+-             * iteration and `tb->icount` is only the first TB's count.
++            /* UC-ADD: advance the hardware timer by the total
++             * instructions in the chain, estimated as:
++             *   chain_tb_count × last_tb_icount
+              *
+-             * `nvic_systick_tick_fn` is still called here (once per
+-             * chain boundary) because calling it per-TB fires SysTick
+-             * too aggressively for Rust Embassy firmware.  The per-TB
+-             * insns_executed update ensures the chain-boundary
+-             * systick_tick computes the correct delta.
++             * insns_executed increments by 1 per TB inside
++             * HELPER(check_exit_request) — safe against longjmp
++             * because it runs before the exit check.  The delta
++             * gives the exact TB count for the chain.  Multiplying
++             * by tb->icount (last TB's instruction count) is an
++             * approximation but ~500x better than the old
++             * tb->icount-only advance that undercounted by the
++             * full chain length.
+              *
+-             * The hw_timer advance also lives here (pre-existing
+-             * stashed work); it still undercounts by chain length but
+-             * TIM4-driven Embassy alarms are relative, so it works.
+-             */
++             * SysTick still called at chain boundary. */
+             if (uc->hw_timer.active) {
+-                uc_timer_advance(uc, tb->icount);
++                uint64_t tb_count = uc->insns_executed - insns_before;
++                if (tb_count == 0) tb_count = 1;
++                uc_timer_advance(uc, (uint32_t)(tb_count * tb->icount));
+             }
+             if (uc->nvic_opaque && uc->nvic_systick_tick_fn) {
+                 uc->nvic_systick_tick_fn(uc->nvic_opaque);
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 415f06ae..d58fddc6 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1535,6 +1535,94 @@ static void test_arm_hw_timer_embassy_pattern(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test: Embassy timer with realistic STM32 prescaler (PSC=71, tick_scale=2).
++// This matches the actual Rust/Embassy firmware configuration:
++//   72MHz SYSCLK → PSC=71 → 1MHz timer tick
++//   tick_scale=2 → 36 instructions per timer tick
++//   ARR=0xFFFF, CCR1=0x8000 (half-overflow), CCR2 dynamic
++//   DIER=0x07 (UIE|CC1IE|CC2IE)
++//
++// With 100000 instructions (count), expect:
++//   100000 / 36 ≈ 2778 timer ticks
++//   2778 / 65536 ≈ 0.04 overflows → 0 UIF
++//   CCR2 starts at 100, advances by 100 each ISR
++//   2778 / 100 ≈ 27 CC2 matches
++//   Plus 1 CC1 match at 0x8000 (not reached in 2778 ticks)
++//   Expected: ~27 ISR fires.  A storm would show 1000+.
++static int psc71_isr_count;
++static void psc71_isr(uc_engine *uc, uint64_t address,
++                       uint32_t size, void *user_data)
++{
++    psc71_isr_count++;
++    uint32_t sr;
++    uc_mem_read(uc, 0x40000810, &sr, 4);
++    if (sr) {
++        uint32_t not_sr = ~sr;
++        uc_mem_write(uc, 0x40000810, &not_sr, 4);
++    }
++    uint32_t cnt;
++    uc_mem_read(uc, 0x40000824, &cnt, 4);
++    uint32_t next_alarm = (cnt + 100) & 0xFFFF;
++    uc_mem_write(uc, 0x40000838, &next_alarm, 4);  // CCR2
++}
++
++static void test_arm_hw_timer_psc71(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x4000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    // NMI (exc 2), PSC=71, tick_scale=2, ARR=0xFFFF
++    // 36 instructions per timer tick (72 / 2 = 36)
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)2));
++    uint32_t val;
++    val = 71;      OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=71
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 0x8000;  OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1
++    val = 100;     OK(uc_mem_write(uc, 0x40000838, &val, 4));  // CCR2
++    val = 0x07;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    uint32_t sp = 0x20002000, reset = 0x08000001, nmi = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi, 4));
++    uint8_t isr[] = { 0x70, 0x47 };  // BX LR
++    OK(uc_mem_write(uc, 0x100, isr, sizeof(isr)));
++
++    // Main: 8000 NOPs then B .  (needs enough for 100K count budget)
++    uint8_t *code = calloc(16002, 1);
++    for (int i = 0; i < 8000; i++) { code[i*2] = 0x00; code[i*2+1] = 0xBF; }
++    code[16000] = 0xFE; code[16001] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, code, 16002));
++    free(code);
++
++    int r_sp = 0x20002000, r_xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &r_sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &r_xpsr));
++
++    psc71_isr_count = 0;
++    uc_hook h;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE,
++                   (void *)psc71_isr, NULL, 0x100, 0x102));
++
++    // Run 100000 instructions.
++    // 100000 / 36 ≈ 2778 ticks, CCR2 every 100 ticks → ~27 fires.
++    // Allow 10-100 for ISR overhead variance.  Storm = 1000+.
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 100000));
++
++    fprintf(stderr, "psc71_isr_count = %d\n", psc71_isr_count);
++    TEST_CHECK(psc71_isr_count >= 5);
++    TEST_CHECK(psc71_isr_count <= 100);
++
++    OK(uc_close(uc));
++}
++
+ static void test_arm_hw_timer_edge_trigger(void)
+ {
+     uc_engine *uc;
+@@ -3000,6 +3088,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_hw_timer_rc_w0", test_arm_hw_timer_rc_w0},
+              {"test_arm_hw_timer_embassy_pattern",
+               test_arm_hw_timer_embassy_pattern},
++             {"test_arm_hw_timer_psc71",
++              test_arm_hw_timer_psc71},
+              {"test_arm_hw_timer_edge_trigger",
+               test_arm_hw_timer_edge_trigger},
+              /* test_arm_hw_timer_icount_delivery removed — tested the

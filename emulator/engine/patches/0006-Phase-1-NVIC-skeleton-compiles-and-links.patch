@@ -1,0 +1,557 @@
+From ecccb803b124e3b42350ce5d5c4e63350d1ef096 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Wed, 8 Apr 2026 23:36:35 +0200
+Subject: [PATCH 06/45] Phase 1: NVIC skeleton compiles and links
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add qemu/hw/intc/armv7m_nvic.c and qemu/include/hw/intc/armv7m_nvic.h
+as a skeleton for the upstream QEMU NVIC port.  This phase only
+delivers the file structure and symbol exports — real logic arrives
+in Phase 2.
+
+Files:
+- qemu/include/hw/intc/armv7m_nvic.h (new)
+    NVICState and VecInfo struct definitions, ported from upstream
+    v9.2.0 with QOM machinery stripped.  Includes forward-declares
+    for struct uc_struct and ARMCPU, plus NVIC_TRACE() macro gated
+    by -DUC_NVIC_TRACE (default OFF).
+    NVIC_NUM_BANKS=2 is hardcoded to avoid pulling cpu.h into the
+    shared header; an armv7m_nvic.c _Static_assert guards against
+    future drift from target/arm/cpu.h M_REG_NUM_BANKS.
+
+- qemu/hw/intc/armv7m_nvic.c (new)
+    Stub implementations of all 10 public armv7m_nvic_* functions
+    declared in target/arm/cpu.h, matching the existing void *opaque
+    signature convention (UC-PATCH: upstream uses NVICState *).
+    Plus nvic_create() and nvic_reset() Unicorn entry points which
+    allocate an NVICState via g_new0 and initialize the fixed
+    priorities for Reset/NMI/HardFault.
+    Every local deviation is tagged with UC-STRIP, UC-ADD, or UC-PATCH
+    comments so future upstream merges remain reviewable.
+
+- qemu/target/arm/m_helper.c
+    Delete the local stub armv7m_nvic_set_pending at line 175 and
+    armv7m_nvic_neg_prio_requested at line 962.  Both are now
+    provided by armv7m_nvic.c.
+
+- CMakeLists.txt
+    Add qemu/hw/intc/armv7m_nvic.c to both arm-softmmu and
+    aarch64-softmmu source lists.
+
+- qemu/arm.h, qemu/aarch64.h
+    Add the symbol-rename #defines for all 10 NVIC public functions
+    plus nvic_create/nvic_reset, so multi-arch builds don't collide.
+
+Baseline verified post-Phase 1:
+- 35/35 C ARM unit tests pass
+- 10/10 Python v7M exception tests pass
+- nm libarm-softmmu.a shows all 12 NVIC symbols exported
+- aarch64-softmmu also links cleanly with the skeleton
+
+The skeleton bodies return the minimum needed to satisfy the linker:
+armv7m_nvic_can_take_pending_exception() returns false so the old
+single-slot pending_v7m_exception dispatch path in
+arm_v7m_cpu_exec_interrupt is unaffected.  This keeps Phase 0
+behavior exactly intact while providing the symbol surface that
+Phase 2 will flesh out.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ CMakeLists.txt                     |   6 +
+ qemu/aarch64.h                     |  10 ++
+ qemu/arm.h                         |  10 ++
+ qemu/hw/intc/armv7m_nvic.c         | 203 +++++++++++++++++++++++++++++
+ qemu/include/hw/intc/armv7m_nvic.h | 172 ++++++++++++++++++++++++
+ qemu/target/arm/m_helper.c         |  15 ++-
+ 6 files changed, 409 insertions(+), 7 deletions(-)
+ create mode 100644 qemu/hw/intc/armv7m_nvic.c
+ create mode 100644 qemu/include/hw/intc/armv7m_nvic.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 033db096..c8bb2403 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -588,6 +588,9 @@ add_library(arm-softmmu STATIC
+     qemu/target/arm/vec_helper.c
+     qemu/target/arm/vfp_helper.c
+     qemu/target/arm/unicorn_arm.c
++
++    # UC-ADD: ARMv7-M NVIC (ported from upstream QEMU v9.2.0)
++    qemu/hw/intc/armv7m_nvic.c
+ )
+ 
+ if(MSVC)
+@@ -636,6 +639,9 @@ add_library(aarch64-softmmu STATIC
+     qemu/target/arm/vec_helper.c
+     qemu/target/arm/vfp_helper.c
+     qemu/target/arm/unicorn_aarch64.c
++
++    # UC-ADD: ARMv7-M NVIC (ported from upstream QEMU v9.2.0)
++    qemu/hw/intc/armv7m_nvic.c
+ )
+ 
+ if(MSVC)
+diff --git a/qemu/aarch64.h b/qemu/aarch64.h
+index ad096574..e01aaeaf 100644
+--- a/qemu/aarch64.h
++++ b/qemu/aarch64.h
+@@ -1603,6 +1603,16 @@
+ #define helper_iwmmxt_muladdsw helper_iwmmxt_muladdsw_aarch64
+ #define helper_iwmmxt_muladdswl helper_iwmmxt_muladdswl_aarch64
+ #define armv7m_nvic_set_pending armv7m_nvic_set_pending_aarch64
++#define armv7m_nvic_set_pending_derived armv7m_nvic_set_pending_derived_aarch64
++#define armv7m_nvic_set_pending_lazyfp armv7m_nvic_set_pending_lazyfp_aarch64
++#define armv7m_nvic_acknowledge_irq armv7m_nvic_acknowledge_irq_aarch64
++#define armv7m_nvic_complete_irq armv7m_nvic_complete_irq_aarch64
++#define armv7m_nvic_get_pending_irq_info armv7m_nvic_get_pending_irq_info_aarch64
++#define armv7m_nvic_get_ready_status armv7m_nvic_get_ready_status_aarch64
++#define armv7m_nvic_raw_execution_priority armv7m_nvic_raw_execution_priority_aarch64
++#define armv7m_nvic_can_take_pending_exception armv7m_nvic_can_take_pending_exception_aarch64
++#define nvic_create nvic_create_aarch64
++#define nvic_reset nvic_reset_aarch64
+ #define helper_v7m_preserve_fp_state helper_v7m_preserve_fp_state_aarch64
+ #define write_v7m_exception write_v7m_exception_aarch64
+ #define helper_v7m_bxns helper_v7m_bxns_aarch64
+diff --git a/qemu/arm.h b/qemu/arm.h
+index cd81f540..2e95f76f 100644
+--- a/qemu/arm.h
++++ b/qemu/arm.h
+@@ -1529,6 +1529,16 @@
+ #define helper_iwmmxt_muladdsw helper_iwmmxt_muladdsw_arm
+ #define helper_iwmmxt_muladdswl helper_iwmmxt_muladdswl_arm
+ #define armv7m_nvic_set_pending armv7m_nvic_set_pending_arm
++#define armv7m_nvic_set_pending_derived armv7m_nvic_set_pending_derived_arm
++#define armv7m_nvic_set_pending_lazyfp armv7m_nvic_set_pending_lazyfp_arm
++#define armv7m_nvic_acknowledge_irq armv7m_nvic_acknowledge_irq_arm
++#define armv7m_nvic_complete_irq armv7m_nvic_complete_irq_arm
++#define armv7m_nvic_get_pending_irq_info armv7m_nvic_get_pending_irq_info_arm
++#define armv7m_nvic_get_ready_status armv7m_nvic_get_ready_status_arm
++#define armv7m_nvic_raw_execution_priority armv7m_nvic_raw_execution_priority_arm
++#define armv7m_nvic_can_take_pending_exception armv7m_nvic_can_take_pending_exception_arm
++#define nvic_create nvic_create_arm
++#define nvic_reset nvic_reset_arm
+ #define helper_v7m_preserve_fp_state helper_v7m_preserve_fp_state_arm
+ #define write_v7m_exception write_v7m_exception_arm
+ #define helper_v7m_bxns helper_v7m_bxns_arm
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+new file mode 100644
+index 00000000..bfcc0913
+--- /dev/null
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -0,0 +1,203 @@
++/*
++ * ARMv7-M NVIC — Unicorn fork port
++ *
++ * Ported from QEMU upstream hw/intc/armv7m_nvic.c (v9.2.0).
++ *
++ * Copyright (c) 2006-2007 CodeSourcery.
++ * Copyright (c) 2013 Linaro Limited
++ * Written by Paul Brook / Peter Maydell
++ *
++ * This code is licensed under the GPL version 2 or later.
++ *
++ * ---
++ *
++ * To diff this file against upstream:
++ *   curl https://raw.githubusercontent.com/qemu/qemu/v9.2.0/hw/intc/armv7m_nvic.c \
++ *     > /tmp/upstream_nvic.c
++ *   diff -u /tmp/upstream_nvic.c qemu/hw/intc/armv7m_nvic.c
++ *
++ * All local deviations are tagged with UC-STRIP, UC-ADD, or UC-PATCH
++ * comments on the line above the modified statement.  List them all with:
++ *   grep -n 'UC-' qemu/hw/intc/armv7m_nvic.c
++ *
++ * Deviation categories:
++ *   UC-STRIP:
++ *     - QOM: TypeInfo, DEFINE_PROP_*, type_init(), SysBusDevice parent,
++ *            qdev_init_gpio_out, sysbus_init_mmio, qdev_prop_set_*
++ *     - VMState / migration (not needed for pure emulation)
++ *     - trace_nvic_* points — replaced by NVIC_TRACE() macro
++ *     - qemu_irq / qemu_set_irq — replaced by cpu_interrupt() /
++ *       cpu_reset_interrupt() on the attached ARMCPU
++ *     - qemu_log_mask — replaced by NVIC_TRACE() for debug output
++ *     - MemoryRegionOps — replaced by nvic_mmio_read/write wrappers
++ *       exposed via uc_mmio_map (registered in Phase 4)
++ *     - GIC integration (not used on M-profile)
++ *
++ *   UC-PATCH:
++ *     - ARM_FEATURE_M_SECURITY branches kept but Seplos M3 never
++ *       enables them.  They're dead code for our use case but
++ *       preserve upstream shape for mergeability.
++ *     - Public API takes `void *opaque` instead of `NVICState *` to
++ *       match the existing `cpu.h` declarations that m_helper.c uses.
++ *
++ *   UC-ADD:
++ *     - nvic_create(), nvic_reset() entry points for Unicorn
++ *     - NVIC_TRACE() macro gated by UC_NVIC_TRACE
++ *
++ * ---
++ *
++ * PHASE 1 STATUS: skeleton.  All 10 public functions declared in
++ * target/arm/cpu.h are present with minimal bodies (return 0 / no-op)
++ * just sufficient to satisfy the linker.  Real implementations land
++ * in Phase 2 (core logic) and Phase 4 (MMIO).
++ */
++
++#include "qemu/osdep.h"
++#include "hw/intc/armv7m_nvic.h"
++#include "target/arm/cpu.h"
++
++/* UC-ADD: sanity check that the header's hardcoded bank count matches
++ * the real value from target/arm/cpu.h.  If upstream ever adds a third
++ * bank this assert fires and the header must be updated.
++ */
++_Static_assert(NVIC_NUM_BANKS == M_REG_NUM_BANKS,
++               "NVIC_NUM_BANKS must match target/arm/cpu.h M_REG_NUM_BANKS");
++
++/* ------------------------------------------------------------------
++ * Unicorn entry points (UC-ADD)
++ * ------------------------------------------------------------------ */
++
++NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq)
++{
++    NVICState *s = g_new0(NVICState, 1);
++    s->uc = uc;
++    s->cpu = cpu;
++    s->num_irq = num_irq;
++    /* num_prio_bits: ARMv7-M supports 3-8 bits.  Cortex-M3 implements
++     * 4 bits (16 priority levels); Cortex-M4 and M7 implement 8.  For
++     * Seplos BMS (M3) we default to 8 to match upstream fallback.
++     */
++    s->num_prio_bits = 8;
++    nvic_reset(s);
++    NVIC_TRACE("nvic_create: num_irq=%u num_prio_bits=%u",
++               s->num_irq, s->num_prio_bits);
++    return s;
++}
++
++void nvic_reset(NVICState *s)
++{
++    int i;
++
++    /* Clear all vector state.  Priority starts at 0 (highest settable);
++     * the reserved vectors (Reset/NMI/HardFault) get their architectural
++     * fixed priorities set below.
++     */
++    memset(s->vectors, 0, sizeof(s->vectors));
++    memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
++    memset(s->itns, 0, sizeof(s->itns));
++    memset(s->prigroup, 0, sizeof(s->prigroup));
++
++    /* Architecturally fixed priorities (v7M ARM ARM B1.5.4).
++     *   Reset    = -3 (highest — cannot be pre-empted)
++     *   NMI      = -2
++     *   HardFault= -1
++     */
++    s->vectors[ARMV7M_EXCP_RESET].prio = -3;
++    s->vectors[ARMV7M_EXCP_NMI].prio = -2;
++    s->vectors[ARMV7M_EXCP_HARD].prio = -1;
++
++    /* Initial cached state: no pending, no active. */
++    s->vectpending = 0;
++    s->vectpending_is_s_banked = false;
++    s->vectpending_prio = 0x100;      /* "no pending" sentinel */
++    s->exception_prio = 0x100;        /* "no exception active" sentinel */
++
++    NVIC_TRACE("nvic_reset: vectors cleared, fixed prios set");
++}
++
++/* ------------------------------------------------------------------
++ * Public API — Phase 1 stubs
++ *
++ * These match the `cpu.h` prototypes exactly (UC-PATCH: void *opaque).
++ * Real implementations arrive in Phase 2.
++ * ------------------------------------------------------------------ */
++
++void armv7m_nvic_set_pending(void *opaque, int irq, bool secure)
++{
++    (void)opaque;
++    (void)irq;
++    (void)secure;
++    NVIC_TRACE("set_pending: irq=%d secure=%d (STUB)", irq, secure);
++}
++
++void armv7m_nvic_set_pending_derived(void *opaque, int irq, bool secure)
++{
++    (void)opaque;
++    (void)irq;
++    (void)secure;
++    NVIC_TRACE("set_pending_derived: irq=%d secure=%d (STUB)", irq, secure);
++}
++
++void armv7m_nvic_set_pending_lazyfp(void *opaque, int irq, bool secure)
++{
++    (void)opaque;
++    (void)irq;
++    (void)secure;
++    NVIC_TRACE("set_pending_lazyfp: irq=%d secure=%d (STUB)", irq, secure);
++}
++
++void armv7m_nvic_get_pending_irq_info(void *opaque, int *pirq,
++                                      bool *ptargets_secure)
++{
++    (void)opaque;
++    *pirq = 0;
++    *ptargets_secure = false;
++    NVIC_TRACE("get_pending_irq_info: -> pirq=0 (STUB)");
++}
++
++void armv7m_nvic_acknowledge_irq(void *opaque)
++{
++    (void)opaque;
++    NVIC_TRACE("acknowledge_irq: (STUB)");
++}
++
++int armv7m_nvic_complete_irq(void *opaque, int irq, bool secure)
++{
++    (void)opaque;
++    (void)irq;
++    (void)secure;
++    NVIC_TRACE("complete_irq: irq=%d secure=%d -> 1 (STUB)", irq, secure);
++    return 1;  /* pretend every completion brings us to base */
++}
++
++bool armv7m_nvic_get_ready_status(void *opaque, int irq, bool secure)
++{
++    (void)opaque;
++    (void)irq;
++    (void)secure;
++    return false;
++}
++
++int armv7m_nvic_raw_execution_priority(void *opaque)
++{
++    (void)opaque;
++    /* 0x100 is the "no exception active" sentinel used by upstream */
++    return 0x100;
++}
++
++bool armv7m_nvic_neg_prio_requested(void *opaque, bool secure)
++{
++    (void)opaque;
++    (void)secure;
++    return false;
++}
++
++bool armv7m_nvic_can_take_pending_exception(void *opaque)
++{
++    (void)opaque;
++    /* Phase 1: no NVIC is wired up, so no pending exception is ever
++     * ready.  Returning false matches the old stub behaviour so the
++     * existing single-slot `pending_v7m_exception` path still works.
++     */
++    return false;
++}
+diff --git a/qemu/include/hw/intc/armv7m_nvic.h b/qemu/include/hw/intc/armv7m_nvic.h
+new file mode 100644
+index 00000000..4ceb0a4f
+--- /dev/null
++++ b/qemu/include/hw/intc/armv7m_nvic.h
+@@ -0,0 +1,172 @@
++/*
++ * ARMv7-M NVIC — Unicorn fork port
++ *
++ * Ported from QEMU upstream include/hw/intc/armv7m_nvic.h (v9.2.0).
++ *
++ * Local deviations from upstream are tagged with UC-STRIP, UC-ADD,
++ * or UC-PATCH comments. To list all changes:
++ *   grep -n 'UC-' qemu/include/hw/intc/armv7m_nvic.h
++ *
++ * Deviation categories in this header:
++ *   UC-STRIP:
++ *     - QOM machinery: SysBusDevice parent, TYPE_NVIC,
++ *       OBJECT_DECLARE_SIMPLE_TYPE
++ *     - qemu_irq excpout / sysresetreq lines — replaced by
++ *       cpu_interrupt()/cpu_reset_interrupt() from the .c file
++ *     - #include "hw/sysbus.h", "qom/object.h",
++ *       "hw/timer/armv7m_systick.h" (SysTick is integrated into
++ *       the NVIC MMIO dispatcher in Phase 4)
++ *     - #ifndef CONFIG_USER_ONLY wrappers (Unicorn has no user-only mode)
++ *
++ *   UC-PATCH:
++ *     - Public function prototypes use `void *opaque` instead of
++ *       `NVICState *s` to match the existing `cpu.h` prototypes
++ *       that `m_helper.c` calls through. The implementation casts
++ *       to NVICState internally.
++ *
++ *   UC-ADD:
++ *     - Forward declaration of `struct uc_struct` for nvic_create()
++ *     - nvic_create(), nvic_reset() Unicorn entry points
++ *     - NVIC_TRACE() macro gated by UC_NVIC_TRACE
++ */
++
++#ifndef HW_ARM_ARMV7M_NVIC_H
++#define HW_ARM_ARMV7M_NVIC_H
++
++#include "exec/memory.h"
++#include "target/arm/cpu-qom.h"
++
++/* Highest permitted number of exceptions (architectural limit) */
++#define NVIC_MAX_VECTORS 512
++/* Number of internal exceptions */
++#define NVIC_INTERNAL_VECTORS 16
++
++/* UC-PATCH: `M_REG_NUM_BANKS` is defined in target/arm/cpu.h which
++ * requires NEED_CPU_H to be set at compile time.  This header is
++ * shared more broadly, so we hardcode the value 2 here (Non-Secure +
++ * Secure banks).  If upstream ever changes this, the build of
++ * armv7m_nvic.c will fail at the compile-time assert below.
++ */
++#define NVIC_NUM_BANKS 2
++
++typedef struct VecInfo {
++    /* Exception priorities can range from -3 to 255; only the unmodifiable
++     * priority values for RESET, NMI and HardFault can be negative.
++     */
++    int16_t prio;
++    uint8_t enabled;
++    uint8_t pending;
++    uint8_t active;
++    uint8_t level; /* exceptions <=15 never set level */
++} VecInfo;
++
++/* UC-ADD: forward declarations to avoid pulling in uc_priv.h here */
++struct uc_struct;
++
++typedef struct NVICState {
++    /* UC-STRIP: SysBusDevice parent_obj; */
++    /* UC-ADD: back-pointer to the owning Unicorn engine */
++    struct uc_struct *uc;
++
++    ARMCPU *cpu;
++
++    VecInfo vectors[NVIC_MAX_VECTORS];
++    /* If the v8M security extension is implemented, some of the internal
++     * exceptions are banked between security states (ie there exists both
++     * a Secure and a NonSecure version of the exception and its state):
++     *  HardFault, MemManage, UsageFault, SVCall, PendSV, SysTick (R_PJHV)
++     * The rest (including all the external exceptions) are not banked, though
++     * they may be configurable to target either Secure or NonSecure state.
++     * We store the secure exception state in sec_vectors[] for the banked
++     * exceptions, and otherwise use only vectors[] (including for exceptions
++     * like SecureFault that unconditionally target Secure state).
++     * Entries in sec_vectors[] for non-banked exception numbers are unused.
++     */
++    VecInfo sec_vectors[NVIC_INTERNAL_VECTORS];
++    /* The PRIGROUP field in AIRCR is banked */
++    uint32_t prigroup[NVIC_NUM_BANKS];
++    uint8_t num_prio_bits;
++
++    /* v8M NVIC_ITNS state (stored as a bool per bit) */
++    bool itns[NVIC_MAX_VECTORS];
++
++    /* The following fields are all cached state that can be recalculated
++     * from the vectors[] and sec_vectors[] arrays and the prigroup field:
++     *  - vectpending
++     *  - vectpending_is_secure
++     *  - exception_prio
++     *  - vectpending_prio
++     */
++    unsigned int vectpending; /* highest prio pending enabled exception */
++    /* true if vectpending is a banked secure exception, ie it is in
++     * sec_vectors[] rather than vectors[]
++     */
++    bool vectpending_is_s_banked;
++    int exception_prio; /* group prio of the highest prio active exception */
++    int vectpending_prio; /* group prio of the exception in vectpending */
++
++    MemoryRegion sysregmem;
++
++    uint32_t num_irq;
++
++    /* UC-STRIP:
++     *   qemu_irq excpout;
++     *   qemu_irq sysresetreq;
++     * Replaced by direct cpu_interrupt() / cpu_reset_interrupt() calls in
++     * the .c implementation.
++     */
++} NVICState;
++
++/*
++ * Interface between CPU and interrupt controller.
++ *
++ * UC-PATCH: upstream signatures use `NVICState *s`.  The Unicorn fork's
++ * `target/arm/cpu.h` already declares the same functions with a
++ * `void *opaque` first argument (because m_helper.c uses `env->v7m.nvic`
++ * which is typed `void *`).  To avoid changing every call site we
++ * keep the `void *opaque` convention here.  The implementation casts
++ * internally: `NVICState *s = opaque;`
++ */
++
++/* The real prototypes live in target/arm/cpu.h.  Duplicating them here
++ * would cause "redundant declaration" warnings, so this header only
++ * declares the Unicorn-specific entry points.
++ */
++
++/* UC-ADD: Unicorn entry points */
++
++/**
++ * nvic_create: allocate and initialise an NVIC instance
++ * @uc: the Unicorn engine
++ * @cpu: the ARMCPU the NVIC is attached to
++ * @num_irq: number of external interrupt lines (including the 16
++ *           internal exceptions — so an M3 with 240 external IRQs
++ *           passes num_irq=240, for a total of 256 exception slots)
++ *
++ * Returns a pointer to the allocated NVICState which the caller must
++ * store in env->v7m.nvic.  The caller is responsible for freeing it
++ * via g_free() during CPU teardown.
++ */
++NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq);
++
++/**
++ * nvic_reset: reset an NVIC to its power-on state
++ * @s: the NVIC
++ *
++ * Clears all pending/active/enabled bits, resets priorities to 0, and
++ * sets the fixed priorities for Reset/NMI/HardFault.
++ */
++void nvic_reset(NVICState *s);
++
++/* UC-ADD: debug tracing.  Enabled by compiling with -DUC_NVIC_TRACE.
++ * Default is a no-op so there's zero runtime cost when disabled.
++ */
++#ifdef UC_NVIC_TRACE
++#include <stdio.h>
++#define NVIC_TRACE(fmt, ...) \
++    do { fprintf(stderr, "[NVIC] " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
++#else
++#define NVIC_TRACE(fmt, ...) ((void)0)
++#endif
++
++#endif /* HW_ARM_ARMV7M_NVIC_H */
+diff --git a/qemu/target/arm/m_helper.c b/qemu/target/arm/m_helper.c
+index 01f573f5..cd85de3e 100644
+--- a/qemu/target/arm/m_helper.c
++++ b/qemu/target/arm/m_helper.c
+@@ -172,9 +172,11 @@ pend_fault:
+     return false;
+ }
+ 
+-void armv7m_nvic_set_pending(void *opaque, int irq, bool secure)
+-{
+-}
++/* UC-STRIP: stub `armv7m_nvic_set_pending` deleted in Phase 1.
++ * The real implementation now lives in qemu/hw/intc/armv7m_nvic.c.
++ * Phase 1 provides a pass-through stub there; Phase 2 fills in the
++ * real pending-tracking logic.
++ */
+ 
+ static bool v7m_stack_read(ARMCPU *cpu, uint32_t *dest, uint32_t addr,
+                            ARMMMUIdx mmu_idx)
+@@ -959,10 +961,9 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+ #endif
+ }
+ 
+-bool armv7m_nvic_neg_prio_requested(void *opaque, bool secure)
+-{
+-    return false;
+-}
++/* UC-STRIP: stub `armv7m_nvic_neg_prio_requested` deleted in Phase 1.
++ * Real implementation lives in qemu/hw/intc/armv7m_nvic.c.
++ */
+ 
+ static void v7m_update_fpccr(CPUARMState *env, uint32_t frameptr,
+                              bool apply_splim)

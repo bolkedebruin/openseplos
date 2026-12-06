@@ -1,0 +1,556 @@
+From 84c99f7f59643fddcaf446c784804742e2b138fb Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sat, 11 Apr 2026 22:57:20 +0200
+Subject: [PATCH 20/45] Add C-side STM32 DMA + UART peripheral models (source
+ only)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+New files:
+- qemu/include/hw/stm32_dma.h — DMA controller state + MMIO prototypes
+- qemu/include/hw/stm32_uart.h — UART state + MMIO + external API
+- qemu/hw/stm32/stm32_dma.c — DMA register handling + instant transfer
+- qemu/hw/stm32/stm32_uart.c — UART SR/DR/CR + RX FIFO + IDLE detection
+
+Not yet integrated: uc_priv.h, unicorn.h, uc.c, CMakeLists.txt, tests.
+These will be added in the next commit.
+
+Key design decisions:
+- MMIO via uc_mmio_map: no JIT TLB bypass issues
+- IFCR write-1-to-clear with NO reassertion (fixes Embassy DMA bug)
+- UART IDLE: SR+DR two-step clear matching STM32F1 v1 behavior
+- DMA transfers instant on CCR.EN rising edge
+- IRQ via nvic_set_pending_fn (same pattern as UCTimer)
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/hw/stm32/stm32_dma.c    | 162 +++++++++++++++++++++++++++++++++++
+ qemu/hw/stm32/stm32_uart.c   | 109 +++++++++++++++++++++++
+ qemu/include/hw/stm32_dma.h  |  94 ++++++++++++++++++++
+ qemu/include/hw/stm32_uart.h | 130 ++++++++++++++++++++++++++++
+ 4 files changed, 495 insertions(+)
+ create mode 100644 qemu/hw/stm32/stm32_dma.c
+ create mode 100644 qemu/hw/stm32/stm32_uart.c
+ create mode 100644 qemu/include/hw/stm32_dma.h
+ create mode 100644 qemu/include/hw/stm32_uart.h
+
+diff --git a/qemu/hw/stm32/stm32_dma.c b/qemu/hw/stm32/stm32_dma.c
+new file mode 100644
+index 00000000..4c386162
+--- /dev/null
++++ b/qemu/hw/stm32/stm32_dma.c
+@@ -0,0 +1,162 @@
++/*
++ * STM32 DMA controller model — Unicorn fork
++ *
++ * Synchronous DMA transfer engine for STM32F1xx.
++ * See stm32_dma.h for register map and data structure definitions.
++ *
++ * Transfers execute synchronously on CCR.EN rising edge.
++ * Memory access uses uc_mem_read/uc_mem_write from the public API.
++ * IRQ pending uses nvic_set_pending_fn from uc_struct.
++ *
++ * UC-ADD: entirely new file for the Unicorn fork.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "hw/stm32_dma.h"
++#include "uc_priv.h"
++#include "unicorn/unicorn.h"
++
++/* Decode transfer element size from a 2-bit PSIZE/MSIZE field */
++static uint32_t decode_xfer_size(uint32_t field)
++{
++    switch (field) {
++    case 0:  return 1;  /* byte */
++    case 1:  return 2;  /* half-word */
++    case 2:  return 4;  /* word */
++    default: return 4;  /* reserved — treat as word */
++    }
++}
++
++/* Map channel index to v7m exception number */
++static uint32_t dma_irq_exc(UCDMAState *s, int ch)
++{
++    if (s->num_channels == 5 && ch >= 3) {
++        return s->irq_ch45_shared;
++    }
++    return s->irq_base + ch;
++}
++
++/* Execute a synchronous DMA transfer for one channel */
++static void dma_do_transfer(UCDMAState *s, int ch)
++{
++    UCDMAChannel *c = &s->channels[ch];
++    struct uc_struct *uc = s->uc;
++
++    uint32_t ccr   = c->ccr;
++    uint32_t count = c->cndtr;
++    uint32_t paddr = c->cpar;
++    uint32_t maddr = c->cmar;
++
++    /* Cap at hardware maximum */
++    if (count > 65536) count = 65536;
++    if (count == 0) goto done;
++
++    uint32_t psize = decode_xfer_size((ccr >> 8) & 3);
++    uint32_t msize = decode_xfer_size((ccr >> 10) & 3);
++    uint32_t xfer_size = (psize < msize) ? psize : msize;
++
++    bool dir_m2p = (ccr & DMA_CCR_DIR) != 0;
++    bool pinc    = (ccr & DMA_CCR_PINC) != 0;
++    bool minc    = (ccr & DMA_CCR_MINC) != 0;
++
++    for (uint32_t i = 0; i < count; i++) {
++        uint8_t buf[4] = {0};
++
++        if (dir_m2p) {
++            uc_mem_read(uc, maddr, buf, xfer_size);
++            uc_mem_write(uc, paddr, buf, xfer_size);
++        } else {
++            uc_mem_read(uc, paddr, buf, xfer_size);
++            uc_mem_write(uc, maddr, buf, xfer_size);
++        }
++
++        if (pinc) paddr += xfer_size;
++        if (minc) maddr += xfer_size;
++    }
++
++done:
++    /* Transfer complete: zero CNDTR, set TCIF+GIF, clear EN */
++    c->cndtr = 0;
++    s->isr |= (DMA_ISR_TCIF << (ch * 4)) | (DMA_ISR_GIF << (ch * 4));
++    c->ccr &= ~DMA_CCR_EN;
++
++    /* Pend IRQ if TCIE set */
++    if (ccr & DMA_CCR_TCIE) {
++        uint32_t exc = dma_irq_exc(s, ch);
++        if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
++            uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc, false);
++        }
++    }
++}
++
++/* MMIO read handler */
++uint64_t stm32_dma_mmio_read(struct uc_struct *uc, uint64_t offset,
++                              unsigned size, void *user_data)
++{
++    UCDMAState *s = (UCDMAState *)user_data;
++    (void)uc; (void)size;
++
++    if (offset == STM32_DMA_ISR) return s->isr;
++    if (offset == STM32_DMA_IFCR) return 0; /* write-only */
++
++    if (offset >= STM32_DMA_CH_BASE) {
++        uint32_t ch_off = (uint32_t)(offset - STM32_DMA_CH_BASE);
++        uint32_t ch = ch_off / STM32_DMA_CH_STRIDE;
++        uint32_t reg = ch_off % STM32_DMA_CH_STRIDE;
++
++        if (ch >= s->num_channels) return 0;
++
++        UCDMAChannel *c = &s->channels[ch];
++        switch (reg) {
++        case 0x00: return c->ccr;
++        case 0x04: return c->cndtr;
++        case 0x08: return c->cpar;
++        case 0x0C: return c->cmar;
++        default:   return 0;
++        }
++    }
++
++    return 0;
++}
++
++/* MMIO write handler */
++void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
++                           unsigned size, uint64_t value, void *user_data)
++{
++    UCDMAState *s = (UCDMAState *)user_data;
++    uint32_t val32 = (uint32_t)value;
++    (void)uc; (void)size;
++
++    if (offset == STM32_DMA_ISR) return; /* read-only */
++
++    /* IFCR: write-1-to-clear ISR bits. NO reassertion. */
++    if (offset == STM32_DMA_IFCR) {
++        s->isr &= ~val32;
++        return;
++    }
++
++    if (offset >= STM32_DMA_CH_BASE) {
++        uint32_t ch_off = (uint32_t)(offset - STM32_DMA_CH_BASE);
++        uint32_t ch = ch_off / STM32_DMA_CH_STRIDE;
++        uint32_t reg = ch_off % STM32_DMA_CH_STRIDE;
++
++        if (ch >= s->num_channels) return;
++
++        UCDMAChannel *c = &s->channels[ch];
++        switch (reg) {
++        case 0x00: { /* CCR */
++            uint32_t old = c->ccr;
++            c->ccr = val32;
++            /* EN rising edge triggers transfer */
++            if (!(old & DMA_CCR_EN) && (val32 & DMA_CCR_EN)) {
++                dma_do_transfer(s, (int)ch);
++            }
++            break;
++        }
++        case 0x04: c->cndtr = val32; break;
++        case 0x08: c->cpar = val32; break;
++        case 0x0C: c->cmar = val32; break;
++        default: break;
++        }
++    }
++}
+diff --git a/qemu/hw/stm32/stm32_uart.c b/qemu/hw/stm32/stm32_uart.c
+new file mode 100644
+index 00000000..a34aea77
+--- /dev/null
++++ b/qemu/hw/stm32/stm32_uart.c
+@@ -0,0 +1,109 @@
++/*
++ * STM32F1 USART peripheral model — Unicorn fork
++ *
++ * Lightweight C-level MMIO model for STM32F103 USART/UART.
++ * Register layout follows RM0008 section 27.6.
++ * IDLE line detection uses STM32F1 v1 two-step clear (read SR then DR).
++ *
++ * UC-ADD: entirely new file for the Unicorn fork.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "hw/stm32_uart.h"
++#include "uc_priv.h"
++
++/* Ring buffer helpers */
++static inline void uart_rx_push(UCUARTState *s, uint8_t byte)
++{
++    if (s->rx_count >= STM32_UART_RX_FIFO_SIZE) return;
++    s->rx_fifo[s->rx_head] = byte;
++    s->rx_head = (s->rx_head + 1) % STM32_UART_RX_FIFO_SIZE;
++    s->rx_count++;
++}
++
++static inline uint8_t uart_rx_pop(UCUARTState *s)
++{
++    if (s->rx_count == 0) return 0;
++    uint8_t byte = s->rx_fifo[s->rx_tail];
++    s->rx_tail = (s->rx_tail + 1) % STM32_UART_RX_FIFO_SIZE;
++    s->rx_count--;
++    return byte;
++}
++
++/* MMIO read handler */
++uint64_t stm32_uart_mmio_read(struct uc_struct *uc, uint64_t offset,
++                               unsigned size, void *user_data)
++{
++    UCUARTState *s = (UCUARTState *)user_data;
++    (void)uc; (void)size;
++
++    switch (offset) {
++    case STM32_USART_SR: {
++        /* SR constructed dynamically */
++        uint32_t val = USART_SR_TXE | USART_SR_TC; /* always ready */
++        if (s->rx_count > 0)
++            val |= USART_SR_RXNE;
++        if (s->sr & USART_SR_IDLE)
++            val |= USART_SR_IDLE;
++        return val;
++    }
++
++    case STM32_USART_DR:
++        /* STM32F1 v1: reading DR after reading SR clears IDLE */
++        s->sr &= ~USART_SR_IDLE;
++        if (s->rx_count > 0)
++            return uart_rx_pop(s);
++        return 0;
++
++    case STM32_USART_BRR:  return s->brr;
++    case STM32_USART_CR1:  return s->cr1;
++    case STM32_USART_CR2:  return s->cr2;
++    case STM32_USART_CR3:  return s->cr3;
++    case STM32_USART_GTPR: return s->gtpr;
++    default: return 0;
++    }
++}
++
++/* MMIO write handler */
++void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
++                            unsigned size, uint64_t value, void *user_data)
++{
++    UCUARTState *s = (UCUARTState *)user_data;
++    (void)uc; (void)size;
++
++    switch (offset) {
++    case STM32_USART_SR:
++        s->sr &= (uint32_t)value; /* rc_w0 clearing */
++        break;
++    case STM32_USART_DR:
++        s->dr = (uint32_t)value & 0xFF;
++        break;
++    case STM32_USART_BRR:  s->brr  = (uint32_t)value; break;
++    case STM32_USART_CR1:  s->cr1  = (uint32_t)value; break;
++    case STM32_USART_CR2:  s->cr2  = (uint32_t)value; break;
++    case STM32_USART_CR3:  s->cr3  = (uint32_t)value; break;
++    case STM32_USART_GTPR: s->gtpr = (uint32_t)value; break;
++    default: break;
++    }
++}
++
++/* External API: push bytes into RX FIFO */
++void stm32_uart_push_rx(UCUARTState *s, const uint8_t *data, uint32_t len)
++{
++    for (uint32_t i = 0; i < len && s->rx_count < STM32_UART_RX_FIFO_SIZE; i++) {
++        uart_rx_push(s, data[i]);
++    }
++}
++
++/* External API: set IDLE flag and optionally pend IRQ */
++void stm32_uart_set_idle(UCUARTState *s)
++{
++    s->sr |= USART_SR_IDLE;
++
++    if (s->cr1 & USART_CR1_IDLEIE) {
++        if (s->uc && s->uc->nvic_set_pending_fn && s->uc->nvic_opaque) {
++            s->uc->nvic_set_pending_fn(s->uc->nvic_opaque,
++                                        (int)s->irq_exc, false);
++        }
++    }
++}
+diff --git a/qemu/include/hw/stm32_dma.h b/qemu/include/hw/stm32_dma.h
+new file mode 100644
+index 00000000..a73f3202
+--- /dev/null
++++ b/qemu/include/hw/stm32_dma.h
+@@ -0,0 +1,94 @@
++/*
++ * STM32 DMA controller model for Unicorn Engine.
++ *
++ * Supports DMA1 (7 channels) and DMA2 (5 channels) as found on
++ * STM32F1xx.  Register layout matches the reference manual (RM0008).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_STM32_DMA_H
++#define HW_STM32_DMA_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++/* Forward declaration — full definition in uc_priv.h */
++struct uc_struct;
++
++/* ---------- Register offsets (from DMA base) ---------- */
++#define STM32_DMA_ISR    0x00   /* Interrupt status register */
++#define STM32_DMA_IFCR   0x04   /* Interrupt flag clear register */
++
++/* Per-channel register block: base + 0x08 + 0x14 * (ch - 1) */
++#define STM32_DMA_CCR(ch)    (0x08 + 0x14 * ((ch) - 1))
++#define STM32_DMA_CNDTR(ch)  (0x0C + 0x14 * ((ch) - 1))
++#define STM32_DMA_CPAR(ch)   (0x10 + 0x14 * ((ch) - 1))
++#define STM32_DMA_CMAR(ch)   (0x14 + 0x14 * ((ch) - 1))
++
++/* CCR bits */
++#define DMA_CCR_EN       (1u << 0)
++#define DMA_CCR_TCIE     (1u << 1)
++#define DMA_CCR_HTIE     (1u << 2)
++#define DMA_CCR_TEIE     (1u << 3)
++#define DMA_CCR_DIR      (1u << 4)   /* 0 = periph->mem, 1 = mem->periph */
++#define DMA_CCR_CIRC     (1u << 5)
++#define DMA_CCR_PINC     (1u << 6)
++#define DMA_CCR_MINC     (1u << 7)
++#define DMA_CCR_PSIZE_MASK  (3u << 8)
++#define DMA_CCR_MSIZE_MASK  (3u << 10)
++#define DMA_CCR_PL_MASK     (3u << 12)
++#define DMA_CCR_MEM2MEM  (1u << 14)
++
++/* ISR flag bits per channel (shifted by 4*(ch-1)) */
++#define DMA_ISR_GIF   (1u << 0)
++#define DMA_ISR_TCIF  (1u << 1)
++#define DMA_ISR_HTIF  (1u << 2)
++#define DMA_ISR_TEIF  (1u << 3)
++
++/* Maximum channels per DMA controller */
++#define STM32_DMA_MAX_CHANNELS 7
++
++/* ---------- Per-channel state ---------- */
++typedef struct UCDMAChannel {
++    uint32_t ccr;       /* Channel configuration register */
++    uint32_t cndtr;     /* Number of data items to transfer */
++    uint32_t cpar;      /* Peripheral address */
++    uint32_t cmar;      /* Memory address */
++    uint32_t ndtr_reload; /* Original CNDTR value (for circular mode) */
++} UCDMAChannel;
++
++/* ---------- DMA controller state ---------- */
++typedef struct UCDMAState {
++    struct uc_struct *uc;
++    uint64_t base_addr;        /* MMIO base (0x40020000 for DMA1, 0x40020400 for DMA2) */
++    uint32_t num_channels;     /* 7 for DMA1, 5 for DMA2 */
++    uint32_t irq_base;         /* v7m exception number for channel 1 */
++    uint32_t irq_ch45_shared;  /* shared IRQ exception for channels 4+5 (DMA1) */
++    uint32_t isr;              /* Interrupt status register */
++    UCDMAChannel channels[STM32_DMA_MAX_CHANNELS];
++    bool active;
++} UCDMAState;
++
++/* ---------- MMIO callbacks (registered with uc_mmio_map) ---------- */
++uint64_t stm32_dma_mmio_read(struct uc_struct *uc, uint64_t offset,
++                              unsigned size, void *user_data);
++void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
++                           unsigned size, uint64_t value, void *user_data);
++
++/*
++ * Programmatic DMA transfer trigger.
++ *
++ * Called by peripheral models (e.g. UART RX complete) to initiate a
++ * DMA transfer on the specified channel.  Copies data between the
++ * peripheral address and memory address according to CCR settings,
++ * decrements CNDTR, and raises TC/HT interrupts as appropriate.
++ *
++ * @dma: DMA controller state
++ * @channel: 1-based channel number
++ * @bytes: number of bytes to transfer (0 = full CNDTR)
++ */
++void stm32_dma_trigger_transfer(UCDMAState *dma, uint32_t channel,
++                                 uint32_t bytes);
++
++#endif /* HW_STM32_DMA_H */
+diff --git a/qemu/include/hw/stm32_uart.h b/qemu/include/hw/stm32_uart.h
+new file mode 100644
+index 00000000..a00f1135
+--- /dev/null
++++ b/qemu/include/hw/stm32_uart.h
+@@ -0,0 +1,130 @@
++/*
++ * STM32 USART/UART model for Unicorn Engine.
++ *
++ * Implements the register interface of STM32F1xx USART (RM0008 ch27).
++ * Supports RX FIFO injection, IDLE line detection, and DMA request
++ * generation for integration with the STM32 DMA model.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_STM32_UART_H
++#define HW_STM32_UART_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++/* Forward declarations */
++struct uc_struct;
++struct UCDMAState;
++
++/* ---------- Register offsets ---------- */
++#define STM32_USART_SR    0x00
++#define STM32_USART_DR    0x04
++#define STM32_USART_BRR   0x08
++#define STM32_USART_CR1   0x0C
++#define STM32_USART_CR2   0x10
++#define STM32_USART_CR3   0x14
++#define STM32_USART_GTPR  0x18
++
++/* SR bits */
++#define USART_SR_PE    (1u << 0)
++#define USART_SR_FE    (1u << 1)
++#define USART_SR_NE    (1u << 2)
++#define USART_SR_ORE   (1u << 3)
++#define USART_SR_IDLE  (1u << 4)
++#define USART_SR_RXNE  (1u << 5)
++#define USART_SR_TC    (1u << 6)
++#define USART_SR_TXE   (1u << 7)
++#define USART_SR_LBD   (1u << 8)
++#define USART_SR_CTS   (1u << 9)
++
++/* CR1 bits */
++#define USART_CR1_SBK     (1u << 0)
++#define USART_CR1_RWU     (1u << 1)
++#define USART_CR1_RE      (1u << 2)
++#define USART_CR1_TE      (1u << 3)
++#define USART_CR1_IDLEIE  (1u << 4)
++#define USART_CR1_RXNEIE  (1u << 5)
++#define USART_CR1_TCIE    (1u << 6)
++#define USART_CR1_TXEIE   (1u << 7)
++#define USART_CR1_PEIE    (1u << 8)
++#define USART_CR1_PS      (1u << 9)
++#define USART_CR1_PCE     (1u << 10)
++#define USART_CR1_WAKE    (1u << 11)
++#define USART_CR1_M       (1u << 12)
++#define USART_CR1_UE      (1u << 13)
++
++/* CR3 bits */
++#define USART_CR3_EIE     (1u << 0)
++#define USART_CR3_IREN    (1u << 1)
++#define USART_CR3_IRLP    (1u << 2)
++#define USART_CR3_HDSEL   (1u << 3)
++#define USART_CR3_NACK    (1u << 4)
++#define USART_CR3_SCEN    (1u << 5)
++#define USART_CR3_DMAR    (1u << 6)
++#define USART_CR3_DMAT    (1u << 7)
++#define USART_CR3_RTSE    (1u << 8)
++#define USART_CR3_CTSE    (1u << 9)
++#define USART_CR3_CTSIE   (1u << 10)
++
++/* RX FIFO depth */
++#define STM32_UART_RX_FIFO_SIZE 256
++
++/* ---------- UART state ---------- */
++typedef struct UCUARTState {
++    struct uc_struct *uc;
++    uint64_t base_addr;        /* MMIO base address */
++    uint32_t irq_exc;          /* v7m exception number for this UART */
++
++    /* Registers */
++    uint32_t sr;               /* Status register */
++    uint32_t dr;               /* Data register (last received byte) */
++    uint32_t brr;              /* Baud rate register */
++    uint32_t cr1;              /* Control register 1 */
++    uint32_t cr2;              /* Control register 2 */
++    uint32_t cr3;              /* Control register 3 */
++    uint32_t gtpr;             /* Guard time and prescaler register */
++
++    /* RX FIFO */
++    uint8_t rx_fifo[STM32_UART_RX_FIFO_SIZE];
++    uint32_t rx_head;
++    uint32_t rx_tail;
++    uint32_t rx_count;
++
++    /* DMA linkage */
++    struct UCDMAState *dma;    /* Associated DMA controller (NULL if none) */
++    uint32_t dma_rx_channel;   /* DMA channel for RX (1-based, 0 = none) */
++
++    bool active;
++} UCUARTState;
++
++/* ---------- MMIO callbacks ---------- */
++uint64_t stm32_uart_mmio_read(struct uc_struct *uc, uint64_t offset,
++                               unsigned size, void *user_data);
++void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
++                            unsigned size, uint64_t value, void *user_data);
++
++/*
++ * Push bytes into the UART RX FIFO from outside the emulation.
++ *
++ * If DMA RX is enabled (CR3.DMAR), the data is transferred via the
++ * linked DMA channel instead of being buffered in the FIFO.
++ *
++ * @uart: UART state
++ * @data: pointer to bytes to push
++ * @len:  number of bytes
++ */
++void stm32_uart_push_rx(UCUARTState *uart, const uint8_t *data, uint32_t len);
++
++/*
++ * Set the IDLE flag in the UART status register.
++ *
++ * Simulates a line-idle condition after reception.  If CR1.IDLEIE is
++ * set, this also pends the UART IRQ via the NVIC.
++ *
++ * @uart: UART state
++ */
++void stm32_uart_set_idle(UCUARTState *uart);
++
++#endif /* HW_STM32_UART_H */

@@ -1,0 +1,62 @@
+From 09293ea973fa5803a80befcf30a34ec3f1c931b2 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Thu, 16 Apr 2026 20:14:02 +0200
+Subject: [PATCH 27/45] Fix ARM IT-block condexec leak via restore_state_to_opc
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Embassy-stm32 0.6.0 firmware running on UART5 stalled because the
+TX-path SR-poll TB at 0x080119E8 was being translated with stale
+condexec_bits inherited from a prior MMIO hook-sync, causing the
+translator to emit arm_skip_unless(MI) around the SR load and the
+lsls that feeds the bmi.n at 0x080119EC.  At runtime the predicate
+was false, the load+shift were skipped, bmi never branched to the
+TX body, and CR1.TXEIE was never set.
+
+Root cause: restore_state_to_opc on A32 wrote env->condexec_bits =
+data[1] (the mid-IT-block state at the faulting insn's PC).  cputlb
+calls cpu_restore_state(..., false) for every Python-MMIO hook to
+sync PC for the callback; the executing TB then continued inline,
+but its tail gen_set_condexec only emits a store when the IT mask is
+still active at TB end — so when the IT block had been fully
+consumed before TB exit, the leaked 0x44 survived and poisoned
+tb_flags.CONDEXEC for the next TB's translation.
+
+Match A64 behaviour: zero env->condexec_bits in the A32 branch.  The
+executing TB has IT predication baked into the JIT stream, M-profile
+(our only A32 target) zeros IT on exception entry, and re-translation
+paths only arrive after the predicated insn already fired its side
+effect, so unconditional re-execution is correct.
+
+All unicorn-fork tests pass.  Live emu against unpatched embassy
+firmware: 20 UART5 DR writes per LCD ping cycle (was 0).
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/target/arm/translate.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index a6b95532..472d0bec 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -11825,7 +11825,17 @@ void restore_state_to_opc(CPUARMState *env, TranslationBlock *tb,
+         env->exception.syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
+     } else {
+         env->regs[15] = data[0];
+-        env->condexec_bits = data[1];
++        /* Match A64 behaviour: do NOT persist the mid-IT-block condexec state
++         * (data[1]) into env->condexec_bits.  The currently-executing TB has
++         * IT predication baked into the JIT stream, and gen_set_condexec only
++         * writes env->condexec_bits when the TB ends with an active IT mask —
++         * a leaked mid-IT-block value here survives past TB end and poisons
++         * the next TB's tb_flags.CONDEXEC, causing spurious arm_skip_unless
++         * predication on insns that aren't in any IT block.  M-profile (our
++         * only A32 target) zeros IT on exception entry; cpu_io_recompile-style
++         * re-translation only arrives here because the predicated insn fired,
++         * so unconditional re-execution is correct. */
++        env->condexec_bits = 0;
+         env->exception.syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
+     }
+ }

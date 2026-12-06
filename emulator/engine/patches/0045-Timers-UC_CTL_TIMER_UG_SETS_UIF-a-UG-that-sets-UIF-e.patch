@@ -1,0 +1,137 @@
+From 7832bc9e2a471b364e4d0f730ac01434de7b6935 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:26:03 +0100
+Subject: [PATCH 45/45] Timers: UC_CTL_TIMER_UG_SETS_UIF, a UG that sets UIF
+ even with CR1.URS (the clone MCU)
+
+The Seplos board's clone MCU sets UIF on a UG with URS set, where an STM32
+sets none (RM0008): on the real pack embassy's time driver started 65 536
+ticks ahead. Off by default; the ARM unit tests pass (test_ctl fails as
+before: it needs the other architectures, this build is ARM only).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bindings/python/unicorn/unicorn_const.py       |  1 +
+ bindings/python/unicorn/unicorn_py3/unicorn.py |  5 +++++
+ include/uc_priv.h                              | 11 +++++++----
+ include/unicorn/unicorn.h                      |  7 +++++++
+ uc.c                                           | 13 ++++++++++++-
+ 5 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index 90d90515..3c410fb9 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -164,6 +164,7 @@ UC_CTL_UC_ICOUNT = 30
+ UC_CTL_WAKE_DEADLINE = 31
+ UC_CTL_NVIC_SET_LEVEL = 32
+ UC_CTL_NVIC_CPUID = 33
++UC_CTL_TIMER_UG_SETS_UIF = 34
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 3a9e718f..86c1efd4 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1543,6 +1543,11 @@ class Uc(RegStateManager):
+         a genuine STM32F105 reads 0x412FC231 (Cortex-M3 r2p1)."""
+         self.__ctl_w(uc.UC_CTL_NVIC_CPUID, (ctypes.c_uint32, cpuid))
+ 
++    def ctl_set_timer_ug_sets_uif(self, on: bool) -> None:
++        """UC-ADD: the timers' UG sets UIF even with CR1.URS set, as the
++        Seplos board's clone MCU does (an STM32 does not).  Off by default."""
++        self.__ctl_w(uc.UC_CTL_TIMER_UG_SETS_UIF, (ctypes.c_uint32, int(bool(on))))
++
+     def ctl_nvic_cpuid(self) -> int:
+         """UC-ADD: the value the CPUID register reads."""
+         v = ctypes.c_uint32(0)
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 580e47cd..1dd5c9db 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -329,6 +329,7 @@ typedef struct TCGContext TCGContext;
+ struct uc_struct {
+     uc_arch arch;
+     uc_mode mode;
++    bool timer_ug_sets_uif; // UC-ADD: UC_CTL_TIMER_UG_SETS_UIF (clone MCU)
+     uc_err errnum; // qemu/cpu-exec.c
+     AddressSpace address_space_memory;
+     AddressSpace address_space_io;
+@@ -823,13 +824,15 @@ static inline void uc_timer_process_sr(UCTimer *t)
+ 
+ // UC-ADD: an EGR value takes effect, with `cr1` the CR1 of the moment it
+ // was written: UG re-initialises the counter and the prescaler counter,
+-// loads the PSC and ARR preloads and sets UIF unless CR1.URS; CCxG sets
++// loads the PSC and ARR preloads and sets UIF unless CR1.URS (or always,
++// with `ug_sets_uif`: the clone MCU, UC_CTL_TIMER_UG_SETS_UIF); CCxG sets
+ // CCxIF, TG sets TIF.  The caller updates the interrupt line.
+-static inline void uc_timer_egr(UCTimer *t, uint32_t egr, uint32_t cr1)
++static inline void uc_timer_egr(UCTimer *t, uint32_t egr, uint32_t cr1,
++                                bool ug_sets_uif)
+ {
+     volatile uint32_t *r = t->regs;
+     uint32_t flags = egr & UC_TIMER_IRQ_FLAGS;
+-    if ((egr & 1) && (cr1 & UC_TIMER_CR1_URS)) {
++    if ((egr & 1) && (cr1 & UC_TIMER_CR1_URS) && !ug_sets_uif) {
+         flags &= ~1u;  /* UG with URS: no UIF */
+     }
+     r[UC_TIMER_SR / 4] |= flags;
+@@ -858,7 +861,7 @@ static inline void uc_timer_process_sr_egr(struct uc_struct *uc, UCTimer *t)
+             t->egr_done = false;
+         } else {
+             /* a host write (uc_mem_write): applied now */
+-            uc_timer_egr(t, egr, r[UC_TIMER_CR1 / 4]);
++            uc_timer_egr(t, egr, r[UC_TIMER_CR1 / 4], uc->timer_ug_sets_uif);
+         }
+     }
+     uc_timer_set_level(uc, t, t->last_sr, r[UC_TIMER_DIER / 4]);
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index d4541de1..7c011e61 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -728,6 +728,13 @@ typedef enum uc_control_type {
+     // Write: @args = (uint32_t cpuid)
+     // Read: @args = (uint32_t *cpuid)
+     UC_CTL_NVIC_CPUID,
++    // UC-ADD: the timers' UG sets UIF even with CR1.URS set, as the Seplos
++    // board's clone MCU does (an STM32 sets no UIF then: RM0008).  Off by
++    // default.  Seen on the real pack 2026-12-02: embassy's time driver,
++    // which sets URS around its start-up UG, ran 65 536 ticks ahead.
++    // Write: @args = (uint32_t on)
++    // Read: @args = (uint32_t *on)
++    UC_CTL_TIMER_UG_SETS_UIF,
+ } uc_control_type;
+ 
+ /*
+diff --git a/uc.c b/uc.c
+index d7823a43..75965e12 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2756,7 +2756,8 @@ static void uc_timer_reg_write(uc_engine *uc, uc_mem_type type,
+         break;
+     case UC_TIMER_EGR:
+         if (v & 0xFF) {
+-            uc_timer_egr(t, v & 0xFF, r[UC_TIMER_CR1 / 4]);
++            uc_timer_egr(t, v & 0xFF, r[UC_TIMER_CR1 / 4],
++                         uc->timer_ug_sets_uif);
+             t->egr_done = true;  /* EGR keeps it until the next catch-up */
+             uc_timer_set_level(uc, t, t->last_sr, r[UC_TIMER_DIER / 4]);
+         }
+@@ -3278,6 +3279,16 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         restore_jit_state(uc);
+         break;
+ 
++    case UC_CTL_TIMER_UG_SETS_UIF:
++        /* UC-ADD: the clone MCU's UG sets UIF even with CR1.URS. */
++        if (rw == UC_CTL_IO_WRITE) {
++            uc->timer_ug_sets_uif = va_arg(args, uint32_t) != 0;
++        } else {
++            *va_arg(args, uint32_t *) = uc->timer_ug_sets_uif ? 1 : 0;
++        }
++        err = UC_ERR_OK;
++        break;
++
+     case UC_CTL_NVIC_SET_LEVEL:
+         /* UC-ADD: a host peripheral model's level-sensitive IRQ line
+          * (armv7m_nvic_set_irq_level), as the engine's own models use. */

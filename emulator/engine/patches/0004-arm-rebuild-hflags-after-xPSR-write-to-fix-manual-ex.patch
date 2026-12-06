@@ -1,0 +1,48 @@
+From 2ecf7dc757e114ab3ec660c268dbbca22509615b Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Mar 2026 10:47:54 +0200
+Subject: [PATCH 04/45] arm: rebuild hflags after xPSR write to fix manual
+ exception entry
+
+Writing UC_ARM_REG_XPSR via uc_reg_write sets env->v7m.exception
+(handler mode) but did not call arm_rebuild_hflags. This caused
+the JIT's TB translation to use stale hflags where v7m_handler_mode
+was false, so gen_bx_excret did not generate the EXC_RETURN check
+for BX LR instructions. The ISR's BX LR would then prefetch-abort
+instead of triggering EXCP_EXCEPTION_EXIT.
+
+Fix: call arm_rebuild_hflags(env) after all v7m xPSR register
+writes (XPSR, XPSR_NZCVQ, XPSR_G, XPSR_NZCVQG).
+
+This enables manual exception frame push (from Python/external code)
+to work correctly with Unicorn's native do_v7m_exception_exit,
+matching the behavior of native exception entry via
+ctl_request_v7m_exception.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/target/arm/unicorn_arm.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/qemu/target/arm/unicorn_arm.c b/qemu/target/arm/unicorn_arm.c
+index 31d94472..def7ea89 100644
+--- a/qemu/target/arm/unicorn_arm.c
++++ b/qemu/target/arm/unicorn_arm.c
+@@ -546,14 +546,17 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+         case UC_ARM_REG_XPSR_NZCVQ:
+             CHECK_REG_TYPE(uint32_t);
+             v7m_msr_xpsr(env, 0b1000, 3, *(uint32_t *)value);
++            arm_rebuild_hflags(env);
+             break;
+         case UC_ARM_REG_XPSR_G:
+             CHECK_REG_TYPE(uint32_t);
+             v7m_msr_xpsr(env, 0b0100, 3, *(uint32_t *)value);
++            arm_rebuild_hflags(env);
+             break;
+         case UC_ARM_REG_XPSR_NZCVQG:
+             CHECK_REG_TYPE(uint32_t);
+             v7m_msr_xpsr(env, 0b1100, 3, *(uint32_t *)value);
++            arm_rebuild_hflags(env);
+             break;
+         case UC_ARM_REG_CP_REG:
+             CHECK_REG_TYPE(uc_arm_cp_reg);

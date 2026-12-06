@@ -1,0 +1,735 @@
+From 666cfc421c6df365cb98e7ddf21864853348c0af Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:46:47 +0100
+Subject: [PATCH 40/45] Hardware timers: TIM2 and TIM3 on the engine clock,
+ like TIM4
+
+Bit-identical while only TIM4 is set up (as seplos_emu does today).
+Timeline-changing for C V1.43l once the emulator hands TIM2/TIM3 over:
+C's 1 ms TIM2 tick becomes 1 ms.
+
+seplos_emu models TIM2/TIM3 in Python and fires TIM2 at the end of a
+10000-instruction batch: C's 1 ms tick (PSC 47, ARR 999, IRQ 28) came
+out at 3 batches, 1.25 ms, and its CAN slots at 62.5 ms instead of 50.
+
+- UC_CTL_TIMER_SETUP may be called once per timer, up to
+  UC_MAX_HW_TIMERS (4); a base set up twice is UC_ERR_ARG. Every timer
+  runs on the emulated clock (tick_scale), catches up at every TB start
+  (uc_clock_sync), and a sleeping WFE/WFI fast-forwards to the earliest
+  event of all of them. wfe_count moves to uc.
+- STM32 general-purpose timer details the TIM4 model lacked: PSC is
+  preloaded (UG or an update event loads it; the rest of an advance
+  counts with the new one), ARR with CR1.ARPE, UDIS, URS (UG without
+  UIF), OPM (the update clears CEN), and a counter above ARR runs on to
+  0xFFFF. Up-counting only; EGR is still processed at the first catch-up
+  after CEN, as before.
+- What uses them: C V1.43l TIM2 (its 1 ms tick; the ISR clears UIF with
+  SR = ~UIF) and TIM4 (a rarely used path); its TIM1 vectors are fault
+  traps and TIM3 is unused. The bootloader uses none (SysTick only).
+  OpenSeplos uses TIM4 only.
+
+Measured (seplos_emu 4d689dc, bootloader; C 45000 and Rust 20000
+batches; runs twice, identical):
+
+- TIM4 only (no handover): C V1.43l, frozen Rust and 82b7d4f, SMA and
+  Pylon: CAN frames (batch, ID, data, firmware clock, PC, engine clock),
+  RAM and registers identical to the previous commit.
+- TIM2/TIM3 handed over (a harness patch: the Python models out of the
+  peripheral lookup, ctl_timer_setup for both): C's TIM2 interrupt every
+  48000 cycles = 1.000 ms (was 60000 = 1.250 ms); CAN slots 50.0 ms
+  (were 62.5), 0x351 every 1000 ms (was 1251; Pylon 1244 -> 1000); 222
+  instead of 160 SMA frames in 45000 batches, the same IDs and data in
+  the same order; first frame at batch 12204 instead of 15235. Rust:
+  frames, RAM and registers identical with and without the handover.
+
+Tests: new test_arm_tim23_period_and_uif (TIM2 at C's settings and TIM3
+together: periods, UIF cleared by SR = ~UIF) and
+test_arm_tim23_psc_arr_changes (PSC preloaded, ARR at once and with
+ARPE, ARR below CNT, one-pulse mode). The two PSC=71 tests now generate
+UG after setting PSC, as firmware does. All ARM tests pass; all-target
+Release fails only test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../python/unicorn/unicorn_py3/unicorn.py     |   4 +
+ include/uc_priv.h                             | 190 +++++++++++-----
+ include/unicorn/unicorn.h                     |   4 +
+ qemu/target/arm/op_helper.c                   |  12 +-
+ tests/unit/test_arm.c                         | 208 ++++++++++++++++++
+ uc.c                                          |  26 ++-
+ 6 files changed, 374 insertions(+), 70 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 09f6c75d..f2c130ab 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1587,6 +1587,10 @@ class Uc(RegStateManager):
+         counter advances proportionally to instructions executed (scaled by
+         tick_scale) and fires the specified v7m exception when SR & DIER match.
+ 
++        Up to 4 timers, one call each (STM32F1: TIM2 0x40000000 exc 44,
++        TIM3 0x40000400 exc 45, TIM4 0x40000800 exc 46); they all run on
++        the emulated clock and wake a sleeping WFE/WFI.
++
+         Args:
+             base_addr: Timer register base (e.g. 0x40000800 for TIM4).
+                        Must be in a uc.mem_map'd RAM region.
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index bcba5604..28f256a5 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -273,6 +273,11 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+ // Hardware timer peripheral (STM32 TIMx layout)
+ // Register offsets match STM32 general-purpose timer
+ #define UC_TIMER_CR1   0x00
++#define UC_TIMER_CR1_CEN   0x01
++#define UC_TIMER_CR1_UDIS  0x02  /* no update event */
++#define UC_TIMER_CR1_URS   0x04  /* UG sets no UIF */
++#define UC_TIMER_CR1_OPM   0x08  /* one-pulse: the update event stops it */
++#define UC_TIMER_CR1_ARPE  0x80  /* ARR preloaded */
+ #define UC_TIMER_DIER  0x0C
+ #define UC_TIMER_SR    0x10
+ #define UC_TIMER_EGR   0x14
+@@ -302,10 +307,16 @@ typedef struct UCTimer {
+     uint64_t base_addr;       // Timer base address (e.g. 0x40000800)
+     uint32_t tick_scale;      // Timer ticks per instruction (CPI approximation)
+     uint32_t last_sr;         // Shadow of SR for rc_w0 emulation
+-    uint32_t wfe_count;       // Consecutive WFE fast-forwards (yield after N)
++    uint32_t psc_act;         // UC-ADD: the prescaler in force (PSC is
++                              // preloaded: loaded by an update event)
++    uint32_t arr_act;         // UC-ADD: ARR in force when CR1.ARPE
+     bool active;              // Timer is configured and RAM pointer resolved
+ } UCTimer;
+ 
++// UC-ADD: the general-purpose timers the engine runs (TIM2, TIM3, TIM4):
++// one UC_CTL_TIMER_SETUP each.
++#define UC_MAX_HW_TIMERS 4
++
+ typedef struct TargetPageBits TargetPageBits;
+ typedef struct TCGContext TCGContext;
+ 
+@@ -385,9 +396,12 @@ struct uc_struct {
+     void (*nvic_systick_tick_fn)(void *nvic);
+     void *nvic_opaque;   /* cached env->nvic; NULL if non-M CPU */
+ 
+-    /* Hardware timer peripheral — driven by instruction count, fires
+-     * v7m exceptions when compare/overflow events match DIER. */
+-    UCTimer hw_timer;
++    /* Hardware timer peripherals — driven by the emulated clock, fire
++     * v7m exceptions when compare/overflow events match DIER.  UC-ADD:
++     * several (TIM2, TIM3, TIM4), in UC_CTL_TIMER_SETUP order. */
++    UCTimer hw_timers[UC_MAX_HW_TIMERS];
++    uint32_t hw_timer_count;
++    uint32_t wfe_count;       /* consecutive WFE fast-forwards (yield after N) */
+ 
+     /* UC-ADD: STM32 DMA controllers (configured via UC_CTL_DMA_SETUP) */
+     struct UCDMAState *dma_periphs[2];  /* dma_periphs[0]=DMA1, [1]=DMA2 */
+@@ -691,6 +705,22 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
+ #define UC_TRACE_END(loc, fmt, ...)
+ #endif
+ 
++// UC-ADD: the auto-reload value in force: ARR's preload with CR1.ARPE,
++// else ARR itself.
++static inline uint32_t uc_timer_arr(UCTimer *t)
++{
++    volatile uint32_t *r = t->regs;
++    return (r[UC_TIMER_CR1 / 4] & UC_TIMER_CR1_ARPE) ? t->arr_act
++                                                     : r[UC_TIMER_ARR / 4];
++}
++
++// UC-ADD: an update event (overflow, or UG) loads the preloaded PSC and ARR.
++static inline void uc_timer_load_preload(UCTimer *t)
++{
++    t->psc_act = t->regs[UC_TIMER_PSC / 4] & 0xFFFF;
++    t->arr_act = t->regs[UC_TIMER_ARR / 4] & 0xFFFF;
++}
++
+ // Compute the minimum number of timer ticks until the next enabled
+ // event (CCR match or ARR overflow).  Used by cpu_handle_halt to
+ // fast-forward the timer when the CPU is waiting at WFE/WFI.
+@@ -698,10 +728,11 @@ static inline uint32_t uc_timer_ticks_to_event(UCTimer *t)
+ {
+     volatile uint32_t *r = t->regs;
+     uint32_t cnt = r[UC_TIMER_CNT / 4];
+-    uint32_t arr = r[UC_TIMER_ARR / 4];
++    uint32_t arr = uc_timer_arr(t);
+     if (arr == 0) return 0;
+     uint32_t dier = r[UC_TIMER_DIER / 4];
+-    uint32_t best = arr + 1 - cnt;  // ticks to overflow (UIF)
++    // ticks to overflow (UIF); a counter above ARR runs on to 0xFFFF
++    uint32_t best = cnt <= arr ? arr + 1 - cnt : 0x10000 - cnt;
+ 
+     for (int i = 0; i < 4; i++) {
+         if (!(dier & (1u << (i + 1)))) continue;
+@@ -713,23 +744,20 @@ static inline uint32_t uc_timer_ticks_to_event(UCTimer *t)
+     return best;
+ }
+ 
+-// Compute instructions until the next timer event.  Used to cap the
+-// icount budget so the TB chain breaks at the timer deadline.
+-static inline uint32_t uc_timer_insns_to_event(struct uc_struct *uc)
++// UC-ADD: the timer exists and its counter is enabled (CR1.CEN).
++static inline bool uc_timer_running(UCTimer *t)
+ {
+-    UCTimer *t = &uc->hw_timer;
+-    if (!t->active) return 0;
+-    volatile uint32_t *r = t->regs;
+-    if (!(r[UC_TIMER_CR1 / 4] & 1)) return 0;
+-
+-    uint32_t ticks = uc_timer_ticks_to_event(t);
+-    if (ticks == 0) return 0;
++    return t->active && (t->regs[UC_TIMER_CR1 / 4] & 1);
++}
+ 
+-    uint32_t psc = r[UC_TIMER_PSC / 4] + 1;
+-    uint32_t scale = t->tick_scale;
+-    if (scale == 0) scale = 1;
+-    uint32_t insns = (uint32_t)(((uint64_t)ticks * psc + scale - 1) / scale);
+-    return insns > 0 ? insns : 1;
++static inline bool uc_any_timer_running(struct uc_struct *uc)
++{
++    for (uint32_t i = 0; i < uc->hw_timer_count; i++) {
++        if (uc_timer_running(&uc->hw_timers[i])) {
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ // Process firmware writes to SR (rc_w0) and EGR without advancing CNT.
+@@ -750,35 +778,50 @@ static inline void uc_timer_process_sr_egr(UCTimer *t)
+     }
+     uint32_t egr = r[UC_TIMER_EGR / 4];
+     if (egr) {
++        uint32_t flags = egr & 0x1F;
++        if ((egr & 1) && (r[UC_TIMER_CR1 / 4] & UC_TIMER_CR1_URS)) {
++            flags &= ~1u;  /* UG with URS: no UIF */
++        }
+         r[UC_TIMER_EGR / 4] = 0;
+-        r[UC_TIMER_SR / 4] |= (egr & 0x1F);
++        r[UC_TIMER_SR / 4] |= flags;
+         t->last_sr = r[UC_TIMER_SR / 4];
+         UC_TIMER_LOG("EGR=0x%X -> SR=0x%X", egr, t->last_sr);
+-        if (egr & 1) { r[UC_TIMER_CNT / 4] = 0; t->psc_accum = 0; }
++        if (egr & 1) {
++            r[UC_TIMER_CNT / 4] = 0;
++            t->psc_accum = 0;
++            uc_timer_load_preload(t);
++        }
+     }
+ }
+ 
+ // Advance CNT by exactly `ticks`, set SR flags, pend IRQ.
+ // Caller ensures ticks <= ticks_to_next_event (no multi-wrap).
+-static inline void uc_timer_step(struct uc_struct *uc, uint32_t ticks)
++static inline void uc_timer_step(struct uc_struct *uc, UCTimer *t,
++                                 uint32_t ticks)
+ {
+-    UCTimer *t = &uc->hw_timer;
+     volatile uint32_t *r = t->regs;
+-    uint32_t arr = r[UC_TIMER_ARR / 4];
++    uint32_t arr = uc_timer_arr(t);
+     if (arr == 0 || ticks == 0) return;
+-    uint32_t arr1 = arr + 1;
++    uint32_t cr1 = r[UC_TIMER_CR1 / 4];
+     uint32_t old_cnt = r[UC_TIMER_CNT / 4];
++    /* the counter wraps after ARR, or after 0xFFFF when it is above ARR */
++    uint32_t top = old_cnt <= arr ? arr : 0xFFFF;
+     uint32_t new_cnt = old_cnt + ticks;
+     uint32_t sr_new = 0;
+-
+-    if (new_cnt > arr) {
+-        new_cnt -= arr1;
+-        sr_new |= 1;  // UIF
++    bool wrapped = new_cnt > top;
++    bool uev = false;
++
++    if (wrapped) {
++        new_cnt -= top + 1;
++        uev = !(cr1 & UC_TIMER_CR1_UDIS);
++        if (uev) {
++            sr_new |= 1;  // UIF
++        }
+     }
+     for (int i = 0; i < 4; i++) {
+         uint32_t ccr = r[(UC_TIMER_CCR1 + i * 4) / 4];
+         if (ccr > arr) continue;
+-        if (sr_new & 1) {
++        if (wrapped) {
+             if (ccr > old_cnt || ccr <= new_cnt)
+                 sr_new |= (1u << (i + 1));
+         } else {
+@@ -790,6 +833,12 @@ static inline void uc_timer_step(struct uc_struct *uc, uint32_t ticks)
+     r[UC_TIMER_CNT / 4] = new_cnt;
+     r[UC_TIMER_SR / 4] |= sr_new;
+     t->last_sr = r[UC_TIMER_SR / 4];
++    if (uev) {
++        uc_timer_load_preload(t);
++        if (cr1 & UC_TIMER_CR1_OPM) {
++            r[UC_TIMER_CR1 / 4] = cr1 & ~UC_TIMER_CR1_CEN;  /* one pulse */
++        }
++    }
+ 
+     if (sr_new) {
+         uint32_t dier = r[UC_TIMER_DIER / 4];
+@@ -815,9 +864,9 @@ static inline void uc_timer_step(struct uc_struct *uc, uint32_t ticks)
+ // own interrupt.  Without this, a large advance that spans multiple
+ // wraps would set UIF only once, causing Embassy's period counter
+ // to desync from the actual elapsed time.
+-static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
++static inline void uc_timer_advance(struct uc_struct *uc, UCTimer *t,
++                                    uint32_t insns)
+ {
+-    UCTimer *t = &uc->hw_timer;
+     if (!t->active) return;
+     volatile uint32_t *r = t->regs;
+     if (!(r[UC_TIMER_CR1 / 4] & 1)) return;
+@@ -825,13 +874,13 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+     uc_timer_process_sr_egr(t);
+ 
+     // Convert instructions to timer ticks
+-    uint32_t psc = r[UC_TIMER_PSC / 4] + 1;
++    uint32_t psc = t->psc_act + 1;
+     t->psc_accum += (uint64_t)insns * t->tick_scale;
+     uint32_t ticks_remaining = (uint32_t)(t->psc_accum / psc);
+     t->psc_accum %= psc;
+     if (ticks_remaining == 0) return;
+ 
+-    uint32_t arr = r[UC_TIMER_ARR / 4];
++    uint32_t arr = uc_timer_arr(t);
+     if (arr == 0) return;
+ 
+     // Advance in steps: each step goes to the next event.
+@@ -840,10 +889,24 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+     while (ticks_remaining > 0 && max_iter-- > 0) {
+         uc_timer_process_sr_egr(t);  // ISR may have cleared flags
+         uint32_t to_event = uc_timer_ticks_to_event(t);
+-        if (to_event == 0) to_event = arr + 1;  // safety
++        if (to_event == 0) to_event = uc_timer_arr(t) + 1;  // safety
+         uint32_t step = (ticks_remaining < to_event) ? ticks_remaining : to_event;
+-        uc_timer_step(uc, step);
++        uc_timer_step(uc, t, step);
+         ticks_remaining -= step;
++        if (!(r[UC_TIMER_CR1 / 4] & UC_TIMER_CR1_CEN)) {
++            break;  /* one-pulse mode stopped it */
++        }
++        if (t->psc_act + 1 != psc) {
++            /* UC-ADD: the update event loaded a new prescaler: the rest
++             * of this advance counts with it. */
++            uint64_t cyc = (uint64_t)ticks_remaining * psc + t->psc_accum;
++            psc = t->psc_act + 1;
++            ticks_remaining = (uint32_t)(cyc / psc);
++            t->psc_accum = cyc % psc;
++        }
++        if (uc_timer_arr(t) == 0) {
++            break;
++        }
+     }
+ }
+ 
+@@ -856,34 +919,51 @@ static inline void uc_clock_sync(struct uc_struct *uc)
+ {
+     uint64_t d = uc->vclock - uc->vclock_synced;
+     uc->vclock_synced = uc->vclock;
+-    if (uc->hw_timer.active) {
+-        while (d > UINT32_MAX) {
+-            uc_timer_advance(uc, UINT32_MAX);
+-            d -= UINT32_MAX;
++    for (uint32_t i = 0; i < uc->hw_timer_count; i++) {
++        UCTimer *t = &uc->hw_timers[i];
++        uint64_t dt = d;
++        if (!t->active) {
++            continue;
++        }
++        while (dt > UINT32_MAX) {
++            uc_timer_advance(uc, t, UINT32_MAX);
++            dt -= UINT32_MAX;
+         }
+-        uc_timer_advance(uc, (uint32_t)d);
++        uc_timer_advance(uc, t, (uint32_t)dt);
+     }
+     if (uc->nvic_opaque && uc->nvic_systick_tick_fn) {
+         uc->nvic_systick_tick_fn(uc->nvic_opaque);
+     }
+ }
+ 
+-// UC-ADD: WFE/WFI with the hardware timer running: the CPU idles until
+-// the timer's next event.  The clocks first catch up with the
++// UC-ADD: WFE/WFI that sleeps: the CPU idles until the earliest event of
++// the running hardware timers.  The clocks first catch up with the
+ // instructions executed (this TB included: WFE/WFI ends it), then the
+-// emulated clock skips the idle instructions up to the event, for the
+-// timer and SysTick alike.
++// emulated clock skips the idle instructions, for the timers and SysTick
++// alike.
+ static inline void uc_wfx_fast_forward(struct uc_struct *uc)
+ {
++    uint64_t equiv = UINT64_MAX;  /* instructions to the earliest event */
++
+     uc_clock_sync(uc);
+-    uc_timer_advance(uc, 0);  /* process pending rc_w0 / EGR */
+-    uint32_t ticks = uc_timer_ticks_to_event(&uc->hw_timer);
+-    if (ticks > 0) {
+-        uint32_t psc = uc->hw_timer.regs[UC_TIMER_PSC / 4] + 1;
+-        uint32_t scale = uc->hw_timer.tick_scale;
+-        if (scale == 0) scale = 1;
+-        uint32_t equiv = (uint32_t)(((uint64_t)ticks * psc + scale - 1) / scale);
+-        if (equiv == 0) equiv = 1;
++    for (uint32_t i = 0; i < uc->hw_timer_count; i++) {
++        UCTimer *t = &uc->hw_timers[i];
++        if (!uc_timer_running(t)) {
++            continue;
++        }
++        uc_timer_advance(uc, t, 0);  /* process pending rc_w0 / EGR */
++        uint32_t ticks = uc_timer_ticks_to_event(t);
++        if (ticks > 0) {
++            uint32_t psc = t->psc_act + 1;
++            uint32_t scale = t->tick_scale;
++            if (scale == 0) scale = 1;
++            uint64_t e = ((uint64_t)ticks * psc + scale - 1) / scale;
++            if (e == 0) e = 1;
++            if (e < equiv) equiv = e;
++        }
++    }
++
++    if (equiv != UINT64_MAX) {
+         uc->vclock += equiv;
+         uc_clock_sync(uc);
+     }
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 6c26b347..cde388af 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -633,6 +633,10 @@ typedef enum uc_control_type {
+     // Write: @args = (uint64_t base_addr, uint32_t exception_number,
+     //                 uint32_t tick_scale)
+     // tick_scale: timer ticks per instruction (e.g. 2 for CPI≈2)
++    // Up to 4 timers (e.g. TIM2, TIM3, TIM4), one call each; a base set up
++    // twice is UC_ERR_ARG.  They all run on the emulated clock, catch up at
++    // every TB start and in WFE/WFI, and a sleeping WFE/WFI wakes at the
++    // earliest event of any of them.
+     UC_CTL_TIMER_SETUP,
+     // Slot 18: RESERVED / VACANT.  Previously UC_CTL_TIMER_IRQ_INHIBIT,
+     // which is now obsolete because the NVIC handles nesting and
+diff --git a/qemu/target/arm/op_helper.c b/qemu/target/arm/op_helper.c
+index bb92dad7..b30576d9 100644
+--- a/qemu/target/arm/op_helper.c
++++ b/qemu/target/arm/op_helper.c
+@@ -297,8 +297,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+      * If the advance fires an interrupt, cpu_has_work will be true
+      * and we return immediately instead of halting. */
+     struct uc_struct *uc = cs->uc;
+-    if (uc && uc->hw_timer.active &&
+-        (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
++    if (uc && uc_any_timer_running(uc)) {
+         uc_wfx_fast_forward(uc);
+         if (cpu_has_work(cs)) {
+             /* Break chain so ISR dispatches. */
+@@ -360,19 +359,18 @@ void HELPER(wfe)(CPUARMState *env)
+          * ends here and a pending exception is taken next. */
+         return;
+     }
+-    if (uc && uc->hw_timer.active &&
+-        (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
++    if (uc && uc_any_timer_running(uc)) {
+         uc_wfx_fast_forward(uc);
+         if (cpu_has_work(cs)) {
+             /* Break the TB chain so cpu_handle_interrupt dispatches
+              * the pended ISR.  Without this, goto_tb loops (WFE; B)
+              * chain forever without checking interrupt_request. */
+             cs->icount_decr_ptr->u16.high = -1;
+-            uc->hw_timer.wfe_count++;
+-            if (uc->hw_timer.wfe_count < 16) {
++            uc->wfe_count++;
++            if (uc->wfe_count < 16) {
+                 return;
+             }
+-            uc->hw_timer.wfe_count = 0;
++            uc->wfe_count = 0;
+         }
+     }
+     HELPER(yield)(env);
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index d9968429..19415946 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -2018,6 +2018,8 @@ static void test_arm_hw_timer_psc71(void)
+               (uint64_t)0x40000800, (uint32_t)2, (uint32_t)2));
+     uint32_t val;
+     val = 71;      OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=71
++    /* PSC is preloaded: an update event (UG, as firmware does) loads it. */
++    val = 1;       OK(uc_mem_write(uc, 0x40000814, &val, 4));  // EGR=UG
+     val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
+     val = 0x8000;  OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1
+     val = 100;     OK(uc_mem_write(uc, 0x40000838, &val, 4));  // CCR2
+@@ -2385,6 +2387,8 @@ static void test_arm_hw_timer_wfe_psc71(void)
+ 
+     uint32_t val;
+     val = 71;      OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=71
++    /* PSC is preloaded: an update event (UG, as firmware does) loads it. */
++    val = 1;       OK(uc_mem_write(uc, 0x40000814, &val, 4));  // EGR=UG
+     val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
+     val = 100;     OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1=100
+     val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=CC1IE
+@@ -3755,6 +3759,208 @@ static void test_arm_systick_basic(void)
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * TIM2 and TIM3 on the engine clock, next to TIM4 (UC_CTL_TIMER_SETUP for
++ * each, tick_scale 2).  The foreground is B . (one-instruction TBs, so
++ * the clock catches up every instruction); each handler clears UIF the way
++ * the STM32 library does (SR = ~UIF, a 16-bit rc_w0 store) and its hook
++ * reads the clock in cycles.  Handlers are 5 instructions, so an event
++ * that falls inside one is seen up to 4 instructions (8 cycles) late.
++ */
++#define TIMX_MAX_HITS 256
++static uint64_t timx_hits[2][TIMX_MAX_HITS];
++static int timx_n[2];
++static void timx_hook(uc_engine *uc, uint64_t address, uint32_t size,
++                      void *user_data)
++{
++    int i = (int)(uintptr_t)user_data;
++    uint64_t cyc = 0;
++    (void)address; (void)size;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), NULL, NULL, &cyc));
++    if (timx_n[i] < TIMX_MAX_HITS) {
++        timx_hits[i][timx_n[i]++] = cyc;
++    }
++}
++
++static void timx_reg(uc_engine *uc, uint32_t base, uint32_t off, uint32_t v)
++{
++    OK(uc_mem_write(uc, base + off, &v, 4));
++}
++
++static uint32_t timx_get(uc_engine *uc, uint32_t base, uint32_t off)
++{
++    uint32_t v = 0;
++    OK(uc_mem_read(uc, base + off, &v, 4));
++    return v;
++}
++
++/* TIM2 (exc 44) and TIM3 (exc 45) set up, handlers at 0x200 / 0x220. */
++static uc_engine *timx_open(void)
++{
++    uc_engine *uc = nvic_entry_open();
++    uc_hook h;
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000000, (uint32_t)44, (uint32_t)2));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000400, (uint32_t)45, (uint32_t)2));
++    /* a base set up twice is an error */
++    TEST_CHECK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++                      (uint64_t)0x40000000, (uint32_t)44, (uint32_t)2) ==
++               UC_ERR_ARG);
++    uint32_t v2 = 0x201, v3 = 0x221;
++    OK(uc_mem_write(uc, 44 * 4, &v2, 4));
++    OK(uc_mem_write(uc, 45 * 4, &v3, 4));
++    /* MOVW R0,#lo; MOVT R0,#0x4000; MOVW R1,#0xFFFE; STRH R1,[R0]; BX LR */
++    uint8_t h2[] = { 0x40, 0xF2, 0x10, 0x00, 0xC4, 0xF2, 0x00, 0x00,
++                     0x4F, 0xF6, 0xFE, 0x71, 0x01, 0x80, 0x70, 0x47 };
++    uint8_t h3[] = { 0x40, 0xF2, 0x10, 0x40, 0xC4, 0xF2, 0x00, 0x00,
++                     0x4F, 0xF6, 0xFE, 0x71, 0x01, 0x80, 0x70, 0x47 };
++    OK(uc_mem_write(uc, 0x200, h2, sizeof(h2)));
++    OK(uc_mem_write(uc, 0x220, h3, sizeof(h3)));
++    uint8_t fg[] = { 0xFE, 0xE7 };  /* B . */
++    OK(uc_mem_write(uc, 0x08000000, fg, sizeof(fg)));
++    uint32_t iser0 = (1u << 28) | (1u << 29);
++    OK(uc_mem_write(uc, 0xE000E100, &iser0, 4));
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)timx_hook, (void *)0,
++                   0x200, 0x201));
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)timx_hook, (void *)1,
++                   0x220, 0x221));
++    timx_n[0] = timx_n[1] = 0;
++    return uc;
++}
++
++/* PSC, ARR, UG, UIE, CEN, as the STM32 library's TimeBaseInit + Cmd. */
++static void timx_start(uc_engine *uc, uint32_t base, uint32_t psc,
++                       uint32_t arr, uint32_t cr1)
++{
++    timx_reg(uc, base, 0x28, psc);
++    timx_reg(uc, base, 0x2C, arr);
++    timx_reg(uc, base, 0x14, 1);     /* EGR = UG */
++    timx_reg(uc, base, 0x0C, 1);     /* DIER = UIE */
++    timx_reg(uc, base, 0x00, cr1 | 1);
++}
++
++static void timx_check_period(int i, int from, uint64_t period)
++{
++    for (int k = from + 1; k < timx_n[i]; k++) {
++        uint64_t d = timx_hits[i][k] - timx_hits[i][k - 1];
++        if (!TEST_CHECK(d + 8 >= period && d <= period + 8)) {
++            TEST_MSG("timer %d hit %d: %llu cycles after the last, want %llu",
++                     i, k, (unsigned long long)d, (unsigned long long)period);
++            return;
++        }
++    }
++}
++
++static void test_arm_tim23_period_and_uif(void)
++{
++    uc_engine *uc = timx_open();
++    /* TIM2 as C V1.43l: PSC 47, ARR 999 -> 1 ms = 48000 cycles.
++     * TIM3: PSC 0, ARR 2299 -> 2300 cycles (never within a handler of
++     * TIM2's updates here, so each is seen on time). */
++    timx_start(uc, 0x40000000, 47, 999, 0);
++    timx_start(uc, 0x40000400, 0, 2299, 0);
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 60000));  /* 120000 cycles */
++    TEST_CHECK(timx_n[0] == 2);
++    TEST_CHECK(timx_n[1] == 52);
++    TEST_MSG("TIM2 %d, TIM3 %d updates", timx_n[0], timx_n[1]);
++    /* + 10: the hook reads the clock after the handler's TB (5
++     * instructions) was counted at its start. */
++    TEST_CHECK(timx_hits[0][0] == 48000 + 10);
++    timx_check_period(0, 0, 48000);
++    timx_check_period(1, 0, 2300);
++    /* The handlers cleared UIF with SR = ~UIF: UIF clear, no stray upper
++     * bits.  CC1-4IF are set: CCR1-4 are 0 and match at each wrap, as
++     * output-compare channels do on the chip (no interrupt: CCxIE off). */
++    uint32_t sr2 = timx_get(uc, 0x40000000, 0x10);
++    TEST_CHECK((sr2 & 1) == 0 && (sr2 & ~0x1Fu) == 0);
++    TEST_MSG("TIM2 SR 0x%x", sr2);
++    TEST_CHECK(timx_get(uc, 0x40000000, 0x24) <= 999);
++    OK(uc_close(uc));
++}
++
++static void test_arm_tim23_psc_arr_changes(void)
++{
++    uc_engine *uc = timx_open();
++    /* TIM2: PSC 0, ARR 999 -> 1000 cycles; ARR not preloaded. */
++    timx_start(uc, 0x40000000, 0, 999, 0);
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1600));  /* 3 updates */
++    TEST_CHECK(timx_n[0] == 3);
++    /* PSC is preloaded: 1 -> 2000 cycles, from the next update on. */
++    timx_reg(uc, 0x40000000, 0x28, 1);
++    int pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 3000));
++    TEST_CHECK(timx_n[0] == 6);
++    TEST_MSG("%d updates", timx_n[0]);
++    if (timx_n[0] >= 6) {
++        uint64_t d1 = timx_hits[0][3] - timx_hits[0][2];  /* old PSC */
++        uint64_t d2 = timx_hits[0][4] - timx_hits[0][3];  /* new PSC */
++        TEST_CHECK(d1 + 8 >= 1000 && d1 <= 1000 + 8);
++        TEST_CHECK(d2 + 8 >= 2000 && d2 <= 2000 + 8);
++        TEST_MSG("intervals %llu %llu", (unsigned long long)d1,
++                 (unsigned long long)d2);
++    }
++    /* ARR without ARPE takes effect at once: CNT 0 and ARR 499 at PSC 1
++     * -> 1000 cycles. */
++    timx_reg(uc, 0x40000000, 0x24, 0);
++    timx_reg(uc, 0x40000000, 0x2C, 499);
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    int n0 = timx_n[0];
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 2600));
++    TEST_CHECK(timx_n[0] - n0 == 5);
++    timx_check_period(0, n0, 1000);
++    /* ARR set below CNT: the counter runs on to 0xFFFF before it wraps,
++     * as on the chip (65536 - 300 ticks at 2 cycles). */
++    timx_reg(uc, 0x40000000, 0x24, 400);
++    timx_reg(uc, 0x40000000, 0x2C, 99);
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    n0 = timx_n[0];
++    uint64_t c0 = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), NULL, NULL, &c0));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 70000));
++    TEST_CHECK(timx_n[0] > n0);
++    if (timx_n[0] > n0) {
++        uint64_t d = timx_hits[0][n0] - c0;
++        /* + 10: the hook reads the clock after the handler's TB (5
++         * instructions) was counted at its start. */
++        TEST_CHECK(d >= (65536 - 400) * 2 + 8 && d <= (65536 - 400) * 2 + 12);
++        TEST_MSG("above ARR: update after %llu cycles",
++                 (unsigned long long)d);
++        timx_check_period(0, n0, 200);
++    }
++    OK(uc_close(uc));
++
++    uc = timx_open();
++    /* ARPE: ARR 999 -> 1000 cycles, then ARR 199 written: the update in
++     * progress keeps 1000, the next ones are 200. */
++    timx_start(uc, 0x40000000, 0, 999, 0x80);
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1100));  /* 2 updates */
++    timx_reg(uc, 0x40000000, 0x2C, 199);
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 1000));
++    TEST_CHECK(timx_n[0] >= 5);
++    if (timx_n[0] >= 4) {
++        uint64_t d = timx_hits[0][2] - timx_hits[0][1];
++        TEST_CHECK(d + 8 >= 1000 && d <= 1000 + 8);
++        TEST_MSG("ARPE: update after the write %llu cycles",
++                 (unsigned long long)d);
++        timx_check_period(0, 2, 200);
++    }
++    /* One-pulse mode: the update clears CEN. */
++    timx_reg(uc, 0x40000400, 0x28, 0);
++    timx_reg(uc, 0x40000400, 0x2C, 99);
++    timx_reg(uc, 0x40000400, 0x14, 1);
++    timx_reg(uc, 0x40000400, 0x0C, 1);
++    timx_reg(uc, 0x40000400, 0x00, 0x09);  /* OPM | CEN */
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 1000));
++    TEST_CHECK(timx_n[1] == 1);
++    TEST_CHECK((timx_get(uc, 0x40000400, 0x00) & 1) == 0);
++    OK(uc_close(uc));
++}
++
+ /*
+  * SysTick counts CPU cycles of the emulated clock: instructions times the
+  * UC_CTL_TIMER_SETUP tick_scale (1 without it), divided by 8 with
+@@ -4639,6 +4845,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_systick_basic",
+               test_arm_systick_basic},
+              {"test_arm_systick_cycles", test_arm_systick_cycles},
++             {"test_arm_tim23_period_and_uif", test_arm_tim23_period_and_uif},
++             {"test_arm_tim23_psc_arr_changes", test_arm_tim23_psc_arr_changes},
+              {"test_arm_systick_reload", test_arm_systick_reload},
+              {"test_arm_systick_wrap",
+               test_arm_systick_wrap},
+diff --git a/uc.c b/uc.c
+index 7c74c222..2456139b 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3105,7 +3105,15 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             uint32_t tick_scale = va_arg(args, uint32_t);
+             if (tick_scale == 0) tick_scale = 1;
+ 
+-            if (uc->hw_timer.active) {
++            /* UC-ADD: one per timer (TIM2, TIM3, TIM4); a base set up
++             * twice is an error. */
++            bool dup = false;
++            for (uint32_t i = 0; i < uc->hw_timer_count; i++) {
++                if (uc->hw_timers[i].base_addr == base_addr) {
++                    dup = true;
++                }
++            }
++            if (dup || uc->hw_timer_count >= UC_MAX_HW_TIMERS) {
+                 err = UC_ERR_ARG;
+             } else {
+                 // Find the RAM-backed MemoryRegion that contains base_addr
+@@ -3116,13 +3124,15 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+                 if (mr && mr->ram_block && mr->ram_block->host) {
+                     uint8_t *host = mr->ram_block->host +
+                                     (base_addr - mr->addr);
+-
+-                    memset(&uc->hw_timer, 0, sizeof(UCTimer));
+-                    uc->hw_timer.regs = (volatile uint32_t *)host;
+-                    uc->hw_timer.base_addr = base_addr;
+-                    uc->hw_timer.irq_num = exc_num;
+-                    uc->hw_timer.tick_scale = tick_scale;
+-                    uc->hw_timer.active = true;
++                    UCTimer *t = &uc->hw_timers[uc->hw_timer_count];
++
++                    memset(t, 0, sizeof(UCTimer));
++                    t->regs = (volatile uint32_t *)host;
++                    t->base_addr = base_addr;
++                    t->irq_num = exc_num;
++                    t->tick_scale = tick_scale;
++                    t->active = true;
++                    uc->hw_timer_count++;
+                     /* UC-ADD: SysTick counts the same CPU cycles. */
+                     uc->cycles_per_insn = tick_scale;
+                     err = UC_ERR_OK;

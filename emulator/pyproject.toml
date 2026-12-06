@@ -1,0 +1,21 @@
+[project]
+name = "openseplos-emulator"
+version = "0.1.0"
+description = "STM32F105 board emulator for the Seplos BMS 3.0 (OpenSeplos), on a patched Unicorn"
+requires-python = ">=3.10"
+dependencies = [
+    "unicorn>=2.0.0",
+    "textual>=1.0.0",
+    "pyelftools>=0.31",
+]
+
+# The Python binding of the patched engine (engine/build.sh puts the source
+# here). `uv sync` needs LIBUNICORN_PATH set (engine/build/lib): the binding
+# then installs without building the C library a second time.
+[tool.uv.sources]
+unicorn = { path = "engine/build/src/bindings/python", editable = true }
+
+[project.scripts]
+seplos-emu = "seplos_emu:main"
+elf2hex = "elf2hex:main"
+eeprom-dump = "eeprom_dump:main"

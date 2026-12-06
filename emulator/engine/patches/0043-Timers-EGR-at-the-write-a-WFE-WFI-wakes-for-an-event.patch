@@ -1,0 +1,355 @@
+From f40bcdcfabd77d07b0129284a40bb048b52bf233 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:41:51 +0100
+Subject: [PATCH 43/45] Timers: EGR at the write; a WFE/WFI wakes for an event
+ in its own TB
+
+Changes the timeline of the Rust firmware; C V1.43l is cycle-exact
+identical (CAN frames, their guest times and data).
+
+Two bugs lost Embassy alarms (OpenSeplos: TIM4, gp16 time driver), so the
+1 ms task and every timer stalled with the CPU in WFE:
+
+- 65-69 ms (one TIM4 wrap). Embassy's init sets CR1.URS, writes EGR.UG and
+  clears URS in one TB. The engine applied EGR lazily, at the first
+  catch-up after CEN, with URS already clear: a UIF the chip does not set
+  (RM0008: UG sets UIF only with URS = 0). The driver counted it as a
+  half-period, so its period count ran one ahead of CNT for the whole run;
+  its now() hides one half-period of lag, but an alarm handled as CNT
+  crossed a half-period boundary, before the CC1/update interrupt, read a
+  time 65536 ticks in the past, re-armed the same CCR2 and fired a wrap
+  later. Every 4.096 s an alarm can fall there (lcm of 1 ms and 32768
+  ticks). Now an internal UC_HOOK_MEM_WRITE on each timer's EGR applies
+  it at the write, with CR1 as it is then (uc_timer_egr_write). A host
+  write (uc_mem_write) is still applied at the next catch-up, as before.
+- 12-35 ms (up to the next half-period). uc_wfx_fast_forward's first
+  catch-up can itself raise the interrupt (an event inside the TB the
+  WFE/WFI ends: CNT 0x1f7e -> 0x1f7f with CCR2 0x1f7f); the sleep then
+  went on to the event after it. Now it returns at once when an exception
+  can be taken after that catch-up; the caller sees it pending.
+
+Measured (seplos_emu 872ade7, scratch Release build of this commit vs
+a33987ea; 70 s guest each, 1 ms task marks):
+- Gaps > 10 ms of the 1 ms task: 27 before, 0 after, over 10 single-pack
+  runs (main 4ed6bfa and 7d81786, opt-level 2/s/z, thin/fat LTO, SMA and
+  Pylon) and 3 two-pack bank-mode runs (both nodes). Max lateness now
+  2.2-3.2 ms (the cooperative executor's polls), was 65-69 ms.
+- C V1.43l, 60 s, -p sma / -p pylon: 880 / 769 frames, identical to
+  a33987ea including every guest time; 0x351 every 1000.0 ms, 50 ms slots.
+- Rust main 4ed6bfa (opt-level 2), 60 s: Pylon 853/853 frames, the same
+  ID and data sequence (times shifted); SMA 1190 -> 1192, the same
+  sequence plus 0x374/0x375 at the window's end.
+- Seen with the old engine: the first TIM4 interrupt read SR = UIF|CC2IF at
+  CNT 0x0E13 (no overflow) and the driver's period was 93 at CNT 0x7C2B
+  (period parity wrong); at the stall, now() returned 0x2E8000 for
+  0x2F8000.
+
+Tests: new test_arm_tim_egr_at_write (Embassy's init sequence in one TB:
+no UIF, the first interrupt is CC1's at CNT 0x8000; UG without URS sets
+UIF and restarts CNT) and test_arm_wfx_event_in_tb (CC1 inside the TB a
+WFE / WFI ends: the handler runs at cycle < 100, was 65546). Both fail on
+a33987ea. All ARM tests pass (test_arm, the test_arm_* binaries);
+test_ctl and test_mem fail in the ARM-only build as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uc_priv.h     |  64 ++++++++++++++++++------
+ tests/unit/test_arm.c | 113 ++++++++++++++++++++++++++++++++++++++++++
+ uc.c                  |  43 ++++++++++++++--
+ 3 files changed, 202 insertions(+), 18 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 2cf1cddd..4a84565e 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -311,6 +311,8 @@ typedef struct UCTimer {
+                               // preloaded: loaded by an update event)
+     uint32_t arr_act;         // UC-ADD: ARR in force when CR1.ARPE
+     bool active;              // Timer is configured and RAM pointer resolved
++    bool egr_done;            // UC-ADD: the EGR write hook applied the value
++                              // EGR still holds (uc_timer_egr_write)
+ } UCTimer;
+ 
+ // UC-ADD: the general-purpose timers the engine runs (TIM2, TIM3, TIM4):
+@@ -765,8 +767,8 @@ static inline bool uc_any_timer_running(struct uc_struct *uc)
+     return false;
+ }
+ 
+-// Process firmware writes to SR (rc_w0) and EGR without advancing CNT.
+-static inline void uc_timer_process_sr_egr(UCTimer *t)
++// Process firmware writes to SR (rc_w0) without advancing CNT.
++static inline void uc_timer_process_sr(UCTimer *t)
+ {
+     volatile uint32_t *r = t->regs;
+     uint32_t raw_sr = r[UC_TIMER_SR / 4];
+@@ -781,20 +783,45 @@ static inline void uc_timer_process_sr_egr(UCTimer *t)
+             t->last_sr = raw_sr;
+         }
+     }
++}
++
++// UC-ADD: an EGR value takes effect, with `cr1` the CR1 of the moment it
++// was written: UG re-initialises the counter and the prescaler counter,
++// loads the PSC and ARR preloads and sets UIF unless CR1.URS; CCxG sets
++// CCxIF.  As before, a flag set here does not pend the interrupt.
++static inline void uc_timer_egr(UCTimer *t, uint32_t egr, uint32_t cr1)
++{
++    volatile uint32_t *r = t->regs;
++    uint32_t flags = egr & 0x1F;
++    if ((egr & 1) && (cr1 & UC_TIMER_CR1_URS)) {
++        flags &= ~1u;  /* UG with URS: no UIF */
++    }
++    r[UC_TIMER_SR / 4] |= flags;
++    t->last_sr = r[UC_TIMER_SR / 4];
++    UC_TIMER_LOG("EGR=0x%X CR1=0x%X -> SR=0x%X", egr, cr1, t->last_sr);
++    if (egr & 1) {
++        r[UC_TIMER_CNT / 4] = 0;
++        t->psc_accum = 0;
++        uc_timer_load_preload(t);
++    }
++}
++
++// Process firmware writes to SR (rc_w0) and EGR without advancing CNT.
++// A guest's EGR write was applied at the write (uc_timer_egr_write in
++// uc.c); one by the host (uc_mem_write, no hook) is applied here.
++static inline void uc_timer_process_sr_egr(UCTimer *t)
++{
++    volatile uint32_t *r = t->regs;
++    uc_timer_process_sr(t);
+     uint32_t egr = r[UC_TIMER_EGR / 4];
+     if (egr) {
+-        uint32_t flags = egr & 0x1F;
+-        if ((egr & 1) && (r[UC_TIMER_CR1 / 4] & UC_TIMER_CR1_URS)) {
+-            flags &= ~1u;  /* UG with URS: no UIF */
+-        }
+-        r[UC_TIMER_EGR / 4] = 0;
+-        r[UC_TIMER_SR / 4] |= flags;
+-        t->last_sr = r[UC_TIMER_SR / 4];
+-        UC_TIMER_LOG("EGR=0x%X -> SR=0x%X", egr, t->last_sr);
+-        if (egr & 1) {
+-            r[UC_TIMER_CNT / 4] = 0;
+-            t->psc_accum = 0;
+-            uc_timer_load_preload(t);
++        r[UC_TIMER_EGR / 4] = 0;  /* the bits clear themselves */
++        if (t->egr_done) {
++            /* UC-ADD: a guest write, applied at the write. */
++            t->egr_done = false;
++        } else {
++            /* a host write (uc_mem_write): applied now */
++            uc_timer_egr(t, egr, r[UC_TIMER_CR1 / 4]);
+         }
+     }
+ }
+@@ -949,11 +976,20 @@ static inline void uc_clock_sync(struct uc_struct *uc)
+ // alike.  Returns true when it stopped at the wake deadline: the caller
+ // then returns to the host (uc_stop_for_host), which pends whatever the
+ // deadline was for at that exact guest time.  The deadline is one-shot.
++// An interrupt the catch-up itself raises (an event during this TB, at or
++// before the WFE/WFI) means no sleep: the caller sees it pending.
+ static inline bool uc_wfx_fast_forward(struct uc_struct *uc)
+ {
+     uint64_t equiv = UINT64_MAX;  /* instructions to the earliest event */
+ 
+     uc_clock_sync(uc);
++    /* UC-ADD: without this check the sleep went on to the next event
++     * after it: an Embassy alarm due within the executor's WFE TB woke
++     * the CPU only at the next half-period, up to 32.8 ms late. */
++    if (uc->nvic_can_take_pending_fn && uc->nvic_opaque &&
++        uc->nvic_can_take_pending_fn(uc->nvic_opaque)) {
++        return false;
++    }
+     for (uint32_t i = 0; i < uc->hw_timer_count; i++) {
+         UCTimer *t = &uc->hw_timers[i];
+         if (!uc_timer_running(t)) {
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 0a3ccaf7..20fc7aad 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3961,6 +3961,117 @@ static void test_arm_tim23_psc_arr_changes(void)
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * A guest EGR write takes effect at the write, with CR1 as it is then.
++ * TIM3 set up as Embassy's time driver does, all in one TB: ARR 0xFFFF,
++ * CR1 = URS, EGR = UG, CR1 = 0, CCR1 = 0x8000, DIER = UIE | CC1IE,
++ * CR1 = CEN.  The UG sets no UIF (URS was set at the write), so the first
++ * interrupt is CC1's at CNT 0x8000.  Before, the engine applied the UG at
++ * the first catch-up after CEN, URS already clear: a UIF the chip does not
++ * set, which Embassy counted as a half-period.
++ */
++static void test_arm_tim_egr_at_write(void)
++{
++    uc_engine *uc = timx_open();
++    const uint8_t init[] = {
++        0x40, 0xF2, 0x00, 0x40,  /* MOVW R0, #0x400 */
++        0xC4, 0xF2, 0x00, 0x00,  /* MOVT R0, #0x4000 */
++        0x4F, 0xF6, 0xFF, 0x71,  /* MOVW R1, #0xFFFF */
++        0xC1, 0x62,              /* STR R1, [R0, #0x2C]  ARR */
++        0x04, 0x21,              /* MOVS R1, #4 */
++        0x01, 0x60,              /* STR R1, [R0]  CR1 = URS */
++        0x01, 0x21,              /* MOVS R1, #1 */
++        0x41, 0x61,              /* STR R1, [R0, #0x14]  EGR = UG */
++        0x00, 0x21,              /* MOVS R1, #0 */
++        0x01, 0x60,              /* STR R1, [R0]  CR1 = 0 */
++        0x4F, 0xF4, 0x00, 0x41,  /* MOV.W R1, #0x8000 */
++        0x41, 0x63,              /* STR R1, [R0, #0x34]  CCR1 */
++        0x03, 0x21,              /* MOVS R1, #3 */
++        0xC1, 0x60,              /* STR R1, [R0, #0x0C]  DIER = UIE|CC1IE */
++        0x01, 0x21,              /* MOVS R1, #1 */
++        0x01, 0x60,              /* STR R1, [R0]  CR1 = CEN */
++        0xFE, 0xE7,              /* B . */
++    };
++    const uint8_t ug[] = {
++        0x01, 0x21,              /* MOVS R1, #1 */
++        0x41, 0x61,              /* STR R1, [R0, #0x14]  EGR = UG */
++        0xFE, 0xE7,              /* B . */
++    };
++    OK(uc_mem_write(uc, 0x08000000, init, sizeof(init)));
++    OK(uc_mem_write(uc, 0x08000040, ug, sizeof(ug)));
++
++    /* 1000 instructions: no UIF, no interrupt; CNT counts from the UG. */
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1000));
++    uint32_t sr = timx_get(uc, 0x40000400, 0x10);
++    uint32_t cnt = timx_get(uc, 0x40000400, 0x24);
++    TEST_CHECK((sr & 1) == 0);
++    TEST_CHECK(timx_n[1] == 0);
++    /* 2 ticks an instruction; the timer catches up at TB starts, so it is
++     * credited the init TB's instructions before CEN too. */
++    TEST_CHECK(cnt >= 1960 && cnt <= 2000);
++    TEST_CHECK(timx_get(uc, 0x40000400, 0x14) == 0);  /* EGR reads 0 */
++    TEST_MSG("after the init: SR 0x%x, CNT %u, %d interrupts", sr, cnt,
++             timx_n[1]);
++
++    /* Past CNT 0x8000 (32768 cycles from the UG), before the wrap: CC1's
++     * interrupt, the first one.  The handler clears UIF only; CC1IF
++     * stays. */
++    int pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 16000));
++    sr = timx_get(uc, 0x40000400, 0x10);
++    TEST_CHECK(timx_n[1] == 1);
++    TEST_CHECK(sr == 0x2);
++    TEST_MSG("after CNT 0x8000: SR 0x%x, %d interrupts", sr, timx_n[1]);
++
++    /* UG with URS clear: UIF, and CNT restarts at the write. */
++    int r0 = 0x40000400;
++    OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_emu_start(uc, 0x08000041, 0, 0, 20));
++    sr = timx_get(uc, 0x40000400, 0x10);
++    cnt = timx_get(uc, 0x40000400, 0x24);
++    TEST_CHECK((sr & 1) == 1);
++    TEST_CHECK(cnt <= 40);
++    TEST_MSG("UG without URS: SR 0x%x, CNT %u", sr, cnt);
++    OK(uc_close(uc));
++}
++
++/*
++ * A timer event that falls inside the TB a WFE (or WFI) ends: the sleep's
++ * catch-up raises the interrupt, and the CPU takes it at once instead of
++ * sleeping on to the next event.  TIM3: PSC 0, ARR 0xFFFF, CCR1 30,
++ * CC1IE; the foreground is 20 NOPs and a WFE in one TB (21 instructions,
++ * 42 ticks), so CC1 matches inside it.  Before, the sleep went on to the
++ * overflow: the handler ran 65536 cycles late.
++ */
++static void test_arm_wfx_event_in_tb(void)
++{
++    for (int wfi = 0; wfi < 2; wfi++) {
++        uc_engine *uc = timx_open();
++        uint8_t code[48];
++        for (int i = 0; i < 20; i++) {
++            code[2 * i] = 0x00;      /* NOP */
++            code[2 * i + 1] = 0xBF;
++        }
++        code[40] = wfi ? 0x30 : 0x20;  /* WFI / WFE */
++        code[41] = 0xBF;
++        code[42] = 0xFE;               /* B . */
++        code[43] = 0xE7;
++        OK(uc_mem_write(uc, 0x08000000, code, 44));
++        timx_reg(uc, 0x40000400, 0x2C, 0xFFFF);  /* ARR */
++        timx_reg(uc, 0x40000400, 0x34, 30);      /* CCR1 */
++        timx_reg(uc, 0x40000400, 0x0C, 2);       /* DIER = CC1IE */
++        timx_reg(uc, 0x40000400, 0x00, 1);       /* CEN */
++        OK(uc_emu_start(uc, 0x08000001, 0, 0, 200));
++        TEST_CHECK(timx_n[1] == 1);
++        TEST_CHECK(timx_n[1] >= 1 && timx_hits[1][0] < 100);
++        TEST_MSG("%s: %d interrupts, the first at cycle %llu",
++                 wfi ? "WFI" : "WFE", timx_n[1],
++                 (unsigned long long)(timx_n[1] ? timx_hits[1][0] : 0));
++        OK(uc_close(uc));
++    }
++}
++
+ /*
+  * The host wake deadline (UC_CTL_WAKE_DEADLINE): a WFI/WFE that sleeps
+  * fast-forwards to the earliest of the timers' next event and the
+@@ -4998,6 +5109,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_systick_cycles", test_arm_systick_cycles},
+              {"test_arm_tim23_period_and_uif", test_arm_tim23_period_and_uif},
+              {"test_arm_tim23_psc_arr_changes", test_arm_tim23_psc_arr_changes},
++             {"test_arm_tim_egr_at_write", test_arm_tim_egr_at_write},
++             {"test_arm_wfx_event_in_tb", test_arm_wfx_event_in_tb},
+              {"test_arm_wake_deadline", test_arm_wake_deadline},
+              {"test_arm_systick_reload", test_arm_systick_reload},
+              {"test_arm_systick_wrap",
+diff --git a/uc.c b/uc.c
+index 8143b0f8..590c3b71 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2711,6 +2711,32 @@ static inline gboolean uc_read_exit_iter(gpointer key, gpointer val,
+     return false;
+ }
+ 
++/*
++ * UC-ADD: a guest write to a hardware timer's EGR (an internal
++ * UC_HOOK_MEM_WRITE, added with the timer) takes effect at the write, with
++ * CR1 as it is then.  The timer otherwise catches up only at TB starts:
++ * Embassy's time driver sets CR1.URS, writes UG and clears URS in one TB,
++ * so its UG was applied with URS clear, a UIF the chip does not set; its
++ * period counter then ran one half-period ahead of CNT and an alarm due
++ * just before a half-period boundary was lost for a whole wrap.
++ */
++static void uc_timer_egr_write(uc_engine *uc, uc_mem_type type,
++                               uint64_t address, int size, int64_t value,
++                               void *user_data)
++{
++    UCTimer *t = (UCTimer *)user_data;
++    uint32_t egr = (uint32_t)value & 0xFF;  /* bits 8-31: reserved */
++    (void)uc;
++    (void)type;
++    (void)size;
++    if (address != t->base_addr + UC_TIMER_EGR || egr == 0) {
++        return;
++    }
++    uc_timer_process_sr(t);  /* an SR write earlier in this TB first */
++    uc_timer_egr(t, egr, t->regs[UC_TIMER_CR1 / 4]);
++    t->egr_done = true;  /* EGR keeps the value until the next catch-up */
++}
++
+ UNICORN_EXPORT
+ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+ {
+@@ -3133,10 +3159,19 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+                     t->irq_num = exc_num;
+                     t->tick_scale = tick_scale;
+                     t->active = true;
+-                    uc->hw_timer_count++;
+-                    /* UC-ADD: SysTick counts the same CPU cycles. */
+-                    uc->cycles_per_insn = tick_scale;
+-                    err = UC_ERR_OK;
++                    /* UC-ADD: guest EGR writes take effect at the write. */
++                    uc_hook egr_hook;
++                    err = uc_hook_add(uc, &egr_hook, UC_HOOK_MEM_WRITE,
++                                      (void *)uc_timer_egr_write, t,
++                                      base_addr + UC_TIMER_EGR,
++                                      base_addr + UC_TIMER_EGR + 3);
++                    if (err == UC_ERR_OK) {
++                        uc->hw_timer_count++;
++                        /* UC-ADD: SysTick counts the same CPU cycles. */
++                        uc->cycles_per_insn = tick_scale;
++                    } else {
++                        t->active = false;
++                    }
+                 } else {
+                     err = UC_ERR_ARG;
+                 }

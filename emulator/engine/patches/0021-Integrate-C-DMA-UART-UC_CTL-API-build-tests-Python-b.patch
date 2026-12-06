@@ -1,0 +1,658 @@
+From 03f4c8be32fd24ad054ecfab5845c9e62f2f7824 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sat, 11 Apr 2026 23:08:18 +0200
+Subject: [PATCH 21/45] Integrate C DMA+UART: UC_CTL API, build, tests, Python
+ bindings
+
+Integration (by impl-integration agent):
+- uc_priv.h: dma_periphs[2] + uart_periphs[4] in uc_struct
+- unicorn.h: UC_CTL_DMA_SETUP, UART_SETUP, UART_RX_PUSH, UART_SET_IDLE
+- uc.c: handlers for all 4 ctl types + cleanup in uc_close
+- CMakeLists.txt: stm32_dma.c + stm32_uart.c for arm + aarch64
+
+Tests (9 new, all passing):
+- test_arm_dma_basic: P-to-M transfer with PINC+MINC
+- test_arm_dma_mem_to_periph: M-to-P transfer
+- test_arm_dma_tc_interrupt: TCIF + NVIC pending
+- test_arm_dma_ifcr_clear: write-1-to-clear, NO reassertion
+- test_arm_dma_cndtr_update: CNDTR=0 + CCR.EN cleared after transfer
+- test_arm_uart_idle_detection: IDLE flag set/clear lifecycle
+- test_arm_uart_idle_interrupt: IDLEIE + IDLE -> NVIC pending
+- test_arm_uart_dma_rx: DMA reads 8 bytes from UART RX FIFO
+- test_arm_uart_read_until_idle_loop: Embassy pattern (2 iterations)
+
+Python bindings: ctl_dma_setup, ctl_uart_setup, ctl_uart_rx_push, ctl_uart_set_idle
+
+All 85 tests pass (76 existing + 9 new).
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   8 +
+ bindings/python/unicorn/unicorn_const.py      |   4 +
+ .../python/unicorn/unicorn_py3/unicorn.py     |  64 +++++
+ include/uc_priv.h                             |  11 +
+ include/unicorn/unicorn.h                     |  16 ++
+ qemu/include/hw/stm32_dma.h                   |  10 +-
+ tests/unit/test_arm.c                         | 232 ++++++++++++++++++
+ uc.c                                          | 146 +++++++++++
+ 8 files changed, 487 insertions(+), 4 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c8bb2403..0c141c7a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -591,6 +591,10 @@ add_library(arm-softmmu STATIC
+ 
+     # UC-ADD: ARMv7-M NVIC (ported from upstream QEMU v9.2.0)
+     qemu/hw/intc/armv7m_nvic.c
++
++    # UC-ADD: STM32 DMA and UART peripheral models
++    qemu/hw/stm32/stm32_dma.c
++    qemu/hw/stm32/stm32_uart.c
+ )
+ 
+ if(MSVC)
+@@ -642,6 +646,10 @@ add_library(aarch64-softmmu STATIC
+ 
+     # UC-ADD: ARMv7-M NVIC (ported from upstream QEMU v9.2.0)
+     qemu/hw/intc/armv7m_nvic.c
++
++    # UC-ADD: STM32 DMA and UART peripheral models
++    qemu/hw/stm32/stm32_dma.c
++    qemu/hw/stm32/stm32_uart.c
+ )
+ 
+ if(MSVC)
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index e6fb8997..e0895991 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -152,6 +152,10 @@ UC_CTL_TIMER_SETUP = 17
+ UC_CTL_NVIC_GET_PENDING = 19
+ UC_CTL_NVIC_CAN_TAKE_PENDING = 20
+ UC_CTL_NVIC_RAW_EXEC_PRIO = 21
++UC_CTL_DMA_SETUP = 22
++UC_CTL_UART_SETUP = 23
++UC_CTL_UART_RX_PUSH = 24
++UC_CTL_UART_SET_IDLE = 25
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 2449b3c1..5072b1df 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1571,6 +1571,70 @@ class Uc(RegStateManager):
+             (ctypes.c_uint32, tick_scale)
+         )
+ 
++    def ctl_dma_setup(self, base_addr: int, num_channels: int,
++                      irq_base_exc: int, irq_ch45_exc: int):
++        """Set up an STM32 DMA controller.
++
++        Registers a DMA peripheral at the given MMIO base address with
++        the specified number of channels and interrupt routing.
++
++        Args:
++            base_addr: DMA register base (0x40020000 for DMA1, 0x40020400 for DMA2)
++            num_channels: Number of channels (7 for DMA1, 5 for DMA2)
++            irq_base_exc: v7m exception number for channel 1
++            irq_ch45_exc: v7m exception number for the shared ch4+5 IRQ
++        """
++        self.__ctl_w(uc.UC_CTL_DMA_SETUP,
++            (ctypes.c_uint64, base_addr),
++            (ctypes.c_uint32, num_channels),
++            (ctypes.c_uint32, irq_base_exc),
++            (ctypes.c_uint32, irq_ch45_exc)
++        )
++
++    def ctl_uart_setup(self, base_addr: int, irq_exc: int):
++        """Set up an STM32 UART peripheral.
++
++        Registers a UART at the given MMIO base address with USART
++        register layout (SR, DR, BRR, CR1-3).
++
++        Args:
++            base_addr: UART register base (e.g. 0x40013800 for USART1)
++            irq_exc: v7m exception number for this UART
++        """
++        self.__ctl_w(uc.UC_CTL_UART_SETUP,
++            (ctypes.c_uint64, base_addr),
++            (ctypes.c_uint32, irq_exc)
++        )
++
++    def ctl_uart_rx_push(self, uart_base: int, data: bytes):
++        """Push bytes into a UART's RX FIFO.
++
++        If DMA RX is enabled on the UART, the data flows through the
++        DMA channel instead of the software FIFO.
++
++        Args:
++            uart_base: Base address of the target UART
++            data: Bytes to inject into the receive path
++        """
++        buf = (ctypes.c_uint8 * len(data))(*data)
++        self.ctl(uc.UC_CTL_UART_RX_PUSH, uc.UC_CTL_IO_WRITE,
++                 ctypes.c_uint64(uart_base),
++                 ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)),
++                 ctypes.c_uint32(len(data)))
++
++    def ctl_uart_set_idle(self, uart_base: int):
++        """Set the IDLE flag on a UART.
++
++        Simulates a line-idle condition after reception.  If IDLEIE is
++        enabled in CR1, this also pends the UART interrupt.
++
++        Args:
++            uart_base: Base address of the target UART
++        """
++        self.__ctl_w(uc.UC_CTL_UART_SET_IDLE,
++            (ctypes.c_uint64, uart_base)
++        )
++
+ 
+ class UcContext(RegStateManager):
+     """Unicorn internal context.
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 8943c177..0a6c3a57 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -13,6 +13,10 @@
+ #include "unicorn/unicorn.h"
+ #include "list.h"
+ 
++/* UC-ADD: STM32 peripheral model headers */
++#include "hw/stm32_dma.h"
++#include "hw/stm32_uart.h"
++
+ // The max recursive nested uc_emu_start levels
+ #define UC_MAX_NESTED_LEVEL (64)
+ 
+@@ -383,6 +387,13 @@ struct uc_struct {
+      * v7m exceptions when compare/overflow events match DIER. */
+     UCTimer hw_timer;
+ 
++    /* UC-ADD: STM32 DMA controllers (configured via UC_CTL_DMA_SETUP) */
++    struct UCDMAState *dma_periphs[2];  /* dma_periphs[0]=DMA1, [1]=DMA2 */
++
++    /* UC-ADD: STM32 UART peripherals (configured via UC_CTL_UART_SETUP) */
++    struct UCUARTState *uart_periphs[4]; /* up to 4 UARTs */
++    uint32_t uart_periph_count;
++
+     /* UC-ADD: monotonic instruction-execution counter.  Updated by
+      * the main run loop after each translation block (see cpu-exec.c
+      * `uc_timer_advance` call site).  Used by:
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 7936355b..8fcae606 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -653,6 +653,22 @@ typedef enum uc_control_type {
+     // group priority, ignoring BASEPRI/PRIMASK/FAULTMASK).
+     // Read: @args = (int32_t *raw_prio)
+     UC_CTL_NVIC_RAW_EXEC_PRIO,
++
++    // STM32 DMA controller setup.
++    // Write: (uint64_t base, uint32_t num_ch, uint32_t irq_base_exc, uint32_t irq_ch45_exc)
++    UC_CTL_DMA_SETUP,
++
++    // STM32 UART setup.
++    // Write: (uint64_t base, uint32_t irq_exc)
++    UC_CTL_UART_SETUP,
++
++    // Push bytes into UART RX FIFO.
++    // Write: (uint64_t uart_base, const uint8_t *data, uint32_t len)
++    UC_CTL_UART_RX_PUSH,
++
++    // Set UART IDLE flag (simulates line-idle after reception).
++    // Write: (uint64_t uart_base)
++    UC_CTL_UART_SET_IDLE,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/include/hw/stm32_dma.h b/qemu/include/hw/stm32_dma.h
+index a73f3202..bc7b14d4 100644
+--- a/qemu/include/hw/stm32_dma.h
++++ b/qemu/include/hw/stm32_dma.h
+@@ -21,10 +21,12 @@ struct uc_struct;
+ #define STM32_DMA_IFCR   0x04   /* Interrupt flag clear register */
+ 
+ /* Per-channel register block: base + 0x08 + 0x14 * (ch - 1) */
+-#define STM32_DMA_CCR(ch)    (0x08 + 0x14 * ((ch) - 1))
+-#define STM32_DMA_CNDTR(ch)  (0x0C + 0x14 * ((ch) - 1))
+-#define STM32_DMA_CPAR(ch)   (0x10 + 0x14 * ((ch) - 1))
+-#define STM32_DMA_CMAR(ch)   (0x14 + 0x14 * ((ch) - 1))
++#define STM32_DMA_CH_BASE    0x08
++#define STM32_DMA_CH_STRIDE  0x14
++#define STM32_DMA_CCR(ch)    (STM32_DMA_CH_BASE + STM32_DMA_CH_STRIDE * ((ch) - 1))
++#define STM32_DMA_CNDTR(ch)  (STM32_DMA_CH_BASE + 0x04 + STM32_DMA_CH_STRIDE * ((ch) - 1))
++#define STM32_DMA_CPAR(ch)   (STM32_DMA_CH_BASE + 0x08 + STM32_DMA_CH_STRIDE * ((ch) - 1))
++#define STM32_DMA_CMAR(ch)   (STM32_DMA_CH_BASE + 0x0C + STM32_DMA_CH_STRIDE * ((ch) - 1))
+ 
+ /* CCR bits */
+ #define DMA_CCR_EN       (1u << 0)
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index ffdabc7b..fc01b806 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3315,6 +3315,228 @@ static void test_arm_nvic_iser_enable_disable_cycle(void)
+     OK(uc_close(uc));
+ }
+ 
++/* ======================================================================
++ * STM32 DMA + UART peripheral model tests
++ * ====================================================================== */
++
++#define TEST_DMA1_BASE   0x40020000u
++#define TEST_DMA2_BASE   0x40020400u
++#define TEST_UART4_BASE  0x40004C00u
++#define TEST_PERIPH_BASE 0x40000000u
++#define TEST_SRAM_BASE   0x20000000u
++
++/* DMA register offsets (0-based channel index) */
++#define DMA_ISR_OFF    0x00
++#define DMA_IFCR_OFF   0x04
++#define DMA_CH_CCR(ch)   (0x08 + (ch) * 0x14)
++#define DMA_CH_CNDTR(ch) (0x08 + (ch) * 0x14 + 0x04)
++#define DMA_CH_CPAR(ch)  (0x08 + (ch) * 0x14 + 0x08)
++#define DMA_CH_CMAR(ch)  (0x08 + (ch) * 0x14 + 0x0C)
++
++#define UART_SR  0x00
++#define UART_DR  0x04
++#define UART_CR1 0x0C
++
++#define TEST_DMA_CCR_EN    (1u << 0)
++#define TEST_DMA_CCR_TCIE  (1u << 1)
++#define TEST_DMA_CCR_DIR   (1u << 4)
++#define TEST_DMA_CCR_MINC  (1u << 7)
++#define TEST_DMA_CCR_PSIZE_8  (0u << 8)
++#define TEST_DMA_CCR_MSIZE_8  (0u << 10)
++
++#define TEST_UART_CR1_IDLEIE (1u << 4)
++#define TEST_USART_SR_IDLE   (1u << 4)
++#define TEST_USART_SR_RXNE   (1u << 5)
++
++#define TEST_DMA_ISR_TCIF(ch)  (0x2u << ((ch) * 4))
++#define TEST_DMA_ISR_GIF(ch)   (0x1u << ((ch) * 4))
++
++static uc_engine *dma_uart_test_open(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, TEST_SRAM_BASE, 0x4000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, TEST_PERIPH_BASE, 0x1000, UC_PROT_ALL));
++    return uc;
++}
++
++static uint32_t mmio_read32(uc_engine *uc, uint64_t addr)
++{
++    uint32_t val = 0;
++    OK(uc_mem_read(uc, addr, &val, 4));
++    return val;
++}
++
++static void mmio_write32(uc_engine *uc, uint64_t addr, uint32_t val)
++{
++    OK(uc_mem_write(uc, addr, &val, 4));
++}
++
++static void test_arm_dma_basic(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 8));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 8);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0),
++                 TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC | (1u << 6) /* PINC */);
++    uint8_t dst[8] = {0};
++    OK(uc_mem_read(uc, TEST_SRAM_BASE, dst, 8));
++    for (int i = 0; i < 8; i++) TEST_CHECK(dst[i] == src[i]);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) & TEST_DMA_ISR_TCIF(0)) != 0);
++    OK(uc_close(uc));
++}
++
++static void test_arm_dma_mem_to_periph(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[4] = {0x11, 0x22, 0x33, 0x44};
++    OK(uc_mem_write(uc, TEST_SRAM_BASE, src, 4));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x200);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0),
++                 TEST_DMA_CCR_EN | TEST_DMA_CCR_DIR | TEST_DMA_CCR_MINC | (1u << 6) /* PINC */);
++    uint8_t dst[4] = {0};
++    OK(uc_mem_read(uc, TEST_PERIPH_BASE + 0x200, dst, 4));
++    for (int i = 0; i < 4; i++) TEST_CHECK(dst[i] == src[i]);
++    OK(uc_close(uc));
++}
++
++static void test_arm_dma_tc_interrupt(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[4] = {0xAA, 0xBB, 0xCC, 0xDD};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 4));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0),
++                 TEST_DMA_CCR_EN | TEST_DMA_CCR_TCIE | TEST_DMA_CCR_MINC);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) & TEST_DMA_ISR_TCIF(0)) != 0);
++    /* IRQ 11 = bit 11 of ISPR0 */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 11)) != 0);
++    OK(uc_close(uc));
++}
++
++static void test_arm_dma_ifcr_clear(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[4] = {1, 2, 3, 4};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 4));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) & TEST_DMA_ISR_TCIF(0)) != 0);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_IFCR_OFF, TEST_DMA_ISR_TCIF(0) | TEST_DMA_ISR_GIF(0));
++    TEST_CHECK(mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) == 0);
++    TEST_CHECK(mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) == 0); /* no reassertion */
++    OK(uc_close(uc));
++}
++
++static void test_arm_dma_cndtr_update(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[16]; for (int i = 0; i < 16; i++) src[i] = (uint8_t)i;
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 16));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 16);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++    TEST_CHECK(mmio_read32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0)) == 0);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0)) & TEST_DMA_CCR_EN) == 0);
++    OK(uc_close(uc));
++}
++
++static void test_arm_uart_idle_detection(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)TEST_UART4_BASE, (uint32_t)68));
++    uint8_t data[4] = {0x41, 0x42, 0x43, 0x44};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)TEST_UART4_BASE, (const uint8_t *)data, (uint32_t)4));
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_RXNE) != 0);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SET_IDLE, 1), (uint64_t)TEST_UART4_BASE));
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_IDLE) != 0);
++    uint32_t dr = mmio_read32(uc, TEST_UART4_BASE + UART_DR);
++    TEST_CHECK(dr == 0x41);
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_IDLE) == 0);
++    OK(uc_close(uc));
++}
++
++static void test_arm_uart_idle_interrupt(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)TEST_UART4_BASE, (uint32_t)68));
++    mmio_write32(uc, TEST_UART4_BASE + UART_CR1, TEST_UART_CR1_IDLEIE);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SET_IDLE, 1), (uint64_t)TEST_UART4_BASE));
++    /* exc 68 = IRQ 52 = bit 20 of ISPR1 */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR + 4) & (1u << 20)) != 0);
++    OK(uc_close(uc));
++}
++
++static void test_arm_uart_dma_rx(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA2_BASE, (uint32_t)5, (uint32_t)72, (uint32_t)75));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)TEST_UART4_BASE, (uint32_t)68));
++    uint8_t data[8] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)TEST_UART4_BASE, (const uint8_t *)data, (uint32_t)8));
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CPAR(0), TEST_UART4_BASE + UART_DR);
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CNDTR(0), 8);
++    mmio_write32(uc, TEST_DMA2_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++    uint8_t dst[8] = {0};
++    OK(uc_mem_read(uc, TEST_SRAM_BASE, dst, 8));
++    for (int i = 0; i < 8; i++) TEST_CHECK(dst[i] == data[i]);
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_RXNE) == 0);
++    OK(uc_close(uc));
++}
++
++static void test_arm_uart_read_until_idle_loop(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)TEST_UART4_BASE, (uint32_t)68));
++    /* Iteration 1 */
++    uint8_t d1[8] = {0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)TEST_UART4_BASE, (const uint8_t *)d1, (uint32_t)8));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SET_IDLE, 1), (uint64_t)TEST_UART4_BASE));
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_IDLE) != 0);
++    mmio_read32(uc, TEST_UART4_BASE + UART_DR); /* clear IDLE */
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_IDLE) == 0);
++    for (int i = 0; i < 7; i++) mmio_read32(uc, TEST_UART4_BASE + UART_DR);
++    /* Iteration 2 */
++    uint8_t d2[8] = {0xB0,0xB1,0xB2,0xB3,0xB4,0xB5,0xB6,0xB7};
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)TEST_UART4_BASE, (const uint8_t *)d2, (uint32_t)8));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SET_IDLE, 1), (uint64_t)TEST_UART4_BASE));
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_IDLE) != 0);
++    mmio_read32(uc, TEST_UART4_BASE + UART_DR);
++    TEST_CHECK((mmio_read32(uc, TEST_UART4_BASE + UART_SR) & TEST_USART_SR_IDLE) == 0);
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -3438,4 +3660,14 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_systick_wrap},
+              {"test_arm_nvic_iser_enable_disable_cycle",
+               test_arm_nvic_iser_enable_disable_cycle},
++             {"test_arm_dma_basic", test_arm_dma_basic},
++             {"test_arm_dma_mem_to_periph", test_arm_dma_mem_to_periph},
++             {"test_arm_dma_tc_interrupt", test_arm_dma_tc_interrupt},
++             {"test_arm_dma_ifcr_clear", test_arm_dma_ifcr_clear},
++             {"test_arm_dma_cndtr_update", test_arm_dma_cndtr_update},
++             {"test_arm_uart_idle_detection", test_arm_uart_idle_detection},
++             {"test_arm_uart_idle_interrupt", test_arm_uart_idle_interrupt},
++             {"test_arm_uart_dma_rx", test_arm_uart_dma_rx},
++             {"test_arm_uart_read_until_idle_loop",
++              test_arm_uart_read_until_idle_loop},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index 9e1ada1e..d4697740 100644
+--- a/uc.c
++++ b/uc.c
+@@ -27,6 +27,10 @@
+ #include "qemu/target/s390x/unicorn.h"
+ #include "qemu/target/tricore/unicorn.h"
+ 
++/* UC-ADD: STM32 peripheral model headers */
++#include "hw/stm32_dma.h"
++#include "hw/stm32_uart.h"
++
+ #include "qemu/include/tcg/tcg-apple-jit.h"
+ #include "qemu/include/qemu/queue.h"
+ #include "qemu-common.h"
+@@ -35,6 +39,16 @@ static void clear_deleted_hooks(uc_engine *uc);
+ static uc_err uc_snapshot(uc_engine *uc);
+ static uc_err uc_restore_latest_snapshot(uc_engine *uc);
+ 
++/* UC-ADD: find UART peripheral by base address */
++static UCUARTState *find_uart(uc_engine *uc, uint64_t base)
++{
++    for (uint32_t i = 0; i < uc->uart_periph_count; i++) {
++        if (uc->uart_periphs[i] && uc->uart_periphs[i]->base_addr == base)
++            return uc->uart_periphs[i];
++    }
++    return NULL;
++}
++
+ #if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) &&                 \
+     (defined(__arm__) || defined(__aarch64__))
+ static void save_jit_state(uc_engine *uc)
+@@ -567,6 +581,22 @@ uc_err uc_close(uc_engine *uc)
+ 
+     g_tree_destroy(uc->ctl_exits);
+ 
++    // UC-ADD: free STM32 DMA controllers
++    for (i = 0; i < 2; i++) {
++        if (uc->dma_periphs[i]) {
++            g_free(uc->dma_periphs[i]);
++            uc->dma_periphs[i] = NULL;
++        }
++    }
++
++    // UC-ADD: free STM32 UART peripherals
++    for (i = 0; (uint32_t)i < uc->uart_periph_count; i++) {
++        if (uc->uart_periphs[i]) {
++            g_free(uc->uart_periphs[i]);
++            uc->uart_periphs[i] = NULL;
++        }
++    }
++
+     // finally, free uc itself.
+     memset(uc, 0, sizeof(*uc));
+     free(uc);
+@@ -3143,6 +3173,122 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         }
+         break;
+ 
++    case UC_CTL_DMA_SETUP: {
++        /* UC-ADD: set up an STM32 DMA controller.
++         * Write: (uint64_t base, uint32_t nchan, uint32_t irq_base, uint32_t irq_shared)
++         */
++        UC_INIT(uc);
++
++        if (rw == UC_CTL_IO_WRITE) {
++            uint64_t base = va_arg(args, uint64_t);
++            uint32_t nchan = va_arg(args, uint32_t);
++            uint32_t irq_base = va_arg(args, uint32_t);
++            uint32_t irq_shared = va_arg(args, uint32_t);
++
++            UCDMAState *dma = g_new0(UCDMAState, 1);
++            dma->num_channels = nchan;
++            dma->irq_base = irq_base;
++            dma->irq_ch45_shared = irq_shared;
++            dma->base_addr = base;
++            dma->uc = uc;
++            dma->active = true;
++
++            /* Store in array: index 0 for DMA1, 1 for DMA2 */
++            int idx = (base == 0x40020000) ? 0 : 1;
++            uc->dma_periphs[idx] = dma;
++
++            /* Register MMIO (page-aligned 4KB region) */
++            uc_mmio_map(uc, base, 0x1000,
++                        stm32_dma_mmio_read, dma,
++                        stm32_dma_mmio_write, dma);
++            err = UC_ERR_OK;
++        } else {
++            err = UC_ERR_ARG;
++        }
++
++        restore_jit_state(uc);
++        break;
++    }
++
++    case UC_CTL_UART_SETUP: {
++        /* UC-ADD: set up an STM32 UART peripheral.
++         * Write: (uint64_t base, uint32_t irq_exc)
++         */
++        UC_INIT(uc);
++
++        if (rw == UC_CTL_IO_WRITE) {
++            uint64_t base = va_arg(args, uint64_t);
++            uint32_t irq_exc = va_arg(args, uint32_t);
++
++            if (uc->uart_periph_count >= 4) {
++                err = UC_ERR_RESOURCE;
++            } else {
++                UCUARTState *uart = g_new0(UCUARTState, 1);
++                uart->base_addr = base;
++                uart->irq_exc = irq_exc;
++                uart->uc = uc;
++                uart->active = true;
++                /* TXE is always set (transmit buffer always empty) */
++                uart->sr = USART_SR_TXE | USART_SR_TC;
++
++                uc->uart_periphs[uc->uart_periph_count++] = uart;
++
++                /* Register MMIO (page-aligned 4KB region) */
++                uc_mmio_map(uc, base, 0x1000,
++                            stm32_uart_mmio_read, uart,
++                            stm32_uart_mmio_write, uart);
++                err = UC_ERR_OK;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++
++        restore_jit_state(uc);
++        break;
++    }
++
++    case UC_CTL_UART_RX_PUSH: {
++        /* UC-ADD: push bytes into a UART RX FIFO.
++         * Write: (uint64_t uart_base, const uint8_t *data, uint32_t len)
++         */
++        if (rw == UC_CTL_IO_WRITE) {
++            uint64_t base = va_arg(args, uint64_t);
++            const uint8_t *data = va_arg(args, const uint8_t *);
++            uint32_t len = va_arg(args, uint32_t);
++
++            UCUARTState *uart = find_uart(uc, base);
++            if (uart) {
++                stm32_uart_push_rx(uart, data, len);
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_ARG;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++    }
++
++    case UC_CTL_UART_SET_IDLE: {
++        /* UC-ADD: set IDLE flag on a UART (simulates line-idle after reception).
++         * Write: (uint64_t uart_base)
++         */
++        if (rw == UC_CTL_IO_WRITE) {
++            uint64_t base = va_arg(args, uint64_t);
++
++            UCUARTState *uart = find_uart(uc, base);
++            if (uart) {
++                stm32_uart_set_idle(uart);
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_ARG;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++    }
++
+     default:
+         err = UC_ERR_ARG;
+         break;

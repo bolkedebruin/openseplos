@@ -1,0 +1,142 @@
+From 1bdf5cbc340595fa331545a1ae1c265a236fd8b3 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 16:22:59 +0100
+Subject: [PATCH 30/45] ARMv7-M: AIRCR.SYSRESETREQ stops emulation and is
+ flagged; UART RX FIFO 4 KB
+
+- SYSRESETREQ used to be logged and ignored, so a firmware that resets
+  (Seplos C after Modbus 0x1519, Rust's SCB::sys_reset) sat in its
+  post-reset `b .`. Now the write sets uc->sysresetreq and calls
+  uc_emu_stop; UC_CTL_NVIC_SYSRESETREQ (Python ctl_nvic_sysresetreq)
+  reads and clears it, and the caller performs the reset.
+- STM32 UART RX FIFO 256 -> 4096 bytes: the Seplos bootloader's 2 KB WFD
+  frames were truncated when pushed in one piece.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bindings/python/unicorn/unicorn_const.py       |  1 +
+ bindings/python/unicorn/unicorn_py3/unicorn.py |  8 ++++++++
+ include/uc_priv.h                              |  2 ++
+ include/unicorn/unicorn.h                      |  5 +++++
+ qemu/hw/intc/armv7m_nvic.c                     | 10 ++++++----
+ qemu/include/hw/stm32_uart.h                   |  2 +-
+ uc.c                                           | 12 ++++++++++++
+ 7 files changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index e46e8102..7a399d33 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -159,6 +159,7 @@ UC_CTL_UART_SET_IDLE = 25
+ UC_CTL_UART_TX_POP = 26
+ UC_CTL_ADC_SETUP = 27
+ UC_CTL_ADC_PUSH_SAMPLES = 28
++UC_CTL_NVIC_SYSRESETREQ = 29
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 2e4c6b0f..ca1c02ec 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1551,6 +1551,14 @@ class Uc(RegStateManager):
+             (ctypes.c_int32, None)
+         ))
+ 
++    def ctl_nvic_sysresetreq(self) -> bool:
++        """True once after the guest wrote AIRCR with SYSRESETREQ (the
++        write also stopped emulation); the caller resets the system.
++        """
++        return bool(self.__ctl_r(uc.UC_CTL_NVIC_SYSRESETREQ,
++            (ctypes.c_uint32, None)
++        ))
++
+     def ctl_timer_setup(self, base_addr: int, exc_num: int, tick_scale: int = 2):
+         """Set up a hardware timer peripheral with STM32 TIMx register layout.
+ 
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 8582a03d..6fe53169 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -377,6 +377,8 @@ struct uc_struct {
+     int  (*nvic_vectpending_fn)(void *nvic, bool *ptargets_secure);
+     bool (*nvic_can_take_pending_fn)(void *nvic);
+     int  (*nvic_raw_exec_prio_fn)(void *nvic);
++    // UC-ADD: AIRCR.SYSRESETREQ seen (UC_CTL_NVIC_SYSRESETREQ).
++    bool sysresetreq;
+     /* UC-ADD: Phase 4 SysTick tick handler.  Called by the main
+      * run loop after every TB to advance the instruction-count
+      * SysTick clock. */
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 2912c313..2329d6e8 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -685,6 +685,11 @@ typedef enum uc_control_type {
+     // sequence programmed in SQR1/2/3 (SCAN mode) or round-robin.
+     // Write: (uint64_t adc_base, const uint16_t *values, uint32_t n_values)
+     UC_CTL_ADC_PUSH_SAMPLES,
++
++    // AIRCR.SYSRESETREQ: a write with SYSRESETREQ set stops emulation
++    // (uc_emu_stop) and sets this flag; the caller performs the system
++    // reset. Read and clear: @args = (uint32_t *requested)
++    UC_CTL_NVIC_SYSRESETREQ,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index 8dc1a641..65784bd5 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -1406,10 +1406,12 @@ static void nvic_sysreg_write32(NVICState *s, uint32_t offset, uint32_t value)
+         }
+         s->prigroup[M_REG_NS] = (value >> 8) & 7;
+         if (value & (1u << 2)) {
+-            /* SYSRESETREQ — log only.  Real CPUs assert a reset line;
+-             * Unicorn callers can hook UC_HOOK_INTR or watch for
+-             * vector resets externally. */
+-            NVIC_TRACE("AIRCR.SYSRESETREQ asserted (ignored)");
++            /* SYSRESETREQ: real CPUs assert the reset line.  Stop and
++             * flag it; the caller resets the system (peripherals, CPU)
++             * and reads/clears the flag with UC_CTL_NVIC_SYSRESETREQ. */
++            NVIC_TRACE("AIRCR.SYSRESETREQ asserted");
++            s->cpu->env.uc->sysresetreq = true;
++            uc_emu_stop(s->cpu->env.uc);
+         }
+         nvic_irq_update(s);
+         return;
+diff --git a/qemu/include/hw/stm32_uart.h b/qemu/include/hw/stm32_uart.h
+index ef1272f2..e3c16768 100644
+--- a/qemu/include/hw/stm32_uart.h
++++ b/qemu/include/hw/stm32_uart.h
+@@ -69,7 +69,7 @@ struct UCDMAState;
+ #define USART_CR3_CTSIE   (1u << 10)
+ 
+ /* RX FIFO depth */
+-#define STM32_UART_RX_FIFO_SIZE 256
++#define STM32_UART_RX_FIFO_SIZE 4096  /* a whole 2 KB Seplos bootloader WFD frame */
+ 
+ /* ---------- UART state ---------- */
+ typedef struct UCUARTState {
+diff --git a/uc.c b/uc.c
+index 2d5d811a..6745319c 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3175,6 +3175,18 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         }
+         break;
+ 
++    case UC_CTL_NVIC_SYSRESETREQ:
++        /* UC-ADD: read and clear the AIRCR.SYSRESETREQ flag. */
++        if (rw == UC_CTL_IO_READ) {
++            uint32_t *out = va_arg(args, uint32_t *);
++            *out = uc->sysresetreq ? 1 : 0;
++            uc->sysresetreq = false;
++            err = UC_ERR_OK;
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++
+     case UC_CTL_NVIC_RAW_EXEC_PRIO:
+         /* UC-ADD: read raw_execution_priority (current active
+          * exception's group priority, no masking applied).

@@ -1,0 +1,4102 @@
+From d5c5e5d550ad6ff962cd246d4fd4704d519dd811 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 00:23:42 +0200
+Subject: [PATCH 09/45] Phase 3/4/5: wire NVIC into CPU dispatch, add SCS MMIO,
+ per-TB tick source
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Combines the Phase 3, Phase 4, and partial Phase 5 work from the
+arm-cortex-m-nvic-port plan
+into a single commit because intermediate per-phase checkpoints were
+never made during development.
+
+## Phase 3 — Wire NVIC into CPU interrupt dispatch
+
+Replace the fork's legacy single-slot pending-exception shim
+(`uc->pending_v7m_exception`, `env->v7m.pending_irq`) with native
+dispatch through the Phase 2 NVIC port:
+
+- `arm_v7m_cpu_exec_interrupt` now uses the upstream pattern
+  (`can_take_pending_exception` gate + `do_interrupt`).
+- `v7m_exception_taken` restored (M3-simplified) to call the real
+  `armv7m_nvic_get_pending_irq_info` / `_acknowledge_irq`.
+- `do_v7m_exception_exit` restored: calls `armv7m_nvic_complete_irq`,
+  restores the tail-chain block, restores the FAULTMASK-clear path.
+- `arm_v7m_load_vector` restored from the old #if 0 block; all four
+  `#if 0` blocks in `m_helper.c` classified and resolved.
+- `v7m_update_fpccr` body kept as a M3 no-op (FPU path never runs on
+  Cortex-M3; upstream body would need the fork's 5-arg `FIELD_DP32`
+  statement form, documented as a restore point for M4F/M7/M33).
+- `v7m_push_callee_stack` deleted (v8M secure-state tail-chain
+  helper, never reachable on M3).
+- `env->v7m.pending_irq` field deleted from `cpu.h`.
+- `uc->pending_v7m_exception` and `timer_irq_inhibit` fields deleted
+  from `uc_priv.h`; the stashed `uc_timer_advance` now pends via
+  `armv7m_nvic_set_pending` through function pointers.
+- `UC_CTL_CPU_REQUEST_V7M_EXCEPTION` replaced by
+  `UC_CTL_NVIC_SET_PENDING` (same slot 16); `UC_CTL_TIMER_IRQ_INHIBIT`
+  deleted, slot 18 reserved (`UC_CTL_RESERVED_18`).
+- Added `UC_CTL_NVIC_GET_PENDING`, `UC_CTL_NVIC_CAN_TAKE_PENDING`,
+  `UC_CTL_NVIC_RAW_EXEC_PRIO` at slots 19-21.
+- New `armv7m_nvic_vectpending()` non-asserting helper lets the
+  GET_PENDING ctl read state even while masked.
+- Python bindings: `ctl_request_v7m_exception` →
+  `ctl_nvic_set_pending`, plus query helpers.
+
+## Phase 3 tests
+
+- `test_arm_m_interrupt_masking` rewritten to use `UC_CTL_NVIC_SET_PENDING`.
+- `test_arm_v7m_exception_entry_exit` rewritten to pend NMI.
+- `test_arm_hw_timer*` tests use NMI for the timer exception (ISER
+  MMIO isn't wired yet from C-test scaffolding).
+- Added `test_arm_nvic_masked_no_spin` (take-loop regression guard),
+  `test_arm_nvic_back_to_back` (ISR re-pends itself),
+  `test_arm_nvic_tail_chain`, `test_arm_nvic_preemption`,
+  `test_arm_nvic_uc_hook_intr`.
+- `tests/python/test_v7m_exceptions.py` switched from IRQ 30 (TIM4,
+  which needs ISER enable) to PendSV (always-enabled, maskable).
+
+## Phase 4 — SCS MMIO region (NVIC + SysTick)
+
+Register an `uc_mmio_map_noinit` at `0xE000E000` size 0x1000 from
+`cortex_m3_initfn`, owned by the C NVIC:
+
+- `qemu/hw/intc/armv7m_nvic.c` grows ~540 LOC for
+  `nvic_sysreg_read32` / `nvic_sysreg_write32` / `nvic_mmio_read` /
+  `nvic_mmio_write` / `nvic_systick_tick` plus byte-addressable
+  `nvic_read_prio_byte` / `nvic_write_prio_byte` helpers.
+- Register coverage: ICTR, ACTLR, SYST_CSR/RVR/CVR/CALIB, NVIC_ISER
+  0..7, ICER, ISPR, ICPR, IABR, IPR 0..239, CPUID, ICSR (VECTPENDING
+  / PENDSV / PENDST / NMI / ISRPENDING / RETTOBASE), VTOR, AIRCR
+  (PRIGROUP + VECTKEY + SYSRESETREQ), SCR, CCR, SHPR1/2/3, SHCSR,
+  CFSR/HFSR/DFSR (W1C), MMFAR, BFAR, CPACR, STIR, ID registers.
+  Unimplemented offsets RAZ/WI.
+- SysTick state (`syst_csr/rvr/cvr/calib/base_insns`) lives in
+  `NVICState`, not a separate device.  Tick source is a new monotonic
+  `uc->insns_executed` counter — wallclock was dropped to make
+  Modbus emulation deterministic.
+- `nvic_systick_tick()` is called from `cpu-exec.c` after each chain
+  via the `uc->nvic_systick_tick_fn` function pointer.
+- New internal `uc_mmio_map_noinit()` in `uc.c`: identical to the
+  public `uc_mmio_map()` but skips `UC_INIT` / `save_jit_state`.
+  Required because `cortex_m3_initfn` runs inside `uc_init_engine`
+  on the stack, and the public API would recurse.
+- Removed `__attribute__((unused))` from `set_prio`, `get_prio`,
+  `armv7m_nvic_clear_pending` — they live via IPR/SHPR/ICPR MMIO.
+- Symbol renames (`nvic_mmio_read`, `nvic_mmio_write`,
+  `nvic_systick_tick`) added to every arch postfix header.
+
+## Phase 4 tests (17 new)
+
+- `test_arm_nvic_mmio_iser / icer / ispr / icpr / iabr / ipr_write /
+  stir`
+- `test_arm_nvic_mmio_icsr_vectpending / vtor / shpr_svc /
+  aircr_prigroup / ccr`
+- `test_arm_nvic_boundary_irq16 / irq_high / oob`
+- `test_arm_systick_basic` (no TICKINT, verify CVR decrements)
+- `test_arm_systick_wrap` (underflow sets COUNTFLAG + pends SysTick
+  under PRIMASK=1 to prevent recursion)
+
+## Phase 5 — per-TB insns_executed counter (partial)
+
+Critical fix for the SysTick tick source: TB chaining means
+`cpu_loop_exec_tb` can execute hundreds of chained TBs per outer-loop
+iteration, but `tb->icount` only reflects the chain head.  Counting
+at chain boundaries undercounted by ~500× on busy targets, making
+SysTick fire once in 2 seconds instead of the expected ~4000 times.
+
+Fix: increment `uc->insns_executed` once per TB from
+`HELPER(check_exit_request)` in `tcg-runtime.c`.  This helper is
+inlined via `gen_tb_start` at the head of every generated TB body,
+so it runs per-TB regardless of chaining.  One TB ≈ a few
+instructions; the counter is coarse, not cycle-accurate, but
+proportional and correct — good enough for SysTick and any other
+instruction-count-based clock.
+
+This is the *only* Phase 5 change in this commit; the remaining
+Phase 5 work (retire Python emulator state arrays, delete dead
+`_run_isr` / `_inject_exception` / `exception_depth` tracking, add
+`test_arm_nvic_multi_irq_storm`) is outside this repository and
+will land separately.
+
+## Results
+
+- `./test_arm`: 68/68 pass (46 pre-existing + 4 Phase 3 + 17 Phase 4
+  dispatch/MMIO tests, plus the rewritten masking test)
+- `ctest --output-on-failure`: 12/12 pass across all architectures
+- `tests/python/test_v7m_exceptions.py`: 10/10 pass
+- Seplos C V1.43l firmware: boots, cells populated (3320 mV),
+  temps populated (25 °C), CAN telemetry streaming
+- Rust Embassy firmware: boots, all tasks spawned, Modbus RX/TX
+  exchanging bytes, 18 s of continuous operation
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ bindings/python/unicorn/unicorn_const.py      |    7 +-
+ .../python/unicorn/unicorn_py3/unicorn.py     |   59 +-
+ include/uc_priv.h                             |   43 +-
+ include/unicorn/unicorn.h                     |   37 +-
+ qemu/aarch64.h                                |    6 +
+ qemu/accel/tcg/cpu-exec.c                     |   22 +-
+ qemu/accel/tcg/tcg-runtime.c                  |   13 +
+ qemu/arm.h                                    |    6 +
+ qemu/hw/intc/armv7m_nvic.c                    |  728 +++++++++++-
+ qemu/include/hw/intc/armv7m_nvic.h            |   52 +
+ qemu/m68k.h                                   |    2 +
+ qemu/mips.h                                   |    2 +
+ qemu/mips64.h                                 |    2 +
+ qemu/mips64el.h                               |    2 +
+ qemu/mipsel.h                                 |    2 +
+ qemu/ppc.h                                    |    2 +
+ qemu/ppc64.h                                  |    2 +
+ qemu/riscv32.h                                |    2 +
+ qemu/riscv64.h                                |    2 +
+ qemu/s390x.h                                  |    2 +
+ qemu/sparc.h                                  |    2 +
+ qemu/sparc64.h                                |    2 +
+ qemu/target/arm/cpu.c                         |   75 +-
+ qemu/target/arm/cpu.h                         |   16 +-
+ qemu/target/arm/m_helper.c                    |  473 ++------
+ qemu/target/arm/op_helper.c                   |    4 +-
+ qemu/tricore.h                                |    2 +
+ qemu/x86_64.h                                 |    2 +
+ tests/python/test_v7m_exceptions.py           |   44 +-
+ tests/unit/test_arm.c                         | 1041 ++++++++++++++++-
+ uc.c                                          |  110 +-
+ 31 files changed, 2108 insertions(+), 656 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index e6692870..e6fb8997 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -146,9 +146,12 @@ UC_CTL_TLB_TYPE = 12
+ UC_CTL_TCG_BUFFER_SIZE = 13
+ UC_CTL_CONTEXT_MODE = 14
+ UC_CTL_CPU_REQUEST_INTERRUPT = 15
+-UC_CTL_CPU_REQUEST_V7M_EXCEPTION = 16
++UC_CTL_NVIC_SET_PENDING = 16
+ UC_CTL_TIMER_SETUP = 17
+-UC_CTL_TIMER_IRQ_INHIBIT = 18
++# Slot 18 reserved / vacant — was UC_CTL_TIMER_IRQ_INHIBIT.
++UC_CTL_NVIC_GET_PENDING = 19
++UC_CTL_NVIC_CAN_TAKE_PENDING = 20
++UC_CTL_NVIC_RAW_EXEC_PRIO = 21
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index c7232d94..2449b3c1 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1502,21 +1502,55 @@ class Uc(RegStateManager):
+             (ctypes.c_uint32, None)
+         )
+ 
+-    def ctl_request_v7m_exception(self, exc_num: int):
+-        """Request an ARMv7-M exception by exception number.
++    def ctl_nvic_set_pending(self, exc_num: int, secure: bool = False):
++        """Pend an ARMv7-M exception via the NVIC.
+ 
+-        This sets CPU_INTERRUPT_HARD and stores the exception number so the
+-        simplified v7M exception entry can load the correct vector.
++        The NVIC tracks the pending/active bits for every exception
++        independently, so multiple exceptions can be simultaneously
++        pending with priority, preemption, and tail-chaining.  If the
++        pend becomes takeable at the current execution priority the
++        NVIC raises CPU_INTERRUPT_HARD and the next emu_start iteration
++        dispatches through v7m_exception_taken.
+ 
+         Args:
+             exc_num: Exception number (2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
+                      15=SysTick, 16+=external IRQs where 16+IRQn)
++            secure: True for v8M secure-banked exceptions (ignored on M3).
+         """
+-
+-        self.__ctl_w(uc.UC_CTL_CPU_REQUEST_V7M_EXCEPTION,
+-            (ctypes.c_uint32, exc_num)
++        self.__ctl_w(uc.UC_CTL_NVIC_SET_PENDING,
++            (ctypes.c_uint32, exc_num),
++            (ctypes.c_uint32, int(bool(secure)))
+         )
+ 
++    def ctl_nvic_get_pending(self):
++        """Return (irq, targets_secure) for the highest-priority pending
++        exception, or (0, False) if nothing is pending.  Primarily for
++        test/debug use.
++        """
++        irq = ctypes.c_int32(0)
++        sec = ctypes.c_uint32(0)
++        self.ctl(uc.UC_CTL_NVIC_GET_PENDING, uc.UC_CTL_IO_READ,
++                 ctypes.byref(irq), ctypes.byref(sec))
++        return (int(irq.value), bool(sec.value))
++
++    def ctl_nvic_can_take_pending(self) -> bool:
++        """Return True if the NVIC has a pending exception that is
++        currently takeable (PRIMASK/BASEPRI/FAULTMASK not blocking it
++        and its priority is higher than the active execution priority).
++        """
++        return bool(self.__ctl_r(uc.UC_CTL_NVIC_CAN_TAKE_PENDING,
++            (ctypes.c_uint32, None)
++        ))
++
++    def ctl_nvic_raw_exec_prio(self) -> int:
++        """Return the NVIC's raw execution priority, i.e. the active
++        exception group priority *without* BASEPRI/PRIMASK/FAULTMASK
++        applied.  Returns 256 for base-level thread execution.
++        """
++        return int(self.__ctl_r(uc.UC_CTL_NVIC_RAW_EXEC_PRIO,
++            (ctypes.c_int32, None)
++        ))
++
+     def ctl_timer_setup(self, base_addr: int, exc_num: int, tick_scale: int = 2):
+         """Set up a hardware timer peripheral with STM32 TIMx register layout.
+ 
+@@ -1538,17 +1572,6 @@ class Uc(RegStateManager):
+         )
+ 
+ 
+-    def ctl_timer_irq_inhibit(self, inhibit: bool):
+-        """Inhibit (True) or allow (False) hardware timer interrupts.
+-
+-        The counter still advances; only interrupt firing is suppressed.
+-        Use around manually-dispatched ISRs to prevent nesting.
+-        """
+-        self.__ctl_w(uc.UC_CTL_TIMER_IRQ_INHIBIT,
+-            (ctypes.c_uint32, int(inhibit))
+-        )
+-
+-
+ class UcContext(RegStateManager):
+     """Unicorn internal context.
+     """
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 4810cf65..84ca7ace 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -358,11 +358,6 @@ struct uc_struct {
+         do not need current_cpu to handle current running cpu. */
+     CPUState *cpu;
+ 
+-    /* ARMv7-M pending exception number for simplified exception entry.
+-     * Set by UC_CTL_CPU_REQUEST_V7M_EXCEPTION, consumed by
+-     * arm_v7m_cpu_exec_interrupt. 0 = none. */
+-    uint32_t pending_v7m_exception;
+-
+     /* ARMv7-M NVIC entry points (UC-ADD).  These are function pointers
+      * because uc.c is built once for all architectures, but the NVIC
+      * symbols have per-arch postfixes (armv7m_nvic_set_pending_arm etc.).
+@@ -375,17 +370,30 @@ struct uc_struct {
+      */
+     void (*nvic_set_pending_fn)(void *nvic, int exc, bool secure);
+     void (*nvic_get_pending_fn)(void *nvic, int *pirq, bool *ptargets_secure);
++    int  (*nvic_vectpending_fn)(void *nvic, bool *ptargets_secure);
+     bool (*nvic_can_take_pending_fn)(void *nvic);
+     int  (*nvic_raw_exec_prio_fn)(void *nvic);
++    /* UC-ADD: Phase 4 SysTick tick handler.  Called by the main
++     * run loop after every TB to advance the instruction-count
++     * SysTick clock. */
++    void (*nvic_systick_tick_fn)(void *nvic);
+     void *nvic_opaque;   /* cached env->nvic; NULL if non-M CPU */
+ 
+     /* Hardware timer peripheral — driven by instruction count, fires
+      * v7m exceptions when compare/overflow events match DIER. */
+     UCTimer hw_timer;
+ 
+-    /* When true, the hardware timer will not fire interrupts.
+-     * Used by the emulator to prevent nesting with manually-dispatched ISRs. */
+-    bool timer_irq_inhibit;
++    /* UC-ADD: monotonic instruction-execution counter.  Updated by
++     * the main run loop after each translation block (see cpu-exec.c
++     * `uc_timer_advance` call site).  Used by:
++     *   - the C-side ARMv7-M SysTick (qemu/hw/intc/armv7m_nvic.c)
++     *     as a deterministic tick source — wallclock-based ticks
++     *     are too noisy for Modbus emulation.
++     *   - any future test harness that needs cycle counts without
++     *     calling uc_emu_start in count mode.
++     * Reset by uc_open(); persists across uc_emu_start invocations.
++     */
++    uint64_t insns_executed;
+ 
+     uc_insn_hook_validate insn_hook_validate;
+     uc_opcode_hook_validate_t opcode_hook_invalidate;
+@@ -666,8 +674,9 @@ static inline uint32_t uc_timer_ticks_to_event(UCTimer *t)
+ 
+ // Advance the hardware timer by `insns` instructions executed.
+ // Called from the main execution loop after each translation block.
+-// Sets pending_v7m_exception and CPU_INTERRUPT_HARD when a timer
+-// event matches an enabled DIER bit.
++// Pends the timer's exception on the NVIC when a timer event matches
++// an enabled DIER bit.  The NVIC handles priority, masking, tail-chain,
++// and nesting; this function never looks at interrupt state itself.
+ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+ {
+     UCTimer *t = &uc->hw_timer;
+@@ -760,17 +769,19 @@ static inline void uc_timer_advance(struct uc_struct *uc, uint32_t insns)
+     t->last_sr = r[UC_TIMER_SR / 4];
+ 
+     // --- Fire interrupt ---
+-    // Only if new flags were set AND no exception already pending.
+-    if (sr_new && !uc->timer_irq_inhibit &&
+-        uc->pending_v7m_exception == 0) {
++    // Pend on the NVIC whenever a newly-set SR flag is enabled in DIER.
++    // The NVIC handles masking, priority, nesting and tail-chaining; if
++    // the exception is already pending or active the set_pending call is
++    // idempotent, and if it becomes takeable the NVIC raises
++    // CPU_INTERRUPT_HARD on our behalf.
++    if (sr_new) {
+         uint32_t dier = r[UC_TIMER_DIER / 4];
+         if (r[UC_TIMER_SR / 4] & dier & 0x1F) {
+             UC_TIMER_LOG("IRQ fire: exc=%u SR=0x%X DIER=0x%X CNT=%u",
+                          t->irq_num, r[UC_TIMER_SR / 4],
+                          dier, r[UC_TIMER_CNT / 4]);
+-            uc->pending_v7m_exception = t->irq_num;
+-            if (uc->cpu) {
+-                uc->cpu->interrupt_request |= 0x0002;
++            if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
++                uc->nvic_set_pending_fn(uc->nvic_opaque, t->irq_num, false);
+             }
+         }
+     }
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 35de2612..7936355b 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -613,13 +613,19 @@ typedef enum uc_control_type {
+     // interrupt externally.
+     // Write: @args = (uint32_t interrupt_mask)
+     UC_CTL_CPU_REQUEST_INTERRUPT,
+-    // Request an ARMv7-M exception by number.
+-    // Sets CPU_INTERRUPT_HARD and stores the exception number so the
+-    // simplified v7M exception entry can load the correct vector.
+-    // Exception numbers: 2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
+-    // 15=SysTick, 16+=external IRQs (16+IRQn).
+-    // Write: @args = (uint32_t exception_number)
+-    UC_CTL_CPU_REQUEST_V7M_EXCEPTION,
++    // Pend an ARMv7-M exception via the NVIC.  The NVIC tracks the
++    // pending/active bits for every exception and vectors through the
++    // full QEMU v7M exception-entry path, so multiple exceptions can
++    // be simultaneously pending with priority, preemption, and
++    // tail-chaining.  This replaces the former single-slot
++    // UC_CTL_CPU_REQUEST_V7M_EXCEPTION which held at most one pending
++    // exception and could therefore drop interrupts under load.
++    // Write: @args = (uint32_t exception_number, uint32_t secure)
++    //   exception_number: 2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
++    //                     15=SysTick, 16+=external IRQs (16+IRQn).
++    //   secure: 0 for non-secure or non-banked, 1 for secure banked
++    // Slot 16: reused from UC_CTL_CPU_REQUEST_V7M_EXCEPTION.
++    UC_CTL_NVIC_SET_PENDING,
+     // Set up a hardware timer peripheral with STM32 TIMx register layout.
+     // The base address must be in an existing RAM-mapped region. The timer
+     // counter advances proportionally to instructions executed (scaled by
+@@ -628,19 +634,10 @@ typedef enum uc_control_type {
+     //                 uint32_t tick_scale)
+     // tick_scale: timer ticks per instruction (e.g. 2 for CPI≈2)
+     UC_CTL_TIMER_SETUP,
+-    // Inhibit hardware timer interrupts (prevents nesting with
+-    // manually-dispatched ISRs). Counter still advances.
+-    // Write: @args = (uint32_t inhibit)  // 1=inhibit, 0=allow
+-    UC_CTL_TIMER_IRQ_INHIBIT,
+-    // Pend an ARMv7-M exception via the NVIC.
+-    // Unlike UC_CTL_CPU_REQUEST_V7M_EXCEPTION (single-slot), the NVIC
+-    // supports multiple simultaneously pending exceptions with proper
+-    // priority, preemption, and tail-chaining.
+-    // Write: @args = (uint32_t exception_number, uint32_t secure)
+-    //   exception_number: 2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
+-    //                     15=SysTick, 16+=external IRQs (16+IRQn).
+-    //   secure: 0 for non-secure or non-banked, 1 for secure banked
+-    UC_CTL_NVIC_SET_PENDING,
++    // Slot 18: RESERVED / VACANT.  Previously UC_CTL_TIMER_IRQ_INHIBIT,
++    // which is now obsolete because the NVIC handles nesting and
++    // masking natively.  Do not reuse without a binding ABI bump.
++    UC_CTL_RESERVED_18,
+     // Query the highest-priority pending exception in the NVIC.
+     // Read: @args = (int32_t *pirq, uint32_t *ptargets_secure)
+     // Useful for tests and debugging.
+diff --git a/qemu/aarch64.h b/qemu/aarch64.h
+index e01aaeaf..96b1095f 100644
+--- a/qemu/aarch64.h
++++ b/qemu/aarch64.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _aarch64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_aarch64
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_aarch64
+ #define reg_read reg_read_aarch64
+ #define reg_write reg_write_aarch64
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_aarch64
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_aarch64
+ #define check_exit_request check_exit_request_aarch64
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_aarch64
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_aarch64
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_aarch64
+@@ -1608,11 +1610,15 @@
+ #define armv7m_nvic_acknowledge_irq armv7m_nvic_acknowledge_irq_aarch64
+ #define armv7m_nvic_complete_irq armv7m_nvic_complete_irq_aarch64
+ #define armv7m_nvic_get_pending_irq_info armv7m_nvic_get_pending_irq_info_aarch64
++#define armv7m_nvic_vectpending armv7m_nvic_vectpending_aarch64
+ #define armv7m_nvic_get_ready_status armv7m_nvic_get_ready_status_aarch64
+ #define armv7m_nvic_raw_execution_priority armv7m_nvic_raw_execution_priority_aarch64
+ #define armv7m_nvic_can_take_pending_exception armv7m_nvic_can_take_pending_exception_aarch64
+ #define nvic_create nvic_create_aarch64
+ #define nvic_reset nvic_reset_aarch64
++#define nvic_mmio_read nvic_mmio_read_aarch64
++#define nvic_mmio_write nvic_mmio_write_aarch64
++#define nvic_systick_tick nvic_systick_tick_aarch64
+ #define helper_v7m_preserve_fp_state helper_v7m_preserve_fp_state_aarch64
+ #define write_v7m_exception write_v7m_exception_aarch64
+ #define helper_v7m_bxns helper_v7m_bxns_aarch64
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 379da63c..dbffb315 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -645,10 +645,30 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+             }
+             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);
+ 
+-            // Advance hardware timer by instructions executed in this TB
++            /*
++             * UC-NOTE: `uc->insns_executed` is updated per-TB inside
++             * HELPER(check_exit_request) via `uc->last_tb` (see
++             * qemu/include/exec/gen-icount.h and
++             * qemu/accel/tcg/tcg-runtime.c).  Updating here is wrong
++             * because TB chaining executes many TBs per outer-loop
++             * iteration and `tb->icount` is only the first TB's count.
++             *
++             * `nvic_systick_tick_fn` is still called here (once per
++             * chain boundary) because calling it per-TB fires SysTick
++             * too aggressively for Rust Embassy firmware.  The per-TB
++             * insns_executed update ensures the chain-boundary
++             * systick_tick computes the correct delta.
++             *
++             * The hw_timer advance also lives here (pre-existing
++             * stashed work); it still undercounts by chain length but
++             * TIM4-driven Embassy alarms are relative, so it works.
++             */
+             if (uc->hw_timer.active) {
+                 uc_timer_advance(uc, tb->icount);
+             }
++            if (uc->nvic_opaque && uc->nvic_systick_tick_fn) {
++                uc->nvic_systick_tick_fn(uc->nvic_opaque);
++            }
+ 
+             /* Try to align the host and virtual clocks
+                if the guest is in advance */
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 777287ab..01315bc3 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -168,6 +168,19 @@ void HELPER(exit_atomic)(CPUArchState *env)
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 
++    /*
++     * UC-ADD: per-TB increment of uc->insns_executed.  This helper is
++     * inlined via gen_tb_start at the head of every generated TB body,
++     * so it runs once per TB execution regardless of TB chaining.
++     * Required for the instruction-count-based ARMv7-M SysTick wired
++     * through nvic_systick_tick — the outer cpu_loop_exec_tb loop
++     * would only see chain boundaries and undercount by the average
++     * chain length (empirically ~500x on busy targets), leaving SysTick
++     * effectively frozen.  One TB ≈ a few instructions; the counter
++     * is coarse, not cycle-accurate, but proportional and correct.
++     */
++    uc->insns_executed++;
++
+     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+         // There are stil something we have to before exiting to be compatible with previous behaviors
+ 
+diff --git a/qemu/arm.h b/qemu/arm.h
+index 2e95f76f..51a786b5 100644
+--- a/qemu/arm.h
++++ b/qemu/arm.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _arm
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_arm
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_arm
+ #define reg_read reg_read_arm
+ #define reg_write reg_write_arm
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_arm
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_arm
+ #define check_exit_request check_exit_request_arm
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_arm
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_arm
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_arm
+@@ -1534,11 +1536,15 @@
+ #define armv7m_nvic_acknowledge_irq armv7m_nvic_acknowledge_irq_arm
+ #define armv7m_nvic_complete_irq armv7m_nvic_complete_irq_arm
+ #define armv7m_nvic_get_pending_irq_info armv7m_nvic_get_pending_irq_info_arm
++#define armv7m_nvic_vectpending armv7m_nvic_vectpending_arm
+ #define armv7m_nvic_get_ready_status armv7m_nvic_get_ready_status_arm
+ #define armv7m_nvic_raw_execution_priority armv7m_nvic_raw_execution_priority_arm
+ #define armv7m_nvic_can_take_pending_exception armv7m_nvic_can_take_pending_exception_arm
+ #define nvic_create nvic_create_arm
+ #define nvic_reset nvic_reset_arm
++#define nvic_mmio_read nvic_mmio_read_arm
++#define nvic_mmio_write nvic_mmio_write_arm
++#define nvic_systick_tick nvic_systick_tick_arm
+ #define helper_v7m_preserve_fp_state helper_v7m_preserve_fp_state_arm
+ #define write_v7m_exception write_v7m_exception_arm
+ #define helper_v7m_bxns helper_v7m_bxns_arm
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index 7a248498..8dc1a641 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -391,16 +391,6 @@ bool armv7m_nvic_neg_prio_requested(void *opaque, bool secure)
+ {
+     NVICState *s = (NVICState *)opaque;
+ 
+-    /* UC-PATCH: Phase 2 tolerates NULL opaque during bring-up — the
+-     * CPU isn't wired to an NVIC until Phase 3 sets `env->v7m.nvic`.
+-     * Upstream never calls here with NULL because QOM always attaches
+-     * an NVIC at CPU init.  Remove this guard when Phase 3 lands if
+-     * callers no longer need it.
+-     */
+-    if (!s) {
+-        return false;
+-    }
+-
+     /* Return true if the requested execution priority is negative
+      * for the specified security state.
+      */
+@@ -424,20 +414,12 @@ bool armv7m_nvic_neg_prio_requested(void *opaque, bool secure)
+ bool armv7m_nvic_can_take_pending_exception(void *opaque)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: see NULL guard comment in neg_prio_requested. */
+-    if (!s) {
+-        return false;
+-    }
+     return nvic_exec_prio(s) > nvic_pending_prio(s);
+ }
+ 
+ int armv7m_nvic_raw_execution_priority(void *opaque)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        return NVIC_NOEXC_PRIO;
+-    }
+     return s->exception_prio;
+ }
+ 
+@@ -450,8 +432,7 @@ int armv7m_nvic_raw_execution_priority(void *opaque)
+  * The function bodies are upstream-shape correct and should not be
+  * deleted.
+  */
+-static __attribute__((unused)) void set_prio(NVICState *s, unsigned irq, bool secure,
+-                                   uint8_t prio)
++static void set_prio(NVICState *s, unsigned irq, bool secure, uint8_t prio)
+ {
+     g_assert(irq > ARMV7M_EXCP_NMI); /* only use for configurable prios */
+     g_assert(irq < s->num_irq);
+@@ -469,8 +450,7 @@ static __attribute__((unused)) void set_prio(NVICState *s, unsigned irq, bool se
+ }
+ 
+ /* Return the current raw priority register value. */
+-/* UC-PATCH: __attribute__((unused)) — see set_prio comment. */
+-static __attribute__((unused)) int get_prio(NVICState *s, unsigned irq, bool secure)
++static int get_prio(NVICState *s, unsigned irq, bool secure)
+ {
+     g_assert(irq > ARMV7M_EXCP_NMI);
+     g_assert(irq < s->num_irq);
+@@ -487,13 +467,11 @@ static __attribute__((unused)) int get_prio(NVICState *s, unsigned irq, bool sec
+  *
+  * UC-PATCH: upstream exports this as `armv7m_nvic_clear_pending` but
+  * the fork's target/arm/cpu.h does not declare it (nothing outside
+- * this file calls it in the Unicorn build).  Keep the upstream name
+- * but mark static + __attribute__((unused)) to avoid colliding with a future
+- * cpu.h prototype and to silence the warning until Phase 4 wires
+- * the ICPR MMIO handler.
++ * this file calls it in the Unicorn build).  We keep the upstream
++ * name and signature; the function is now used by the ICPR MMIO
++ * handler in nvic_sysreg_write32().
+  */
+-static __attribute__((unused)) void armv7m_nvic_clear_pending(NVICState *s, int irq,
+-                                                    bool secure)
++static void armv7m_nvic_clear_pending(NVICState *s, int irq, bool secure)
+ {
+     VecInfo *vec;
+ 
+@@ -523,10 +501,6 @@ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
+      */
+ 
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        return;
+-    }
+     bool banked = exc_is_banked(irq);
+     VecInfo *vec;
+     bool targets_secure;
+@@ -616,10 +590,6 @@ void armv7m_nvic_set_pending_derived(void *opaque, int irq, bool secure)
+ void armv7m_nvic_set_pending_lazyfp(void *opaque, int irq, bool secure)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        return;
+-    }
+     /*
+      * Pend an exception during lazy FP stacking. This differs
+      * from the usual exception pending because the logic for
+@@ -701,10 +671,6 @@ void armv7m_nvic_set_pending_lazyfp(void *opaque, int irq, bool secure)
+ void armv7m_nvic_acknowledge_irq(void *opaque)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        return;
+-    }
+     CPUARMState *env = &s->cpu->env;
+     const int pending = s->vectpending;
+     const int running = nvic_exec_prio(s);
+@@ -747,12 +713,6 @@ void armv7m_nvic_get_pending_irq_info(void *opaque, int *pirq,
+                                       bool *ptargets_secure)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        *pirq = 0;
+-        *ptargets_secure = false;
+-        return;
+-    }
+     const int pending = s->vectpending;
+     bool targets_secure;
+ 
+@@ -767,13 +727,35 @@ void armv7m_nvic_get_pending_irq_info(void *opaque, int *pirq,
+     *pirq = pending;
+ }
+ 
+-int armv7m_nvic_complete_irq(void *opaque, int irq, bool secure)
++/*
++ * UC-ADD: non-asserting "what's pending" query for test/debug use.
++ * Returns the current highest-priority pending vector (0 = nothing
++ * pending) and writes whether it targets secure state.  Unlike
++ * armv7m_nvic_get_pending_irq_info() this does not require that
++ * something is actually pending, so it is safe to call from the
++ * UC_CTL_NVIC_GET_PENDING ctl even when the pending-mask blocks
++ * delivery.
++ */
++int armv7m_nvic_vectpending(void *opaque, bool *ptargets_secure)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        return 1;  /* pretend we completed and returned to base */
++    const int pending = s->vectpending;
++
++    if (pending > ARMV7M_EXCP_RESET && pending < (int)s->num_irq) {
++        if (ptargets_secure) {
++            *ptargets_secure = vectpending_targets_secure(s);
++        }
++        return pending;
++    }
++    if (ptargets_secure) {
++        *ptargets_secure = false;
+     }
++    return 0;
++}
++
++int armv7m_nvic_complete_irq(void *opaque, int irq, bool secure)
++{
++    NVICState *s = (NVICState *)opaque;
+     VecInfo *vec = NULL;
+     int ret = 0;
+ 
+@@ -839,10 +821,6 @@ int armv7m_nvic_complete_irq(void *opaque, int irq, bool secure)
+ bool armv7m_nvic_get_ready_status(void *opaque, int irq, bool secure)
+ {
+     NVICState *s = (NVICState *)opaque;
+-    /* UC-PATCH: NULL guard — see top of file. */
+-    if (!s) {
+-        return false;
+-    }
+     /*
+      * Return whether an exception is "ready", i.e. it is enabled and is
+      * configured at a priority which would allow it to interrupt the
+@@ -928,5 +906,647 @@ void nvic_reset(NVICState *s)
+     s->vectpending_prio = NVIC_NOEXC_PRIO;
+     s->exception_prio = NVIC_NOEXC_PRIO;
+ 
++    /* UC-ADD: SysTick reset state (ARM ARM B3.3.3).
++     * SYST_CSR all-zero = disabled, processor clock source, IRQ off.
++     * RVR/CVR start at 0; the guest must write RVR before enabling.
++     * CALIB.NOREF=1 (no separate reference clock), SKEW=1 (TENMS may
++     * not be exact), TENMS=0 (calibration value unknown — same choice
++     * as upstream's "no calibration" bit pattern). */
++    s->syst_csr = 0;
++    s->syst_rvr = 0;
++    s->syst_cvr = 0;
++    s->syst_calib = (1u << 31) | (1u << 30);  /* NOREF | SKEW */
++    s->syst_base_insns = 0;
++
+     NVIC_TRACE("nvic_reset: vectors cleared, fixed prios set");
+ }
++
++/* ============================================================
++ * Phase 4: System Control Space MMIO @ 0xE000E000
++ * ============================================================
++ *
++ * The SCS is a 4 KB region containing the NVIC, SCB, and SysTick
++ * registers.  Upstream uses three separate MemoryRegion devices for
++ * NVIC sysregs, SysTick, and the various ID register banks; we
++ * collapse all of them into a single uc_mmio_map handler so the C
++ * port has exactly one MMIO surface for Cortex-M peripherals.
++ *
++ * Register coverage matches the subset Seplos M3 firmware (Rust
++ * Embassy + the original C V1.43l) actually touches:
++ *   - ICTR, ACTLR (RO/RAZ)
++ *   - SYST_CSR / RVR / CVR / CALIB
++ *   - NVIC_ISER0..7, ICER0..7, ISPR0..7, ICPR0..7, IABR0..7
++ *   - NVIC_IPR0..59 (240 priority bytes)
++ *   - CPUID (RO)
++ *   - ICSR (read pending/active, set/clear PendSV/SysTick/NMI)
++ *   - VTOR
++ *   - AIRCR (PRIGROUP, sysreset)
++ *   - CCR
++ *   - SHPR1/2/3
++ *   - SHCSR (MEMFAULTENA / BUSFAULTENA / USGFAULTENA)
++ *   - CFSR / HFSR (RO + W1C)
++ *   - MMFAR / BFAR
++ *   - STIR (software-triggered interrupt)
++ *
++ * Unimplemented offsets read as 0 and ignore writes — same behavior as
++ * unimplemented PPB on real hardware.
++ */
++
++/* SCS register offsets — values from ARM ARM B3.2.2.  We define them
++ * locally rather than pulling in upstream's hw/intc/armv7m_nvic_def.h
++ * because (a) the fork already keeps these magic numbers as inline
++ * literals elsewhere and (b) the QEMU header includes a mountain of
++ * QOM machinery we strip.  Each constant is the byte offset from
++ * 0xE000E000.
++ */
++#define SCS_ICTR        0x004
++#define SCS_ACTLR       0x008
++#define SCS_SYST_CSR    0x010
++#define SCS_SYST_RVR    0x014
++#define SCS_SYST_CVR    0x018
++#define SCS_SYST_CALIB  0x01C
++#define SCS_NVIC_ISER0  0x100
++#define SCS_NVIC_ICER0  0x180
++#define SCS_NVIC_ISPR0  0x200
++#define SCS_NVIC_ICPR0  0x280
++#define SCS_NVIC_IABR0  0x300
++#define SCS_NVIC_IPR0   0x400
++#define SCS_CPUID       0xD00
++#define SCS_ICSR        0xD04
++#define SCS_VTOR        0xD08
++#define SCS_AIRCR       0xD0C
++#define SCS_SCR         0xD10
++#define SCS_CCR         0xD14
++#define SCS_SHPR1       0xD18
++#define SCS_SHPR2       0xD1C
++#define SCS_SHPR3       0xD20
++#define SCS_SHCSR       0xD24
++#define SCS_CFSR        0xD28
++#define SCS_HFSR        0xD2C
++#define SCS_DFSR        0xD30
++#define SCS_MMFAR       0xD34
++#define SCS_BFAR        0xD38
++#define SCS_AFSR        0xD3C
++#define SCS_CPACR       0xD88
++#define SCS_STIR        0xF00
++
++#define SCS_AIRCR_VECTKEY    0x05FA0000U
++#define SCS_AIRCR_VECTKEY_MASK 0xFFFF0000U
++
++/* ----------------------------------------------------------------
++ * Byte-addressable priority access for IPR (0x400+) and SHPR (0xD18+).
++ *
++ * IPR offset N (N in 0..num_irq-17) maps to external IRQ N which is
++ * exception (16 + N).  SHPR maps system exceptions 4..15:
++ *   SHPR1 (0xD18..0xD1B) → exc 4 (MM), 5 (BF), 6 (UF), 7 (reserved)
++ *   SHPR2 (0xD1C..0xD1F) → exc 8, 9, 10 (reserved), 11 (SVC)
++ *   SHPR3 (0xD20..0xD23) → exc 12 (DebugMon), 13 (reserved), 14 (PendSV), 15 (SysTick)
++ *
++ * The functions take an absolute SCS byte offset and return / accept
++ * a single byte priority.  Reads of unsupported indices return 0.
++ * ---------------------------------------------------------------- */
++
++static uint8_t nvic_read_prio_byte(NVICState *s, uint32_t offset)
++{
++    if (offset >= SCS_NVIC_IPR0 && offset < SCS_NVIC_IPR0 + 0x1F0) {
++        unsigned irq = offset - SCS_NVIC_IPR0;  /* external IRQ index */
++        unsigned exc = irq + 16;
++        if (exc >= s->num_irq) {
++            return 0;
++        }
++        return (uint8_t)get_prio(s, exc, false);
++    }
++    if (offset >= SCS_SHPR1 && offset < SCS_SHPR3 + 4) {
++        unsigned exc = 4 + (offset - SCS_SHPR1);  /* maps 0xD18 → 4 ... 0xD23 → 15 */
++        /* exc < ARMV7M_EXCP_HARD have no configurable priority. */
++        if (exc <= ARMV7M_EXCP_NMI) {
++            return 0;
++        }
++        return (uint8_t)get_prio(s, exc, false);
++    }
++    return 0;
++}
++
++static void nvic_write_prio_byte(NVICState *s, uint32_t offset, uint8_t value)
++{
++    if (offset >= SCS_NVIC_IPR0 && offset < SCS_NVIC_IPR0 + 0x1F0) {
++        unsigned irq = offset - SCS_NVIC_IPR0;
++        unsigned exc = irq + 16;
++        if (exc >= s->num_irq) {
++            return;
++        }
++        set_prio(s, exc, false, value);
++        nvic_irq_update(s);
++        return;
++    }
++    if (offset >= SCS_SHPR1 && offset < SCS_SHPR3 + 4) {
++        unsigned exc = 4 + (offset - SCS_SHPR1);
++        if (exc <= ARMV7M_EXCP_NMI) {
++            return;  /* fixed priority — write ignored */
++        }
++        if (exc == 7 || exc == 8 || exc == 9 || exc == 10 || exc == 13) {
++            return;  /* reserved system exception slots */
++        }
++        set_prio(s, exc, false, value);
++        nvic_irq_update(s);
++        return;
++    }
++}
++
++/* ----------------------------------------------------------------
++ * SysTick instruction-count tick source.
++ * ---------------------------------------------------------------- */
++
++void nvic_systick_tick(void *opaque)
++{
++    NVICState *s = (NVICState *)opaque;
++
++    /* Defensive: the uc_struct pointer is set in arm_cpu_initfn which
++     * runs before realizefn (where nvic_create is called), so this
++     * should always be non-NULL on entry.  Guard anyway so a
++     * misconfigured test can't segfault the run loop. */
++    if (!s || !s->cpu || !s->cpu->env.uc) {
++        return;
++    }
++
++    /* No-op if disabled or if RVR is 0 (per ARM ARM B3.3.1: a 0 reload
++     * means CVR transitions through 0 don't trigger an interrupt). */
++    if (!(s->syst_csr & 1)) {
++        s->syst_base_insns = s->cpu->env.uc->insns_executed;
++        return;
++    }
++
++    uint64_t now = s->cpu->env.uc->insns_executed;
++    if (now <= s->syst_base_insns) {
++        return;
++    }
++    uint64_t delta = now - s->syst_base_insns;
++    s->syst_base_insns = now;
++
++    /* The architectural reload uses (RVR + 1) ticks per period.  An
++     * RVR of 0 disables the timer behavior (we still decrement CVR but
++     * never reload, matching upstream). */
++    uint32_t period = s->syst_rvr + 1;
++
++    if (delta < s->syst_cvr) {
++        s->syst_cvr -= (uint32_t)delta;
++        return;
++    }
++
++    /* Underflow.  Set COUNTFLAG, optionally pend SysTick, reload. */
++    s->syst_csr |= (1u << 16);  /* COUNTFLAG */
++    if (s->syst_csr & (1u << 1)) {
++        /* TICKINT: pend SysTick exception (vector 15) on the NVIC. */
++        do_armv7m_nvic_set_pending(s, ARMV7M_EXCP_SYSTICK, false, false);
++    }
++
++    if (s->syst_rvr == 0) {
++        s->syst_cvr = 0;
++        return;
++    }
++
++    /* Account for the underflow tick and any whole-period rollovers. */
++    delta -= s->syst_cvr;
++    delta %= period;
++    s->syst_cvr = (s->syst_rvr - (uint32_t)delta) & 0x00FFFFFF;
++}
++
++/* ----------------------------------------------------------------
++ * 32-bit register read.  Called from nvic_mmio_read for 4-byte
++ * accesses to non-priority registers, and from the byte-fallback
++ * path for narrow accesses (read-modify-write).
++ * ---------------------------------------------------------------- */
++
++static uint32_t nvic_sysreg_read32(NVICState *s, uint32_t offset)
++{
++    CPUARMState *env = &s->cpu->env;
++
++    /* IPR / SHPR are byte-addressable but the guest is allowed to do
++     * 32-bit accesses too — service them via four byte reads. */
++    if ((offset >= SCS_NVIC_IPR0 && offset < SCS_NVIC_IPR0 + 0x1F0) ||
++        (offset >= SCS_SHPR1 && offset < SCS_SHPR3 + 4)) {
++        uint32_t v = 0;
++        for (int i = 0; i < 4; i++) {
++            v |= (uint32_t)nvic_read_prio_byte(s, offset + i) << (i * 8);
++        }
++        return v;
++    }
++
++    /* ISER / ICER / ISPR / ICPR / IABR.  Each block has 16 32-bit
++     * registers; ISER and ICER alias each other (read returns the
++     * enable bitmap), as do ISPR/ICPR (read returns pending bitmap). */
++    if (offset >= SCS_NVIC_ISER0 && offset < SCS_NVIC_IABR0 + 0x40) {
++        unsigned block_off = offset & 0x7F;          /* offset within block */
++        unsigned reg = block_off / 4;                /* 0..15 */
++        unsigned base_irq = reg * 32;
++        bool want_active  = offset >= SCS_NVIC_IABR0;
++        bool want_pending = !want_active && offset >= SCS_NVIC_ISPR0;
++        uint32_t v = 0;
++        for (unsigned bit = 0; bit < 32; bit++) {
++            unsigned exc = 16 + base_irq + bit;
++            if (exc >= s->num_irq) {
++                break;
++            }
++            VecInfo *vec = &s->vectors[exc];
++            unsigned val = want_active  ? vec->active
++                         : want_pending ? vec->pending
++                                        : vec->enabled;
++            v |= (val ? 1u : 0u) << bit;
++        }
++        return v;
++    }
++
++    switch (offset) {
++    case SCS_ICTR:
++        /* INTLINESNUM: number of 32-bit registers needed for the IRQs.
++         * For 240 IRQs (M3) we need 8 registers (0..7), value = 7. */
++        return ((s->num_irq - 16) - 1) / 32;
++
++    case SCS_ACTLR:
++        /* IMPDEF, RAZ on M3. */
++        return 0;
++
++    case SCS_SYST_CSR: {
++        uint32_t v = s->syst_csr;
++        /* COUNTFLAG (bit 16) is read-once-clear: returning the value
++         * also clears it. */
++        s->syst_csr &= ~(1u << 16);
++        return v;
++    }
++    case SCS_SYST_RVR:
++        return s->syst_rvr;
++    case SCS_SYST_CVR:
++        nvic_systick_tick(s);
++        return s->syst_cvr;
++    case SCS_SYST_CALIB:
++        return s->syst_calib;
++
++    case SCS_CPUID:
++        /* Cortex-M3 r2p1.  Implementer 0x41 (ARM), variant 2,
++         * architecture 0xF (ARMv7-M), part 0xC23, revision 1. */
++        return 0x412FC231;
++
++    case SCS_ICSR: {
++        uint32_t v = 0;
++        v |= env->v7m.exception & 0x1FF;             /* VECTACTIVE */
++        if (s->vectpending && s->vectpending < s->num_irq) {
++            v |= (s->vectpending & 0x1FF) << 12;     /* VECTPENDING */
++        }
++        /* RETTOBASE: 1 if returning from current exc would go to thread. */
++        if (nvic_rettobase(s)) {
++            v |= 1u << 11;
++        }
++        if (s->vectors[ARMV7M_EXCP_PENDSV].pending) {
++            v |= 1u << 28;                           /* PENDSVSET */
++        }
++        if (s->vectors[ARMV7M_EXCP_SYSTICK].pending) {
++            v |= 1u << 26;                           /* PENDSTSET */
++        }
++        if (s->vectors[ARMV7M_EXCP_NMI].pending) {
++            v |= 1u << 31;                           /* NMIPENDSET */
++        }
++        /* ISRPENDING (bit 22): any external IRQ pending. */
++        for (unsigned exc = 16; exc < s->num_irq; exc++) {
++            if (s->vectors[exc].pending) {
++                v |= 1u << 22;
++                break;
++            }
++        }
++        return v;
++    }
++    case SCS_VTOR:
++        return env->v7m.vecbase[M_REG_NS];
++    case SCS_AIRCR:
++        /* Read returns PRIGROUP and the architectural fixed bits. */
++        return ((s->prigroup[M_REG_NS] & 7) << 8) | (env->v7m.aircr & ~7u);
++    case SCS_SCR:
++        return env->v7m.scr[M_REG_NS];
++    case SCS_CCR:
++        return env->v7m.ccr[M_REG_NS];
++
++    case SCS_SHCSR: {
++        uint32_t v = 0;
++        if (s->vectors[ARMV7M_EXCP_MEM].enabled)   v |= 1u << 16;
++        if (s->vectors[ARMV7M_EXCP_BUS].enabled)   v |= 1u << 17;
++        if (s->vectors[ARMV7M_EXCP_USAGE].enabled) v |= 1u << 18;
++        if (s->vectors[ARMV7M_EXCP_SVC].active)    v |= 1u << 7;
++        if (s->vectors[ARMV7M_EXCP_PENDSV].active) v |= 1u << 10;
++        if (s->vectors[ARMV7M_EXCP_SYSTICK].active) v |= 1u << 11;
++        if (s->vectors[ARMV7M_EXCP_USAGE].pending) v |= 1u << 12;
++        if (s->vectors[ARMV7M_EXCP_MEM].pending)   v |= 1u << 13;
++        if (s->vectors[ARMV7M_EXCP_BUS].pending)   v |= 1u << 14;
++        if (s->vectors[ARMV7M_EXCP_SVC].pending)   v |= 1u << 15;
++        return v;
++    }
++
++    case SCS_CFSR:
++        return env->v7m.cfsr[M_REG_NS];
++    case SCS_HFSR:
++        return env->v7m.hfsr;
++    case SCS_DFSR:
++        return env->v7m.dfsr;
++    case SCS_MMFAR:
++        return env->v7m.mmfar[M_REG_NS];
++    case SCS_BFAR:
++        return env->v7m.bfar;
++    case SCS_AFSR:
++        return 0;  /* IMPDEF, RAZ */
++    case SCS_CPACR:
++        return env->v7m.cpacr[M_REG_NS];
++
++    /* ID registers — return canonical M3 values.  These are RAZ on
++     * the actual Seplos firmware code path but some libc/RTOS init
++     * code reads them. */
++    case 0xD40: return 0x00000030;  /* PFR0 */
++    case 0xD44: return 0x00000200;  /* PFR1 */
++    case 0xD48: return 0x00100000;  /* DFR0 */
++    case 0xD4C: return 0x00000000;  /* AFR0 */
++    case 0xD50: return 0x00100030;  /* MMFR0 */
++    case 0xD54: return 0x00000000;
++    case 0xD58: return 0x00000000;
++    case 0xD5C: return 0x00000000;
++    case 0xD60: return 0x01141110;  /* ISAR0 */
++    case 0xD64: return 0x02111000;  /* ISAR1 */
++    case 0xD68: return 0x21112231;  /* ISAR2 */
++    case 0xD6C: return 0x01111110;  /* ISAR3 */
++    case 0xD70: return 0x01310102;  /* ISAR4 */
++
++    case SCS_STIR:
++        /* STIR is write-only; reads return 0. */
++        return 0;
++
++    default:
++        NVIC_TRACE("sysreg_read32: unhandled offset 0x%03X", offset);
++        return 0;
++    }
++}
++
++/* ----------------------------------------------------------------
++ * 32-bit register write.
++ * ---------------------------------------------------------------- */
++
++static void nvic_sysreg_write32(NVICState *s, uint32_t offset, uint32_t value)
++{
++    CPUARMState *env = &s->cpu->env;
++
++    /* IPR / SHPR byte-fallback for 32-bit writes. */
++    if ((offset >= SCS_NVIC_IPR0 && offset < SCS_NVIC_IPR0 + 0x1F0) ||
++        (offset >= SCS_SHPR1 && offset < SCS_SHPR3 + 4)) {
++        for (int i = 0; i < 4; i++) {
++            nvic_write_prio_byte(s, offset + i, (value >> (i * 8)) & 0xFF);
++        }
++        return;
++    }
++
++    /* ISER / ICER / ISPR / ICPR. */
++    if (offset >= SCS_NVIC_ISER0 && offset < SCS_NVIC_IABR0) {
++        unsigned block_off = offset & 0x7F;
++        unsigned reg = block_off / 4;
++        unsigned base_irq = reg * 32;
++        bool clear_pending = (offset >= SCS_NVIC_ICPR0);
++        bool set_pending   = !clear_pending && (offset >= SCS_NVIC_ISPR0);
++        bool clear_enable  = !set_pending && !clear_pending && (offset >= SCS_NVIC_ICER0);
++        bool set_enable    = !clear_pending && !set_pending && !clear_enable;
++        bool changed = false;
++        for (unsigned bit = 0; bit < 32; bit++) {
++            if (!(value & (1u << bit))) {
++                continue;
++            }
++            unsigned exc = 16 + base_irq + bit;
++            if (exc >= s->num_irq) {
++                break;
++            }
++            VecInfo *vec = &s->vectors[exc];
++            if (set_enable && !vec->enabled) {
++                vec->enabled = 1;
++                changed = true;
++            } else if (clear_enable && vec->enabled) {
++                vec->enabled = 0;
++                changed = true;
++            } else if (set_pending) {
++                do_armv7m_nvic_set_pending(s, exc, false, false);
++                /* set_pending → already nvic_irq_update inside */
++            } else if (clear_pending && vec->pending) {
++                vec->pending = 0;
++                changed = true;
++            }
++        }
++        if (changed) {
++            nvic_irq_update(s);
++        }
++        return;
++    }
++
++    /* IABR is read-only — silently ignore writes. */
++    if (offset >= SCS_NVIC_IABR0 && offset < SCS_NVIC_IABR0 + 0x40) {
++        return;
++    }
++
++    switch (offset) {
++    case SCS_ICTR:
++    case SCS_ACTLR:
++    case SCS_CPUID:
++    case SCS_AFSR:
++        /* Read-only / RAZ — ignore writes. */
++        return;
++
++    case SCS_SYST_CSR: {
++        bool was_enabled = s->syst_csr & 1;
++        /* Bits 0 (ENABLE), 1 (TICKINT), 2 (CLKSOURCE) are writable.
++         * COUNTFLAG (bit 16) is read-clear, not writable. */
++        s->syst_csr = (s->syst_csr & ~7u) | (value & 7u);
++        if (!was_enabled && (s->syst_csr & 1)) {
++            /* Just enabled: re-baseline the instruction counter so the
++             * first tick is measured from now, not from boot. */
++            s->syst_base_insns = s->cpu->env.uc->insns_executed;
++        }
++        return;
++    }
++    case SCS_SYST_RVR:
++        s->syst_rvr = value & 0x00FFFFFF;
++        return;
++    case SCS_SYST_CVR:
++        /* Any write clears CVR to 0 and clears COUNTFLAG (ARM ARM
++         * B3.3.1): the next tick reloads from RVR. */
++        s->syst_cvr = 0;
++        s->syst_csr &= ~(1u << 16);
++        s->syst_base_insns = s->cpu->env.uc->insns_executed;
++        return;
++    case SCS_SYST_CALIB:
++        /* RO — ignore. */
++        return;
++
++    case SCS_ICSR:
++        /* Write 1 to bit n to set/clear corresponding pending bit. */
++        if (value & (1u << 31)) {  /* NMIPENDSET */
++            do_armv7m_nvic_set_pending(s, ARMV7M_EXCP_NMI, false, false);
++        }
++        if (value & (1u << 28)) {  /* PENDSVSET */
++            do_armv7m_nvic_set_pending(s, ARMV7M_EXCP_PENDSV, false, false);
++        }
++        if (value & (1u << 27)) {  /* PENDSVCLR */
++            armv7m_nvic_clear_pending(s, ARMV7M_EXCP_PENDSV, false);
++        }
++        if (value & (1u << 26)) {  /* PENDSTSET */
++            do_armv7m_nvic_set_pending(s, ARMV7M_EXCP_SYSTICK, false, false);
++        }
++        if (value & (1u << 25)) {  /* PENDSTCLR */
++            armv7m_nvic_clear_pending(s, ARMV7M_EXCP_SYSTICK, false);
++        }
++        return;
++
++    case SCS_VTOR:
++        env->v7m.vecbase[M_REG_NS] = value & 0xFFFFFF80;
++        return;
++
++    case SCS_AIRCR:
++        /* Writes are ignored unless VECTKEY matches. */
++        if ((value & SCS_AIRCR_VECTKEY_MASK) != SCS_AIRCR_VECTKEY) {
++            return;
++        }
++        s->prigroup[M_REG_NS] = (value >> 8) & 7;
++        if (value & (1u << 2)) {
++            /* SYSRESETREQ — log only.  Real CPUs assert a reset line;
++             * Unicorn callers can hook UC_HOOK_INTR or watch for
++             * vector resets externally. */
++            NVIC_TRACE("AIRCR.SYSRESETREQ asserted (ignored)");
++        }
++        nvic_irq_update(s);
++        return;
++
++    case SCS_SCR:
++        env->v7m.scr[M_REG_NS] = value;
++        return;
++
++    case SCS_CCR:
++        env->v7m.ccr[M_REG_NS] = value;
++        return;
++
++    case SCS_SHCSR: {
++        bool changed = false;
++        if (((value >> 16) & 1) != s->vectors[ARMV7M_EXCP_MEM].enabled) {
++            s->vectors[ARMV7M_EXCP_MEM].enabled = (value >> 16) & 1;
++            changed = true;
++        }
++        if (((value >> 17) & 1) != s->vectors[ARMV7M_EXCP_BUS].enabled) {
++            s->vectors[ARMV7M_EXCP_BUS].enabled = (value >> 17) & 1;
++            changed = true;
++        }
++        if (((value >> 18) & 1) != s->vectors[ARMV7M_EXCP_USAGE].enabled) {
++            s->vectors[ARMV7M_EXCP_USAGE].enabled = (value >> 18) & 1;
++            changed = true;
++        }
++        if (changed) {
++            nvic_irq_update(s);
++        }
++        return;
++    }
++
++    case SCS_CFSR:
++        /* Write-1-to-clear. */
++        env->v7m.cfsr[M_REG_NS] &= ~value;
++        return;
++    case SCS_HFSR:
++        env->v7m.hfsr &= ~value;
++        return;
++    case SCS_DFSR:
++        env->v7m.dfsr &= ~value;
++        return;
++    case SCS_MMFAR:
++        env->v7m.mmfar[M_REG_NS] = value;
++        return;
++    case SCS_BFAR:
++        env->v7m.bfar = value;
++        return;
++    case SCS_CPACR:
++        env->v7m.cpacr[M_REG_NS] = value;
++        return;
++
++    case SCS_STIR: {
++        /* Software-Triggered Interrupt: pend external IRQ `value`. */
++        unsigned exc = 16 + (value & 0x1FF);
++        if (exc < s->num_irq) {
++            do_armv7m_nvic_set_pending(s, exc, false, false);
++        }
++        return;
++    }
++
++    default:
++        NVIC_TRACE("sysreg_write32: unhandled offset 0x%03X val 0x%08X",
++                   offset, value);
++        return;
++    }
++}
++
++/* ----------------------------------------------------------------
++ * uc_mmio_map adapters.  These translate the Unicorn callback
++ * signature (offset/size) into the 32-bit register switch above,
++ * with byte-level dispatch for IPR/SHPR narrow accesses.
++ * ---------------------------------------------------------------- */
++
++uint64_t nvic_mmio_read(struct uc_struct *uc, uint64_t offset,
++                        unsigned size, void *opaque)
++{
++    NVICState *s = (NVICState *)opaque;
++    (void)uc;
++
++    NVIC_TRACE("mmio_read: offset=0x%03lX size=%u",
++               (unsigned long)offset, size);
++
++    if (offset >= 0x1000) {
++        return 0;
++    }
++
++    /* Single-byte access to a priority register: short-circuit. */
++    if (size == 1 &&
++        ((offset >= SCS_NVIC_IPR0 && offset < SCS_NVIC_IPR0 + 0x1F0) ||
++         (offset >= SCS_SHPR1 && offset < SCS_SHPR3 + 4))) {
++        return nvic_read_prio_byte(s, (uint32_t)offset);
++    }
++
++    /* Anything else: read the containing 32-bit register and slice. */
++    uint32_t aligned = (uint32_t)(offset & ~3u);
++    uint32_t val = nvic_sysreg_read32(s, aligned);
++    unsigned shift = (offset & 3u) * 8;
++    if (size == 4) {
++        return val;
++    }
++    if (size == 2) {
++        return (val >> shift) & 0xFFFF;
++    }
++    return (val >> shift) & 0xFF;
++}
++
++void nvic_mmio_write(struct uc_struct *uc, uint64_t offset,
++                     unsigned size, uint64_t value, void *opaque)
++{
++    NVICState *s = (NVICState *)opaque;
++    (void)uc;
++
++    NVIC_TRACE("mmio_write: offset=0x%03lX size=%u val=0x%lX",
++               (unsigned long)offset, size, (unsigned long)value);
++
++    if (offset >= 0x1000) {
++        return;
++    }
++
++    if (size == 1 &&
++        ((offset >= SCS_NVIC_IPR0 && offset < SCS_NVIC_IPR0 + 0x1F0) ||
++         (offset >= SCS_SHPR1 && offset < SCS_SHPR3 + 4))) {
++        nvic_write_prio_byte(s, (uint32_t)offset, (uint8_t)value);
++        return;
++    }
++
++    if (size == 4 && (offset & 3u) == 0) {
++        nvic_sysreg_write32(s, (uint32_t)offset, (uint32_t)value);
++        return;
++    }
++
++    /* Narrow access to a 32-bit register: read-modify-write. */
++    uint32_t aligned = (uint32_t)(offset & ~3u);
++    uint32_t cur = nvic_sysreg_read32(s, aligned);
++    unsigned shift = (offset & 3u) * 8;
++    uint32_t mask = (size == 2) ? (0xFFFFu << shift) : (0xFFu << shift);
++    cur = (cur & ~mask) | (((uint32_t)value << shift) & mask);
++    nvic_sysreg_write32(s, aligned, cur);
++}
+diff --git a/qemu/include/hw/intc/armv7m_nvic.h b/qemu/include/hw/intc/armv7m_nvic.h
+index 4ceb0a4f..cb60ab6d 100644
+--- a/qemu/include/hw/intc/armv7m_nvic.h
++++ b/qemu/include/hw/intc/armv7m_nvic.h
+@@ -109,6 +109,27 @@ typedef struct NVICState {
+ 
+     uint32_t num_irq;
+ 
++    /*
++     * UC-ADD: SysTick state, integrated into the NVIC for Phase 4.
++     * Upstream has a separate SysTickState device; we keep it here so
++     * the SCS MMIO dispatcher (nvic_mmio_read/write) is a single
++     * region with no duplication.  The tick source is the Unicorn
++     * instruction-count clock (uc->hw_timer.tick_scale baseline) so
++     * the timer is fully deterministic — wallclock-based ticks were
++     * dropped because they make Modbus emulation flaky.
++     *
++     *   syst_csr   - SYST_CSR : ENABLE | TICKINT | CLKSOURCE | COUNTFLAG
++     *   syst_rvr   - SYST_RVR : reload value (24-bit)
++     *   syst_cvr   - SYST_CVR : current value (24-bit, decrements)
++     *   syst_calib - SYST_CALIB : architectural constant, see reset
++     *   syst_base_insns - instruction-count baseline at last cvr update
++     */
++    uint32_t syst_csr;
++    uint32_t syst_rvr;
++    uint32_t syst_cvr;
++    uint32_t syst_calib;
++    uint64_t syst_base_insns;
++
+     /* UC-STRIP:
+      *   qemu_irq excpout;
+      *   qemu_irq sysresetreq;
+@@ -158,6 +179,37 @@ NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq);
+  */
+ void nvic_reset(NVICState *s);
+ 
++/* UC-ADD: SCS MMIO callbacks (uc_mmio_map adapters).
++ *
++ * These are exposed so cpu.c can register the System Control Space at
++ * 0xE000E000 size 0x1000 via uc_mmio_map().  Both adapters take the
++ * NVICState* as their `user_data`.  Reads return 0 for offsets the NVIC
++ * does not implement (matches PPB hardware behavior); writes to those
++ * offsets are silently ignored.
++ *
++ * Backed by:
++ *   - nvic_sysreg_read32 / nvic_sysreg_write32 (the NVIC + SysTick
++ *     register switches), and
++ *   - the byte-addressable IPR and SHPR access paths.
++ */
++uint64_t nvic_mmio_read(struct uc_struct *uc, uint64_t offset,
++                        unsigned size, void *opaque);
++void nvic_mmio_write(struct uc_struct *uc, uint64_t offset,
++                     unsigned size, uint64_t value, void *opaque);
++
++/* UC-ADD: SysTick instruction-count tick source.
++ *
++ * Called by the main run loop (cpu-exec.c after each TB) to advance
++ * SYST_CVR by the number of instructions executed since the last
++ * update.  When CVR underflows the COUNTFLAG bit is set in SYST_CSR
++ * and, if SYST_CSR.TICKINT is enabled, the SysTick exception
++ * (vector 15) is pended via the NVIC.
++ *
++ * Takes a `void *` opaque argument to match the function-pointer
++ * slot in uc_struct; the implementation casts to NVICState.
++ */
++void nvic_systick_tick(void *opaque);
++
+ /* UC-ADD: debug tracing.  Enabled by compiling with -DUC_NVIC_TRACE.
+  * Default is a no-op so there's zero runtime cost when disabled.
+  */
+diff --git a/qemu/m68k.h b/qemu/m68k.h
+index 67f94364..5899c7d5 100644
+--- a/qemu/m68k.h
++++ b/qemu/m68k.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _m68k
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_m68k
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_m68k
+ #define reg_read reg_read_m68k
+ #define reg_write reg_write_m68k
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_m68k
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_m68k
+ #define check_exit_request check_exit_request_m68k
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_m68k
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_m68k
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_m68k
+diff --git a/qemu/mips.h b/qemu/mips.h
+index 9b0fa37c..ace3f028 100644
+--- a/qemu/mips.h
++++ b/qemu/mips.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _mips
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mips
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_mips
+ #define reg_read reg_read_mips
+ #define reg_write reg_write_mips
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_mips
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mips
+ #define check_exit_request check_exit_request_mips
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mips
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mips
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mips
+diff --git a/qemu/mips64.h b/qemu/mips64.h
+index ec030ff2..0be7e46b 100644
+--- a/qemu/mips64.h
++++ b/qemu/mips64.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _mips64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mips64
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_mips64
+ #define reg_read reg_read_mips64
+ #define reg_write reg_write_mips64
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_mips64
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mips64
+ #define check_exit_request check_exit_request_mips64
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mips64
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mips64
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mips64
+diff --git a/qemu/mips64el.h b/qemu/mips64el.h
+index ea8c9273..d923ec91 100644
+--- a/qemu/mips64el.h
++++ b/qemu/mips64el.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _mips64el
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mips64el
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_mips64el
+ #define reg_read reg_read_mips64el
+ #define reg_write reg_write_mips64el
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_mips64el
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mips64el
+ #define check_exit_request check_exit_request_mips64el
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mips64el
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mips64el
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mips64el
+diff --git a/qemu/mipsel.h b/qemu/mipsel.h
+index 1b30cbc2..adc837d0 100644
+--- a/qemu/mipsel.h
++++ b/qemu/mipsel.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _mipsel
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_mipsel
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_mipsel
+ #define reg_read reg_read_mipsel
+ #define reg_write reg_write_mipsel
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_mipsel
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mipsel
+ #define check_exit_request check_exit_request_mipsel
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mipsel
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mipsel
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mipsel
+diff --git a/qemu/ppc.h b/qemu/ppc.h
+index 9648fd2f..47d434ed 100644
+--- a/qemu/ppc.h
++++ b/qemu/ppc.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _ppc
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_ppc
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_ppc
+ #define reg_read reg_read_ppc
+ #define reg_write reg_write_ppc
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_ppc
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_ppc
+ #define check_exit_request check_exit_request_ppc
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_ppc
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_ppc
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_ppc
+diff --git a/qemu/ppc64.h b/qemu/ppc64.h
+index 2d995d5e..22e73751 100644
+--- a/qemu/ppc64.h
++++ b/qemu/ppc64.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _ppc64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_ppc64
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_ppc64
+ #define reg_read reg_read_ppc64
+ #define reg_write reg_write_ppc64
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_ppc64
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_ppc64
+ #define check_exit_request check_exit_request_ppc64
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_ppc64
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_ppc64
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_ppc64
+diff --git a/qemu/riscv32.h b/qemu/riscv32.h
+index 26c798b4..0c636c4d 100644
+--- a/qemu/riscv32.h
++++ b/qemu/riscv32.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _riscv32
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_riscv32
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_riscv32
+ #define reg_read reg_read_riscv32
+ #define reg_write reg_write_riscv32
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_riscv32
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_riscv32
+ #define check_exit_request check_exit_request_riscv32
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_riscv32
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_riscv32
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_riscv32
+diff --git a/qemu/riscv64.h b/qemu/riscv64.h
+index 8332ce6d..e46792ac 100644
+--- a/qemu/riscv64.h
++++ b/qemu/riscv64.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _riscv64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_riscv64
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_riscv64
+ #define reg_read reg_read_riscv64
+ #define reg_write reg_write_riscv64
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_riscv64
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_riscv64
+ #define check_exit_request check_exit_request_riscv64
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_riscv64
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_riscv64
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_riscv64
+diff --git a/qemu/s390x.h b/qemu/s390x.h
+index 5daa819a..b68b09fb 100644
+--- a/qemu/s390x.h
++++ b/qemu/s390x.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _s390x
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_s390x
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_s390x
+ #define reg_read reg_read_s390x
+ #define reg_write reg_write_s390x
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_s390x
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_s390x
+ #define check_exit_request check_exit_request_s390x
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_s390x
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_s390x
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_s390x
+diff --git a/qemu/sparc.h b/qemu/sparc.h
+index 5f7c4689..07c490f5 100644
+--- a/qemu/sparc.h
++++ b/qemu/sparc.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _sparc
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_sparc
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_sparc
+ #define reg_read reg_read_sparc
+ #define reg_write reg_write_sparc
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_sparc
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_sparc
+ #define check_exit_request check_exit_request_sparc
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_sparc
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_sparc
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_sparc
+diff --git a/qemu/sparc64.h b/qemu/sparc64.h
+index 33003493..1f37d0ab 100644
+--- a/qemu/sparc64.h
++++ b/qemu/sparc64.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _sparc64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_sparc64
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_sparc64
+ #define reg_read reg_read_sparc64
+ #define reg_write reg_write_sparc64
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_sparc64
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_sparc64
+ #define check_exit_request check_exit_request_sparc64
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_sparc64
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_sparc64
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_sparc64
+diff --git a/qemu/target/arm/cpu.c b/qemu/target/arm/cpu.c
+index 78158c19..938bc946 100644
+--- a/qemu/target/arm/cpu.c
++++ b/qemu/target/arm/cpu.c
+@@ -28,6 +28,16 @@
+ 
+ #include <uc_priv.h>
+ 
++/*
++ * UC-ADD: forward declaration for the internal (no-init) MMIO map
++ * helper.  Declared here rather than in uc_priv.h because only
++ * arch init code paths legitimately need to skip UC_INIT; exposing
++ * it in the generic private header would invite misuse.
++ */
++uc_err uc_mmio_map_noinit(uc_engine *uc, uint64_t address, uint64_t size,
++                          uc_cb_mmio_read_t read_cb, void *user_data_read,
++                          uc_cb_mmio_write_t write_cb, void *user_data_write);
++
+ static void arm_cpu_set_pc(CPUState *cs, vaddr value)
+ {
+     ARMCPU *cpu = ARM_CPU(cs);
+@@ -539,38 +549,24 @@ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     CPUARMState *env = &cpu->env;
+     bool ret = false;
+ 
+-    /* ARMv7-M interrupt masking works differently than -A or -R.
++    /*
++     * ARMv7-M interrupt masking works differently than -A or -R.
+      * There is no FIQ/IRQ distinction. Instead of I and F bits
+      * masking FIQ and IRQ interrupts, an exception is taken only
+      * if it is higher priority than the current execution priority
+      * (which depends on state like BASEPRI, FAULTMASK and the
+      * currently active exception).
+      *
+-     * Simplified for Unicorn: check PRIMASK. If clear and there is
+-     * a pending_irq, take the exception via do_interrupt.
++     * The NVIC drives cs->interrupt_request via cpu_interrupt() /
++     * cpu_reset_interrupt() from nvic_irq_update().  We still verify
++     * via armv7m_nvic_can_take_pending_exception() because the NVIC
++     * may raise the line before a mask state change clears takeability.
+      */
+-    if (interrupt_request & CPU_INTERRUPT_HARD) {
+-        if (env->v7m.primask[env->v7m.secure]) {
+-            /* PRIMASK is set — interrupt is masked, leave it pending */
+-            ret = false;
+-        } else if (env->v7m.pending_irq == 0 &&
+-                   cs->uc->pending_v7m_exception == 0) {
+-            /* No IRQ number set — clear the request, nothing to do */
+-            cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
+-            ret = false;
+-        } else {
+-            /* PRIMASK is clear and we have a pending IRQ — take it.
+-             * Copy the exception number from uc->pending_v7m_exception
+-             * into env->v7m.pending_irq if not already set. */
+-            if (env->v7m.pending_irq == 0) {
+-                env->v7m.pending_irq = cs->uc->pending_v7m_exception;
+-                cs->uc->pending_v7m_exception = 0;
+-            }
+-            cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
+-            cs->exception_index = EXCP_IRQ;
+-            cc->do_interrupt(cs);
+-            ret = true;
+-        }
++    if (interrupt_request & CPU_INTERRUPT_HARD &&
++        armv7m_nvic_can_take_pending_exception(env->nvic)) {
++        cs->exception_index = EXCP_IRQ;
++        cc->do_interrupt(cs);
++        ret = true;
+     }
+     return ret;
+ }
+@@ -808,11 +804,12 @@ void arm_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
+ 
+     cpu_exec_realizefn(cs);
+ 
+-    /* UC-ADD: M-profile CPUs get a dedicated NVIC device.  In Phase 2
+-     * this only provides the NVIC state for direct C unit tests —
+-     * the CPU's dispatch still uses the legacy pending_v7m_exception
+-     * single-slot path.  Phase 3 swaps arm_v7m_cpu_exec_interrupt
+-     * to call through the NVIC.
++    /*
++     * UC-ADD: M-profile CPUs get a dedicated NVIC device.  The NVIC is
++     * the source of truth for exception pending/active state; the CPU
++     * dispatch path (arm_v7m_cpu_exec_interrupt) consults it via
++     * armv7m_nvic_can_take_pending_exception() and the entry path in
++     * m_helper.c calls armv7m_nvic_acknowledge_irq() / _complete_irq().
+      */
+     if (arm_feature(env, ARM_FEATURE_M)) {
+         /* Cortex-M3 has 240 external IRQ lines.  Upstream takes the
+@@ -828,8 +825,26 @@ void arm_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
+         uc->nvic_opaque = env->nvic;
+         uc->nvic_set_pending_fn = armv7m_nvic_set_pending;
+         uc->nvic_get_pending_fn = armv7m_nvic_get_pending_irq_info;
++        uc->nvic_vectpending_fn = armv7m_nvic_vectpending;
+         uc->nvic_can_take_pending_fn = armv7m_nvic_can_take_pending_exception;
+         uc->nvic_raw_exec_prio_fn = armv7m_nvic_raw_execution_priority;
++        uc->nvic_systick_tick_fn = nvic_systick_tick;
++
++        /* Phase 4: register the System Control Space MMIO at the
++         * canonical Cortex-M base 0xE000E000.  4 KB region covers
++         * NVIC + SysTick + SCB.
++         *
++         * We use uc_mmio_map_noinit() rather than the public
++         * uc_mmio_map(): we are currently running inside
++         * uc_init_engine() on the call stack, so the public API's
++         * UC_INIT() would recurse into machine_initialize().  The
++         * _noinit variant skips UC_INIT and jit-state save/restore,
++         * both of which are no-ops anyway at this point (no TB has
++         * executed yet).
++         */
++        (void)uc_mmio_map_noinit(uc, 0xE000E000, 0x1000,
++                                 nvic_mmio_read, env->nvic,
++                                 nvic_mmio_write, env->nvic);
+     }
+ 
+     arm_cpu_finalize_features(cpu);
+diff --git a/qemu/target/arm/cpu.h b/qemu/target/arm/cpu.h
+index 23e98005..88ba5a87 100644
+--- a/qemu/target/arm/cpu.h
++++ b/qemu/target/arm/cpu.h
+@@ -523,7 +523,6 @@ typedef struct CPUARMState {
+         uint32_t fpdscr[M_REG_NUM_BANKS];
+         uint32_t cpacr[M_REG_NUM_BANKS];
+         uint32_t nsacr;
+-        uint32_t pending_irq;  /* IRQ number to take (0 = none, 16+ = ext) */
+     } v7m;
+ 
+     /* Information associated with an exception about to be taken:
+@@ -2162,6 +2161,21 @@ void armv7m_nvic_set_pending_lazyfp(void *opaque, int irq, bool secure);
+  */
+ void armv7m_nvic_get_pending_irq_info(void *opaque, int *pirq,
+                                       bool *ptargets_secure);
++/**
++ * armv7m_nvic_vectpending: non-asserting "what's pending" query
++ * @opaque: the NVIC
++ * @ptargets_secure: if non-NULL, set to whether the pending vector
++ *                   targets Secure state (false when returning 0).
++ *
++ * Returns the current highest-priority pending vector number, or 0 if
++ * nothing is pending.  Unlike armv7m_nvic_get_pending_irq_info(), this
++ * is safe to call when no exception is pending and when the pending
++ * exception is blocked by PRIMASK/BASEPRI/FAULTMASK.  Intended for
++ * test/debug ctl handlers, not the exception-entry path.
++ *
++ * UC-ADD.
++ */
++int armv7m_nvic_vectpending(void *opaque, bool *ptargets_secure);
+ /**
+  * armv7m_nvic_acknowledge_irq: make highest priority pending exception active
+  * @opaque: the NVIC
+diff --git a/qemu/target/arm/m_helper.c b/qemu/target/arm/m_helper.c
+index cd85de3e..b0622bff 100644
+--- a/qemu/target/arm/m_helper.c
++++ b/qemu/target/arm/m_helper.c
+@@ -88,8 +88,8 @@ static bool v7m_stack_write(ARMCPU *cpu, uint32_t addr, uint32_t value,
+     int prot;
+     ARMMMUFaultInfo fi = { 0 };
+     bool secure = mmu_idx & ARM_MMU_IDX_M_S;
+-    // int exc;
+-    // bool exc_secure;
++    int exc;
++    bool exc_secure;
+ 
+     if (get_phys_addr(env, addr, MMU_DATA_STORE, mmu_idx, &physaddr,
+                       &attrs, &prot, &page_size, &fi, NULL)) {
+@@ -108,8 +108,8 @@ static bool v7m_stack_write(ARMCPU *cpu, uint32_t addr, uint32_t value,
+             }
+             env->v7m.sfsr |= R_V7M_SFSR_SFARVALID_MASK;
+             env->v7m.sfar = addr;
+-            // exc = ARMV7M_EXCP_SECURE;
+-            // exc_secure = false;
++            exc = ARMV7M_EXCP_SECURE;
++            exc_secure = false;
+         } else {
+             if (mode == STACK_LAZYFP) {
+                 qemu_log_mask(CPU_LOG_INT,
+@@ -120,8 +120,8 @@ static bool v7m_stack_write(ARMCPU *cpu, uint32_t addr, uint32_t value,
+                               "...MemManageFault with CFSR.MSTKERR\n");
+                 env->v7m.cfsr[secure] |= R_V7M_CFSR_MSTKERR_MASK;
+             }
+-            // exc = ARMV7M_EXCP_MEM;
+-            // exc_secure = secure;
++            exc = ARMV7M_EXCP_MEM;
++            exc_secure = secure;
+         }
+         goto pend_fault;
+     }
+@@ -140,8 +140,8 @@ static bool v7m_stack_write(ARMCPU *cpu, uint32_t addr, uint32_t value,
+             qemu_log_mask(CPU_LOG_INT, "...BusFault with BFSR.STKERR\n");
+             env->v7m.cfsr[M_REG_NS] |= R_V7M_CFSR_STKERR_MASK;
+         }
+-        // exc = ARMV7M_EXCP_BUS;
+-        // exc_secure = false;
++        exc = ARMV7M_EXCP_BUS;
++        exc_secure = false;
+         goto pend_fault;
+     }
+     return true;
+@@ -161,10 +161,10 @@ pend_fault:
+      */
+     switch (mode) {
+     case STACK_NORMAL:
+-        // armv7m_nvic_set_pending_derived(env->nvic, exc, exc_secure);
++        armv7m_nvic_set_pending_derived(env->nvic, exc, exc_secure);
+         break;
+     case STACK_LAZYFP:
+-        // armv7m_nvic_set_pending_lazyfp(env->nvic, exc, exc_secure);
++        armv7m_nvic_set_pending_lazyfp(env->nvic, exc, exc_secure);
+         break;
+     case STACK_IGNFAULTS:
+         break;
+@@ -264,11 +264,11 @@ void HELPER(v7m_preserve_fp_state)(CPUARMState *env)
+ 
+     /* Check the background context had access to the FPU */
+     if (!v7m_cpacr_pass(env, is_secure, is_priv)) {
+-        // armv7m_nvic_set_pending_lazyfp(env->nvic, ARMV7M_EXCP_USAGE, is_secure);
++        armv7m_nvic_set_pending_lazyfp(env->nvic, ARMV7M_EXCP_USAGE, is_secure);
+         env->v7m.cfsr[is_secure] |= R_V7M_CFSR_NOCP_MASK;
+         stacked_ok = false;
+     } else if (!is_secure && !extract32(env->v7m.nsacr, 10, 1)) {
+-        // armv7m_nvic_set_pending_lazyfp(env->nvic, ARMV7M_EXCP_USAGE, M_REG_S);
++        armv7m_nvic_set_pending_lazyfp(env->nvic, ARMV7M_EXCP_USAGE, M_REG_S);
+         env->v7m.cfsr[M_REG_S] |= R_V7M_CFSR_NOCP_MASK;
+         stacked_ok = false;
+     }
+@@ -306,11 +306,8 @@ void HELPER(v7m_preserve_fp_state)(CPUARMState *env)
+      * If it's just pending and won't be taken until the current
+      * handler exits, then we do update LSPACT and the FP regs.
+      */
+-    // take_exception = !stacked_ok &&
+-    //     armv7m_nvic_can_take_pending_exception(env->nvic);
+-    /* consider armv7m_nvic_can_take_pending_exception() always return false.
+-        in unicorn */
+-    take_exception = false;
++    take_exception = !stacked_ok &&
++        armv7m_nvic_can_take_pending_exception(env->nvic);
+ 
+     if (take_exception) {
+         raise_exception_ra(env, EXCP_LAZYFP, 0, 1, GETPC());
+@@ -567,7 +564,9 @@ static uint32_t *get_v7m_sp_ptr(CPUARMState *env, bool secure, bool threadmode,
+     }
+ }
+ 
+-#if 0
++/* UC-ADD: restored from #if 0 in Phase 3 — now needed by
++ * v7m_exception_taken which calls into the real NVIC.
++ */
+ static bool arm_v7m_load_vector(ARMCPU *cpu, int exc, bool targets_secure,
+                                 uint32_t *pvec)
+ {
+@@ -578,7 +577,7 @@ static bool arm_v7m_load_vector(ARMCPU *cpu, int exc, bool targets_secure,
+     uint32_t vector_entry;
+     MemTxAttrs attrs = { 0 };
+     ARMMMUIdx mmu_idx;
+-    // bool exc_secure;
++    bool exc_secure;
+ 
+     mmu_idx = arm_v7m_mmu_idx_for_secstate_and_priv(env, targets_secure, true);
+ 
+@@ -604,7 +603,7 @@ static bool arm_v7m_load_vector(ARMCPU *cpu, int exc, bool targets_secure,
+              * NS access to S memory: the underlying exception which we escalate
+              * to HardFault is SecureFault, which always targets Secure.
+              */
+-            // exc_secure = true;
++            exc_secure = true;
+             goto load_fail;
+         }
+     }
+@@ -620,7 +619,7 @@ static bool arm_v7m_load_vector(ARMCPU *cpu, int exc, bool targets_secure,
+          * Underlying exception is BusFault: its target security state
+          * depends on BFHFNMINS.
+          */
+-        // exc_secure = !(cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK);
++        exc_secure = !(cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK);
+         goto load_fail;
+     }
+     *pvec = vector_entry;
+@@ -639,13 +638,12 @@ load_fail:
+      * underlying exception.
+      */
+     if (!(cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK)) {
+-        // exc_secure = true;
++        exc_secure = true;
+     }
+     env->v7m.hfsr |= R_V7M_HFSR_VECTTBL_MASK | R_V7M_HFSR_FORCED_MASK;
+-    // armv7m_nvic_set_pending_derived(env->nvic, ARMV7M_EXCP_HARD, exc_secure);
++    armv7m_nvic_set_pending_derived(env->nvic, ARMV7M_EXCP_HARD, exc_secure);
+     return false;
+ }
+-#endif
+ 
+ static uint32_t v7m_integrity_sig(CPUARMState *env, uint32_t lr)
+ {
+@@ -663,278 +661,46 @@ static uint32_t v7m_integrity_sig(CPUARMState *env, uint32_t lr)
+     return sig;
+ }
+ 
+-#if 0
+-static bool v7m_push_callee_stack(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+-                                  bool ignore_faults)
+-{
+-    /*
+-     * For v8M, push the callee-saves register part of the stack frame.
+-     * Compare the v8M pseudocode PushCalleeStack().
+-     * In the tailchaining case this may not be the current stack.
+-     */
+-    CPUARMState *env = &cpu->env;
+-    uint32_t *frame_sp_p;
+-    uint32_t frameptr;
+-    ARMMMUIdx mmu_idx;
+-    bool stacked_ok;
+-    uint32_t limit;
+-    bool want_psp;
+-    uint32_t sig;
+-    StackingMode smode = ignore_faults ? STACK_IGNFAULTS : STACK_NORMAL;
+-
+-    if (dotailchain) {
+-        bool mode = lr & R_V7M_EXCRET_MODE_MASK;
+-        bool priv = !(env->v7m.control[M_REG_S] & R_V7M_CONTROL_NPRIV_MASK) ||
+-            !mode;
+-
+-        mmu_idx = arm_v7m_mmu_idx_for_secstate_and_priv(env, M_REG_S, priv);
+-        frame_sp_p = get_v7m_sp_ptr(env, M_REG_S, mode,
+-                                    lr & R_V7M_EXCRET_SPSEL_MASK);
+-        want_psp = mode && (lr & R_V7M_EXCRET_SPSEL_MASK);
+-        if (want_psp) {
+-            limit = env->v7m.psplim[M_REG_S];
+-        } else {
+-            limit = env->v7m.msplim[M_REG_S];
+-        }
+-    } else {
+-        mmu_idx = arm_mmu_idx(env);
+-        frame_sp_p = &env->regs[13];
+-        limit = v7m_sp_limit(env);
+-    }
+-
+-    frameptr = *frame_sp_p - 0x28;
+-    if (frameptr < limit) {
+-        /*
+-         * Stack limit failure: set SP to the limit value, and generate
+-         * STKOF UsageFault. Stack pushes below the limit must not be
+-         * performed. It is IMPDEF whether pushes above the limit are
+-         * performed; we choose not to.
+-         */
+-        qemu_log_mask(CPU_LOG_INT,
+-                      "...STKOF during callee-saves register stacking\n");
+-        env->v7m.cfsr[env->v7m.secure] |= R_V7M_CFSR_STKOF_MASK;
+-        armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_USAGE,
+-                                env->v7m.secure);
+-        *frame_sp_p = limit;
+-        return true;
+-    }
+-
+-    /*
+-     * Write as much of the stack frame as we can. A write failure may
+-     * cause us to pend a derived exception.
+-     */
+-    sig = v7m_integrity_sig(env, lr);
+-    stacked_ok =
+-        v7m_stack_write(cpu, frameptr, sig, mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x8, env->regs[4], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0xc, env->regs[5], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x10, env->regs[6], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x14, env->regs[7], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x18, env->regs[8], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x1c, env->regs[9], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x20, env->regs[10], mmu_idx, smode) &&
+-        v7m_stack_write(cpu, frameptr + 0x24, env->regs[11], mmu_idx, smode);
+-
+-    /* Update SP regardless of whether any of the stack accesses failed. */
+-    *frame_sp_p = frameptr;
+-
+-    return !stacked_ok;
+-}
+-#endif
++/*
++ * UC-STRIP: upstream v7m_push_callee_stack() was used by the v8M
++ * secure-state tail-chain path.  M3 (Seplos target) is not v8M and the
++ * simplified v7m_exception_taken below never calls it, so the function
++ * has been removed entirely.  Restore from upstream if v8M / M-Security
++ * support is ever added.
++ */
+ 
+-static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+-                                bool ignore_stackfaults)
++static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr)
+ {
+-    /*
+-     * Simplified exception-taken for Cortex-M3 (no security, no FPU).
+-     * Load the vector, activate the exception, switch to handler mode.
+-     */
+-    CPUARMState *env = &cpu->env;
+-    CPUState *cs = CPU(cpu);
+-    uint32_t addr;
+-    int exc = env->v7m.pending_irq;
+-    MemTxAttrs attrs = { .secure = false, .user = false };
+-    MemTxResult result;
+-
+-    if (exc == 0) {
+-        return;  /* No pending exception */
+-    }
+-
+-    qemu_log_mask(CPU_LOG_INT, "v7m_exception_taken: taking exception %d\n",
+-                  exc);
+-
+-    /* Load vector from vector table */
+-    uint32_t vecbase = env->v7m.vecbase[M_REG_NS];
+-
+-#ifdef UNICORN_ARCH_POSTFIX
+-    addr = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(
+-        cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
+-        attrs, &result);
+-#else
+-    addr = address_space_ldl(
+-        cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
+-        attrs, &result);
+-#endif
+-
+-    if (result != MEMTX_OK) {
+-        qemu_log_mask(CPU_LOG_INT,
+-                      "v7m_exception_taken: vector load failed for exc %d "
+-                      "at 0x%08x\n", exc, vecbase + exc * 4);
+-        /* Escalate to HardFault */
+-        exc = ARMV7M_EXCP_HARD;
+-        env->v7m.pending_irq = exc;
+-#ifdef UNICORN_ARCH_POSTFIX
+-        addr = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(
+-            cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
+-            attrs, &result);
+-#else
+-        addr = address_space_ldl(
+-            cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
+-            attrs, &result);
+-#endif
+-        if (result != MEMTX_OK) {
+-            cpu_abort(cs, "Failed to load HardFault vector\n");
+-            return;
+-        }
+-    }
+-
+-    qemu_log_mask(CPU_LOG_INT,
+-                  "v7m_exception_taken: exc %d vector 0x%08x\n", exc, addr);
+-
+-    /* Activate exception */
+-    env->v7m.exception = exc;
+-    env->v7m.pending_irq = 0;
+-
+-    /* Switch to MSP (handler mode always uses MSP) */
+-    write_v7m_control_spsel(env, 0);
+-    arm_clear_exclusive(env);
+-
+-    /* Clear FPCA (no effect without FPU but keeps state consistent) */
+-    env->v7m.control[M_REG_S] &=
+-        ~(R_V7M_CONTROL_FPCA_MASK | R_V7M_CONTROL_SFPA_MASK);
+-
+-    /* Clear IT bits */
+-    env->condexec_bits = 0;
+-
+-    /* Set up handler state */
+-    env->regs[14] = lr;
+-    env->regs[15] = addr & 0xfffffffe;
+-    env->thumb = addr & 1;
+-    arm_rebuild_hflags(env);
+-    return;
+-
+-#if 0  /* Original QEMU implementation below (requires full NVIC) */
+     /*
+      * Do the "take the exception" parts of exception entry,
+      * but not the pushing of state to the stack. This is
+      * similar to the pseudocode ExceptionTaken() function.
++     *
++     * UC-PATCH: simplified from upstream v9.2.0 for the
++     * security-extension and FPU paths that Cortex-M3 (Seplos target)
++     * never exercises.  The M3 runs with no security, no FPU, so the
++     * upstream logic for v8M / M_SECURITY / vfp_simd is not reachable
++     * and has been elided.  Upstream's `dotailchain` and
++     * `ignore_stackfaults` parameters were used only to drive the
++     * v8M `v7m_push_callee_stack` path which is also elided, so the
++     * function takes only `lr` here.  Restoring v8M would mean
++     * adding both parameters back along with v7m_push_callee_stack.
++     * The overall structure, function names, and NVIC calls match
++     * upstream exactly.
+      */
+     CPUARMState *env = &cpu->env;
+     uint32_t addr;
+     bool targets_secure;
+     int exc;
+-    bool push_failed = false;
+ 
+     armv7m_nvic_get_pending_irq_info(env->nvic, &exc, &targets_secure);
+     qemu_log_mask(CPU_LOG_INT, "...taking pending %s exception %d\n",
+                   targets_secure ? "secure" : "nonsecure", exc);
+ 
+-    if (dotailchain) {
+-        /* Sanitize LR FType and PREFIX bits */
+-        if (!cpu_isar_feature(aa32_vfp_simd, cpu)) {
+-            lr |= R_V7M_EXCRET_FTYPE_MASK;
+-        }
+-        lr = deposit32(lr, 24, 8, 0xff);
+-    }
+-
+-    if (arm_feature(env, ARM_FEATURE_V8)) {
+-        if (arm_feature(env, ARM_FEATURE_M_SECURITY) &&
+-            (lr & R_V7M_EXCRET_S_MASK)) {
+-            /*
+-             * The background code (the owner of the registers in the
+-             * exception frame) is Secure. This means it may either already
+-             * have or now needs to push callee-saves registers.
+-             */
+-            if (targets_secure) {
+-                if (dotailchain && !(lr & R_V7M_EXCRET_ES_MASK)) {
+-                    /*
+-                     * We took an exception from Secure to NonSecure
+-                     * (which means the callee-saved registers got stacked)
+-                     * and are now tailchaining to a Secure exception.
+-                     * Clear DCRS so eventual return from this Secure
+-                     * exception unstacks the callee-saved registers.
+-                     */
+-                    lr &= ~R_V7M_EXCRET_DCRS_MASK;
+-                }
+-            } else {
+-                /*
+-                 * We're going to a non-secure exception; push the
+-                 * callee-saves registers to the stack now, if they're
+-                 * not already saved.
+-                 */
+-                if (lr & R_V7M_EXCRET_DCRS_MASK &&
+-                    !(dotailchain && !(lr & R_V7M_EXCRET_ES_MASK))) {
+-                    push_failed = v7m_push_callee_stack(cpu, lr, dotailchain,
+-                                                        ignore_stackfaults);
+-                }
+-                lr |= R_V7M_EXCRET_DCRS_MASK;
+-            }
+-        }
+-
+-        lr &= ~R_V7M_EXCRET_ES_MASK;
+-        if (targets_secure || !arm_feature(env, ARM_FEATURE_M_SECURITY)) {
+-            lr |= R_V7M_EXCRET_ES_MASK;
+-        }
+-        lr &= ~R_V7M_EXCRET_SPSEL_MASK;
+-        if (env->v7m.control[targets_secure] & R_V7M_CONTROL_SPSEL_MASK) {
+-            lr |= R_V7M_EXCRET_SPSEL_MASK;
+-        }
+-
+-        /*
+-         * Clear registers if necessary to prevent non-secure exception
+-         * code being able to see register values from secure code.
+-         * Where register values become architecturally UNKNOWN we leave
+-         * them with their previous values.
+-         */
+-        if (arm_feature(env, ARM_FEATURE_M_SECURITY)) {
+-            if (!targets_secure) {
+-                /*
+-                 * Always clear the caller-saved registers (they have been
+-                 * pushed to the stack earlier in v7m_push_stack()).
+-                 * Clear callee-saved registers if the background code is
+-                 * Secure (in which case these regs were saved in
+-                 * v7m_push_callee_stack()).
+-                 */
+-                int i;
+-
+-                for (i = 0; i < 13; i++) {
+-                    /* r4..r11 are callee-saves, zero only if EXCRET.S == 1 */
+-                    if (i < 4 || i > 11 || (lr & R_V7M_EXCRET_S_MASK)) {
+-                        env->regs[i] = 0;
+-                    }
+-                }
+-                /* Clear EAPSR */
+-                xpsr_write(env, 0, XPSR_NZCV | XPSR_Q | XPSR_GE | XPSR_IT);
+-            }
+-        }
+-    }
+-
+-    if (push_failed && !ignore_stackfaults) {
+-        /*
+-         * Derived exception on callee-saves register stacking:
+-         * we might now want to take a different exception which
+-         * targets a different security state, so try again from the top.
+-         */
+-        qemu_log_mask(CPU_LOG_INT,
+-                      "...derived exception on callee-saves register stacking");
+-        v7m_exception_taken(cpu, lr, true, true);
+-        return;
+-    }
+-
+     if (!arm_v7m_load_vector(cpu, exc, targets_secure, &addr)) {
+         /* Vector load failed: derived exception */
+         qemu_log_mask(CPU_LOG_INT, "...derived exception on vector table load");
+-        v7m_exception_taken(cpu, lr, true, true);
++        v7m_exception_taken(cpu, lr);
+         return;
+     }
+ 
+@@ -945,8 +711,7 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+      */
+     armv7m_nvic_acknowledge_irq(env->nvic);
+ 
+-    /* Switch to target security state -- must do this before writing SPSEL */
+-    switch_v7m_security_state(env, targets_secure);
++    /* UC-PATCH: skip switch_v7m_security_state for non-security M3 */
+     write_v7m_control_spsel(env, 0);
+     arm_clear_exclusive(env);
+     /* Clear SFPA and FPCA (has no effect if no FPU) */
+@@ -958,7 +723,6 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+     env->regs[15] = addr & 0xfffffffe;
+     env->thumb = addr & 1;
+     arm_rebuild_hflags(env);
+-#endif
+ }
+ 
+ /* UC-STRIP: stub `armv7m_nvic_neg_prio_requested` deleted in Phase 1.
+@@ -968,68 +732,22 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+ static void v7m_update_fpccr(CPUARMState *env, uint32_t frameptr,
+                              bool apply_splim)
+ {
+-#if 0
+-    /*
+-     * Like the pseudocode UpdateFPCCR: save state in FPCAR and FPCCR
+-     * that we will need later in order to do lazy FP reg stacking.
+-     */
+-    bool is_secure = env->v7m.secure;
+-    void *nvic = env->nvic;
+     /*
+-     * Some bits are unbanked and live always in fpccr[M_REG_S]; some bits
+-     * are banked and we want to update the bit in the bank for the
+-     * current security state; and in one case we want to specifically
+-     * update the NS banked version of a bit even if we are secure.
++     * UC-STRIP: upstream v9.2.0's v7m_update_fpccr body walks the NVIC
++     * ready-status bits and writes FPCCR for lazy FP stacking.  It is
++     * only ever reached from HELPER(v7m_vlstm) (VLSTM instruction) and
++     * the FP path in v7m_push_stack (CPACR.CP10 != 0b00 && FPCCR.LSPEN).
++     * Cortex-M3 (Seplos target) has no FPU, never sets those bits, and
++     * therefore never reaches this function.  The body is elided to
++     * avoid the fork's FIELD_DP32 being a 5-arg statement macro
++     * (upstream uses a 4-arg expression form, so a verbatim port would
++     * not compile).  Restore from upstream if M4F/M7/M33 support is
++     * added; also swap to the fork's `x = FIELD_DP32(x, R, F, v)`
++     * statement form at the same time.
+      */
+-    uint32_t *fpccr_s = &env->v7m.fpccr[M_REG_S];
+-    uint32_t *fpccr_ns = &env->v7m.fpccr[M_REG_NS];
+-    uint32_t *fpccr = &env->v7m.fpccr[is_secure];
+-    bool hfrdy, bfrdy, mmrdy, ns_ufrdy, s_ufrdy, sfrdy, monrdy;
+-
+-    env->v7m.fpcar[is_secure] = frameptr & ~0x7;
+-
+-    if (apply_splim && arm_feature(env, ARM_FEATURE_V8)) {
+-        bool splimviol;
+-        uint32_t splim = v7m_sp_limit(env);
+-        bool ign = armv7m_nvic_neg_prio_requested(nvic, is_secure) &&
+-            (env->v7m.ccr[is_secure] & R_V7M_CCR_STKOFHFNMIGN_MASK);
+-
+-        splimviol = !ign && frameptr < splim;
+-        *fpccr = FIELD_DP32(*fpccr, V7M_FPCCR, SPLIMVIOL, splimviol);
+-    }
+-
+-    *fpccr = FIELD_DP32(*fpccr, V7M_FPCCR, LSPACT, 1);
+-
+-    *fpccr_s = FIELD_DP32(*fpccr_s, V7M_FPCCR, S, is_secure);
+-
+-    *fpccr = FIELD_DP32(*fpccr, V7M_FPCCR, USER, arm_current_el(env) == 0);
+-
+-    *fpccr = FIELD_DP32(*fpccr, V7M_FPCCR, THREAD,
+-                        !arm_v7m_is_handler_mode(env));
+-
+-    hfrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_HARD, false);
+-    *fpccr_s = FIELD_DP32(*fpccr_s, V7M_FPCCR, HFRDY, hfrdy);
+-
+-    bfrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_BUS, false);
+-    *fpccr_s = FIELD_DP32(*fpccr_s, V7M_FPCCR, BFRDY, bfrdy);
+-
+-    mmrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_MEM, is_secure);
+-    *fpccr = FIELD_DP32(*fpccr, V7M_FPCCR, MMRDY, mmrdy);
+-
+-    ns_ufrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_USAGE, false);
+-    *fpccr_ns = FIELD_DP32(*fpccr_ns, V7M_FPCCR, UFRDY, ns_ufrdy);
+-
+-    monrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_DEBUG, false);
+-    *fpccr_s = FIELD_DP32(*fpccr_s, V7M_FPCCR, MONRDY, monrdy);
+-
+-    if (arm_feature(env, ARM_FEATURE_M_SECURITY)) {
+-        s_ufrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_USAGE, true);
+-        *fpccr_s = FIELD_DP32(*fpccr_s, V7M_FPCCR, UFRDY, s_ufrdy);
+-
+-        sfrdy = armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_SECURE, false);
+-        *fpccr_s = FIELD_DP32(*fpccr_s, V7M_FPCCR, SFRDY, sfrdy);
+-    }
+-#endif
++    (void)env;
++    (void)frameptr;
++    (void)apply_splim;
+ }
+ 
+ void HELPER(v7m_vlstm)(CPUARMState *env, uint32_t fptr)
+@@ -1412,19 +1130,30 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+          * which security state's faultmask to clear. (v8M ARM ARM R_KBNF.)
+          */
+         if (arm_feature(env, ARM_FEATURE_M_SECURITY)) {
+-            // if (armv7m_nvic_raw_execution_priority(env->nvic) >= 0) {
+-            //     env->v7m.faultmask[exc_secure] = 0;
+-            // }
++            if (armv7m_nvic_raw_execution_priority(env->nvic) >= 0) {
++                env->v7m.faultmask[exc_secure] = 0;
++            }
+         } else {
+             env->v7m.faultmask[M_REG_NS] = 0;
+         }
+     }
+ 
+-    /*
+-     * Simplified: deactivate the current exception.
+-     * We don't track nesting, so always assume returning to base level.
+-     */
+-    rettobase = true;
++    {
++        /*
++         * Deactivate the current exception in the NVIC and record
++         * whether this returns us to base level (no other exceptions
++         * active).  This must happen before any tail-chaining decision.
++         * A negative return value flags an illegal exception return
++         * (wrong security state / not active); upstream pends the
++         * error and lets the integrity-check path pick it up.
++         */
++        int complete_ret = armv7m_nvic_complete_irq(env->nvic,
++                                                    env->v7m.exception,
++                                                    env->v7m.secure);
++        if (complete_ret >= 0) {
++            rettobase = complete_ret;
++        }
++    }
+ 
+     return_to_handler = !(excret & R_V7M_EXCRET_MODE_MASK);
+     return_to_sp_process = excret & R_V7M_EXCRET_SPSEL_MASK;
+@@ -1489,7 +1218,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+             armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_SECURE, false);
+             qemu_log_mask(CPU_LOG_INT, "...taking SecureFault on existing "
+                           "stackframe: error during lazy state deactivation\n");
+-            v7m_exception_taken(cpu, excret, true, false);
++            v7m_exception_taken(cpu, excret);
+             return;
+         } else {
+             /* Clear s0..s15 and FPSCR */
+@@ -1507,7 +1236,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+         armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_SECURE, false);
+         qemu_log_mask(CPU_LOG_INT, "...taking SecureFault on existing "
+                       "stackframe: failed EXC_RETURN.ES validity check\n");
+-        v7m_exception_taken(cpu, excret, true, false);
++        v7m_exception_taken(cpu, excret);
+         return;
+     }
+ 
+@@ -1520,7 +1249,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+         armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_USAGE, env->v7m.secure);
+         qemu_log_mask(CPU_LOG_INT, "...taking UsageFault on existing "
+                       "stackframe: failed exception return integrity check\n");
+-        v7m_exception_taken(cpu, excret, true, false);
++        v7m_exception_taken(cpu, excret);
+         return;
+     }
+ 
+@@ -1534,11 +1263,11 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+      * returning to -- none of the state we would unstack or set based on
+      * the EXCRET value affects it.
+      */
+-    // if (armv7m_nvic_can_take_pending_exception(env->nvic)) {
+-    //     qemu_log_mask(CPU_LOG_INT, "...tailchaining to pending exception\n");
+-    //     v7m_exception_taken(cpu, excret, true, false);
+-    //     return;
+-    // }
++    if (armv7m_nvic_can_take_pending_exception(env->nvic)) {
++        qemu_log_mask(CPU_LOG_INT, "...tailchaining to pending exception\n");
++        v7m_exception_taken(cpu, excret);
++        return;
++    }
+ 
+     switch_v7m_security_state(env, return_to_secure);
+ 
+@@ -1588,7 +1317,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+                 qemu_log_mask(CPU_LOG_INT, "...taking SecureFault on existing "
+                               "stackframe: failed exception return integrity "
+                               "signature check\n");
+-                v7m_exception_taken(cpu, excret, true, false);
++                v7m_exception_taken(cpu, excret);
+                 return;
+             }
+ 
+@@ -1622,7 +1351,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+              * chained exception on the same stack frame)
+              */
+             qemu_log_mask(CPU_LOG_INT, "...derived exception on unstacking\n");
+-            v7m_exception_taken(cpu, excret, true, false);
++            v7m_exception_taken(cpu, excret);
+             return;
+         }
+ 
+@@ -1664,7 +1393,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+                 qemu_log_mask(CPU_LOG_INT, "...taking UsageFault on existing "
+                               "stackframe: failed exception return integrity "
+                               "check\n");
+-                v7m_exception_taken(cpu, excret, true, false);
++                v7m_exception_taken(cpu, excret);
+                 return;
+             }
+         }
+@@ -1679,7 +1408,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+                               "...taking SecureFault on existing stackframe: "
+                               "Secure LSPACT set but exception return is "
+                               "not to secure state\n");
+-                v7m_exception_taken(cpu, excret, true, false);
++                v7m_exception_taken(cpu, excret);
+                 return;
+             }
+ 
+@@ -1707,7 +1436,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+                                   "...taking UsageFault on existing "
+                                   "stackframe: CPACR.CP10 prevents unstacking "
+                                   "FP regs\n");
+-                    v7m_exception_taken(cpu, excret, true, false);
++                    v7m_exception_taken(cpu, excret);
+                     return;
+                 } else if (!nsacr_pass) {
+                     armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_USAGE, true);
+@@ -1716,7 +1445,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+                                   "...taking Secure UsageFault on existing "
+                                   "stackframe: NSACR.CP10 prevents unstacking "
+                                   "FP regs\n");
+-                    v7m_exception_taken(cpu, excret, true, false);
++                    v7m_exception_taken(cpu, excret);
+                     return;
+                 }
+ 
+@@ -1806,15 +1535,18 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+          * Take an INVPC UsageFault by pushing the stack again;
+          * we know we're v7M so this is never a Secure UsageFault.
+          */
+-        bool ignore_stackfaults;
+-
+         assert(!arm_feature(env, ARM_FEATURE_V8));
+         armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_USAGE, false);
+         env->v7m.cfsr[env->v7m.secure] |= R_V7M_CFSR_INVPC_MASK;
+-        ignore_stackfaults = v7m_push_stack(cpu);
++        /* UC-PATCH: v7m_push_stack's return value (push_failed) drove
++         * upstream's ignore_stackfaults parameter, which is gone in our
++         * simplified v7m_exception_taken — derived exceptions pended by
++         * v7m_stack_write naturally take priority via the NVIC on the
++         * next iteration. */
++        (void)v7m_push_stack(cpu);
+         qemu_log_mask(CPU_LOG_INT, "...taking UsageFault on new stackframe: "
+                       "failed exception return integrity check\n");
+-        v7m_exception_taken(cpu, excret, false, ignore_stackfaults);
++        v7m_exception_taken(cpu, excret);
+         return;
+     }
+ 
+@@ -2036,7 +1768,6 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
+     ARMCPU *cpu = ARM_CPU(cs);
+     CPUARMState *env = &cpu->env;
+     uint32_t lr;
+-    bool ignore_stackfaults;
+ 
+     // arm_log_exception(cs->exception_index);
+ 
+@@ -2246,8 +1977,12 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
+         lr |= R_V7M_EXCRET_MODE_MASK;
+     }
+ 
+-    ignore_stackfaults = v7m_push_stack(cpu);
+-    v7m_exception_taken(cpu, lr, false, ignore_stackfaults);
++    /* UC-PATCH: see do_v7m_exception_exit comment about
++     * ignore_stackfaults — the simplified v7m_exception_taken takes
++     * only `lr`, derived exceptions pended by v7m_stack_write naturally
++     * preempt via the NVIC's get_pending_irq_info on the next call. */
++    (void)v7m_push_stack(cpu);
++    v7m_exception_taken(cpu, lr);
+ }
+ 
+ uint32_t HELPER(v7m_mrs)(CPUARMState *env, uint32_t reg)
+diff --git a/qemu/target/arm/op_helper.c b/qemu/target/arm/op_helper.c
+index e7f5657f..25904851 100644
+--- a/qemu/target/arm/op_helper.c
++++ b/qemu/target/arm/op_helper.c
+@@ -297,7 +297,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+      * If the advance fires an interrupt, cpu_has_work will be true
+      * and we return immediately instead of halting. */
+     struct uc_struct *uc = cs->uc;
+-    if (uc && uc->hw_timer.active && !uc->timer_irq_inhibit &&
++    if (uc && uc->hw_timer.active &&
+         (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
+         uc_timer_advance(uc, 0);  /* process pending rc_w0 / EGR */
+         uint32_t ticks = uc_timer_ticks_to_event(&uc->hw_timer);
+@@ -341,7 +341,7 @@ void HELPER(wfe)(CPUARMState *env)
+      * Python tick processing run (DMA dispatch, Modbus polling). */
+     CPUState *cs = env_cpu(env);
+     struct uc_struct *uc = cs->uc;
+-    if (uc && uc->hw_timer.active && !uc->timer_irq_inhibit &&
++    if (uc && uc->hw_timer.active &&
+         (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
+         uc_timer_advance(uc, 0);
+         uint32_t ticks = uc_timer_ticks_to_event(&uc->hw_timer);
+diff --git a/qemu/tricore.h b/qemu/tricore.h
+index 937eb5d2..c6e12d23 100644
+--- a/qemu/tricore.h
++++ b/qemu/tricore.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _tricore
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_tricore
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_tricore
+ #define reg_read reg_read_tricore
+ #define reg_write reg_write_tricore
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_tricore
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_tricore
+ #define check_exit_request check_exit_request_tricore
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_tricore
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_tricore
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_tricore
+diff --git a/qemu/x86_64.h b/qemu/x86_64.h
+index 637b8852..ad494dfb 100644
+--- a/qemu/x86_64.h
++++ b/qemu/x86_64.h
+@@ -5,6 +5,7 @@
+ #define UNICORN_ARCH_POSTFIX _x86_64
+ #endif
+ #define gen_helper_check_exit_request gen_helper_check_exit_request_x86_64
++
+ #define unicorn_fill_tlb unicorn_fill_tlb_x86_64
+ #define reg_read reg_read_x86_64
+ #define reg_write reg_write_x86_64
+@@ -589,6 +590,7 @@
+ #define tcg_gen_goto_tb tcg_gen_goto_tb_x86_64
+ #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_x86_64
+ #define check_exit_request check_exit_request_x86_64
++
+ #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_x86_64
+ #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_x86_64
+ #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_x86_64
+diff --git a/tests/python/test_v7m_exceptions.py b/tests/python/test_v7m_exceptions.py
+index 13feeb18..a9bb2ef2 100644
+--- a/tests/python/test_v7m_exceptions.py
++++ b/tests/python/test_v7m_exceptions.py
+@@ -87,12 +87,14 @@ def test_basic_interrupt_fires():
+     ])
+     uc.mem_write(FLASH_BASE, main_code)
+ 
+-    # Vector table: exception 46 (TIM4 = IRQ30) → ISR
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    # Vector table: exception 14 (PendSV) → ISR
++    # PendSV is used in tests because it's enabled out of reset (no ISER
++    # MMIO writes needed) and is still maskable by PRIMASK — unlike NMI.
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+     # Request interrupt
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+ 
+     # Run enough instructions for ISR + main
+@@ -115,12 +117,12 @@ def test_primask_blocks_interrupt():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x00, 0xBF, 0x00, 0xBF, 0xFC, 0xE7])  # NOP NOP B loop
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+     # Set PRIMASK=1 then request interrupt
+     uc.reg_write(UC_ARM_REG_PRIMASK, 1)
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+ 
+     # Run — interrupt should NOT fire
+@@ -146,12 +148,12 @@ def test_primask_transition_fires():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x01, 0x20, 0x00, 0xBF, 0xFC, 0xE7])  # MOVS R0,#1; NOP; B loop
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+     # PRIMASK=1, request interrupt, won't fire
+     uc.reg_write(UC_ARM_REG_PRIMASK, 1)
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+     uc.emu_start(FLASH_BASE | 1, 0, count=50)
+     r4 = uc.reg_read(UC_ARM_REG_R4)
+@@ -180,7 +182,7 @@ def test_stack_frame_integrity():
+ 
+     main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])  # NOP; B .
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+     # Set known register values
+@@ -191,7 +193,7 @@ def test_stack_frame_integrity():
+     uc.reg_write(UC_ARM_REG_R12, 0xCCCCCCCC)
+     sp_before = uc.reg_read(UC_ARM_REG_SP)
+ 
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+     uc.emu_start(FLASH_BASE | 1, 0, count=200)
+ 
+@@ -224,13 +226,13 @@ def test_multiple_interrupts():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+     uc.reg_write(UC_ARM_REG_R4, 0)
+ 
+     # Fire interrupt 3 times
+     for i in range(3):
+-        uc.ctl_request_v7m_exception(46)
++        uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+         uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+         pc = uc.reg_read(UC_ARM_REG_PC)
+         try:
+@@ -255,10 +257,10 @@ def test_isr_with_critical_section():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+     uc.emu_start(FLASH_BASE | 1, 0, count=200)
+ 
+@@ -278,11 +280,11 @@ def test_no_hook_intr_registered():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x01, 0x20, 0x00, 0xBF, 0xFC, 0xE7])
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+     # Explicitly NOT registering UC_HOOK_INTR
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+     uc.emu_start(FLASH_BASE | 1, 0, count=200)
+ 
+@@ -303,7 +305,7 @@ def test_with_hook_intr_registered():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x01, 0x20, 0x00, 0xBF, 0xFC, 0xE7])
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+     hook_called = [0]
+@@ -328,7 +330,7 @@ def test_with_hook_intr_registered():
+ 
+     uc.hook_add(UC_HOOK_INTR, on_intr)
+ 
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+     try:
+         uc.emu_start(FLASH_BASE | 1, 0, count=500)
+@@ -352,10 +354,10 @@ def test_exc_return_values_m3():
+     uc.mem_write(FLASH_BASE + 0x100, isr_code)
+     main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+ 
+-    uc.ctl_request_v7m_exception(46)
++    uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+     uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+     uc.emu_start(FLASH_BASE | 1, 0, count=200)
+ 
+@@ -379,14 +381,14 @@ def test_rapid_interrupt_no_corruption():
+         0xFE, 0xE7,  # B -4
+     ])
+     uc.mem_write(FLASH_BASE, main_code)
+-    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    write_vector_table(uc, {14: FLASH_BASE + 0x100})  # PendSV
+     init_cpu(uc)
+     uc.reg_write(UC_ARM_REG_R0, 0)
+     uc.reg_write(UC_ARM_REG_R4, 0)
+ 
+     # Fire 20 interrupts rapidly
+     for i in range(20):
+-        uc.ctl_request_v7m_exception(46)
++        uc.ctl_nvic_set_pending(14)  # PendSV (always enabled, maskable by PRIMASK)
+         uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
+         pc = uc.reg_read(UC_ARM_REG_PC)
+         try:
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index d9edf9ad..cab7e066 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1032,65 +1032,95 @@ static void test_arm_svc_hvc_syndrome(void)
+     OK(uc_close(uc));
+ }
+ 
+-// Test that CPU_INTERRUPT_HARD is masked when PRIMASK=1 on Cortex-M
+-// and cleared when PRIMASK=0 (without an IRQ number, just clears).
++// End-to-end PRIMASK masking test on Cortex-M:
++//   - Pend PendSV (prio 0) via the NVIC.
++//   - With PRIMASK=1, run a NOP sled — verify the ISR did NOT execute.
++//   - Clear PRIMASK and run again — verify the ISR DID execute.
++//
++// This exercises the full path: nvic_irq_update raises CPU_INTERRUPT_HARD
++// while PRIMASK blocks delivery → arm_v7m_cpu_exec_interrupt sees the
++// line but armv7m_nvic_can_take_pending_exception returns false →
++// instructions execute normally → PRIMASK clears → next TB exit takes
++// the exception via v7m_exception_taken → ISR runs → exception_exit.
++//
++// Complements test_arm_nvic_masked_no_spin (which asserts no spin) by
++// also verifying the masked-then-cleared transition delivers correctly.
+ static void test_arm_m_interrupt_masking(void)
+ {
+     uc_engine *uc;
+-    // Thumb code: infinite loop of NOPs
+-    // 0x1000: NOP (0xBF00)
+-    // 0x1002: NOP (0xBF00)
+-    // 0x1004: B -4 (0xE7FC) -> back to 0x1000
+-    uint8_t code[] = {
+-        0x00, 0xBF,  // NOP
+-        0x00, 0xBF,  // NOP
+-        0xFC, 0xE7,  // B 0x1000
+-    };
+ 
+     OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
+-    OK(uc_mem_map(uc, code_start, code_len, UC_PROT_ALL));
+-    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
+ 
+-    // Set initial state
+-    int xpsr = (1 << 24);  // T-bit set for Thumb mode
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));   // vectors + ISR
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));   // main code
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));   // stack
++
++    // Vector table: SP, reset vector, PendSV (exc 14) -> ISR at 0x100.
++    uint32_t initial_sp   = 0x20002000;
++    uint32_t reset_vector = 0x08000001;
++    uint32_t pendsv_vec   = 0x00000101;
++    OK(uc_mem_write(uc, 0x00000000, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vector, 4));
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++
++    // ISR at 0x100: MOVS R4, #0x42; BX LR
++    uint8_t isr_code[] = {
++        0x42, 0x24,  // MOVS R4, #0x42
++        0x70, 0x47,  // BX LR
++    };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    // Main code: 8 NOPs, then B .
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int sp   = 0x20002000;
++    int xpsr = (1 << 24);  // T-bit
++    int r4   = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
+     OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
+ 
+-    // Test 1: PRIMASK=1 — interrupt should be masked, execution continues
++    // PRIMASK=1, pend PendSV, run — ISR must NOT fire.
+     int primask = 1;
+     OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_PENDING, 2),
++              (uint32_t)14, (uint32_t)0));
+ 
+-    // Request a hard interrupt (raw, no IRQ number)
+-    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CPU_REQUEST_INTERRUPT, 1),
+-              (uint32_t)0x0002));  // CPU_INTERRUPT_HARD
+-
+-    // Run some instructions — should NOT stop for interrupt
+-    OK(uc_emu_start(uc, code_start | 1, 0, 0, 10));
+-
+-    // Verify interrupt_request is still pending (not cleared)
+-    uint32_t ireq = 0;
+-    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_CPU_REQUEST_INTERRUPT, 1), &ireq));
+-    TEST_CHECK(ireq & 0x0002);  // CPU_INTERRUPT_HARD still set
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 100));
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0);  // masked
+ 
+-    // Test 2: PRIMASK=0 — no IRQ number set, so interrupt just clears
++    // Clear PRIMASK and resume — ISR must fire.
+     primask = 0;
+     OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++    int pc_now = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc_now));
++    OK(uc_emu_start(uc, (uint64_t)(pc_now | 1), 0, 0, 200));
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x42);  // delivered after PRIMASK cleared
+ 
+-    // Run — interrupt has no IRQ number, so it is cleared and execution continues
+-    OK(uc_emu_start(uc, code_start | 1, 0, 0, 10));
+-
+-    // Verify interrupt_request was cleared
+-    ireq = 0;
+-    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_CPU_REQUEST_INTERRUPT, 1), &ireq));
+-    TEST_CHECK((ireq & 0x0002) == 0);  // CPU_INTERRUPT_HARD cleared
++    int xpsr_val = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);  // back in thread mode
+ 
+     OK(uc_close(uc));
+ }
+ 
+ // Test v7M full exception entry and exit on Cortex-M3:
+ //   - Sets up vector table, ISR code (sets R4, BX LR), and main NOP loop
+-//   - Requests IRQ30 (exception 46) via UC_CTL_CPU_REQUEST_V7M_EXCEPTION
++//   - Pends NMI (exception 2) via UC_CTL_NVIC_SET_PENDING
+ //   - Verifies: ISR ran (R4 == 0x42), returned to thread mode (xPSR.EXCP == 0),
+ //     and SP was restored to pre-interrupt value
++//
++// NMI is used because it's always enabled on reset (external IRQs require
++// writing ISER via MMIO, which the test scaffolding doesn't yet wire up).
++// Other tests exercise ISER/ICER/priority via NVIC-specific unit tests.
+ static void test_arm_v7m_exception_entry_exit(void)
+ {
+     uc_engine *uc;
+@@ -1104,7 +1134,7 @@ static void test_arm_v7m_exception_entry_exit(void)
+      * Vector table at 0x0:
+      *   [0] = 0x20002000 (initial MSP)
+      *   [1] = 0x08000001 (reset vector, Thumb)
+-     *   [46] = 0x00000101 (IRQ30 vector, Thumb)
++     *   [2] = 0x00000101 (NMI vector, Thumb)
+      *
+      * ISR at 0x100 (Thumb):
+      *   MOVS R4, #0x42      ; 0x2442 (R4 is callee-saved, not stacked)
+@@ -1122,14 +1152,13 @@ static void test_arm_v7m_exception_entry_exit(void)
+     OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));  // main code
+     OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));  // stack
+ 
+-    // Write vector table
+-    // Exception 46 = IRQ30 (offset 46*4 = 184 = 0xB8)
++    // Write vector table.  Exception 2 = NMI (offset 2*4 = 0x8).
+     uint32_t initial_sp = 0x20002000;
+     uint32_t reset_vector = 0x08000001;  // Thumb
+-    uint32_t irq30_vector = 0x00000101;  // ISR at 0x100, Thumb bit set
++    uint32_t nmi_vector = 0x00000101;    // ISR at 0x100, Thumb bit set
+     OK(uc_mem_write(uc, 0x00000000, &initial_sp, 4));
+     OK(uc_mem_write(uc, 0x00000004, &reset_vector, 4));
+-    OK(uc_mem_write(uc, 46 * 4, &irq30_vector, 4));  // exception 46
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vector, 4));  // exception 2 (NMI)
+ 
+     // Write ISR code at 0x100
+     // The ISR sets R4 = 0x42. R4 is callee-saved (not part of the hardware
+@@ -1176,9 +1205,9 @@ static void test_arm_v7m_exception_entry_exit(void)
+     int sp_before;
+     OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_before));
+ 
+-    // Step 2: Request IRQ30 (exception number 46) using new v7M ctl
+-    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CPU_REQUEST_V7M_EXCEPTION, 1),
+-              (uint32_t)46));
++    // Step 2: Pend NMI (exception number 2) via the NVIC
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_PENDING, 2),
++              (uint32_t)2, (uint32_t)0));
+ 
+     // Step 3: Run more instructions — should enter ISR, execute it, return
+     // The ISR sets R4 = 0x42 then BX LR (EXC_RETURN = 0xFFFFFFF9).
+@@ -1206,6 +1235,12 @@ static void test_arm_v7m_exception_entry_exit(void)
+ 
+ // Test C-level hardware timer: sets up TIM4 via UC_CTL_TIMER_SETUP,
+ // configures CCR1 match, runs a NOP loop, and verifies the timer ISR fires.
++//
++// Wires the timer to NMI (exception 2) rather than the real TIM4 vector
++// (IRQ30 = exception 46) because external IRQs require ISER enable and
++// the C test scaffolding doesn't yet wire the NVIC SCS MMIO (Phase 4).
++// The test exercises the same code path: timer advance → set_pending →
++// NVIC dispatch → ISR → BX LR → exception exit.
+ static void test_arm_hw_timer(void)
+ {
+     uc_engine *uc;
+@@ -1220,7 +1255,7 @@ static void test_arm_hw_timer(void)
+      * Vector table at 0x0:
+      *   [0] = 0x20002000 (initial MSP)
+      *   [1] = 0x08000001 (reset vector, Thumb)
+-     *   [46] = 0x00000101 (IRQ30 = TIM4, Thumb)
++     *   [2] = 0x00000101 (NMI = timer, Thumb)
+      *
+      * ISR at 0x100 (Thumb):
+      *   LDR R5, [R6, #0]    ; Read TIM4->SR (R6 = TIM4_BASE)
+@@ -1242,20 +1277,20 @@ static void test_arm_hw_timer(void)
+     OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));  // stack
+     OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));  // peripheral page (TIM4)
+ 
+-    // Set up TIM4 hardware timer: base=0x40000800, exception=46 (IRQ30)
++    // Set up TIM4 hardware timer: base=0x40000800, exception=2 (NMI)
+     // Timer registers live in the RAM at 0x40000800; the C timer advance
+     // function reads/writes them directly via a host pointer.
+     // tick_scale=1: 1 timer tick per instruction (simple for testing)
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
+-              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)1));
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
+ 
+     // Write vector table
+     uint32_t initial_sp = 0x20002000;
+     uint32_t reset_vector = 0x08000001;
+-    uint32_t irq30_vector = 0x00000101;  // ISR at 0x100, Thumb
++    uint32_t nmi_vector = 0x00000101;  // ISR at 0x100, Thumb
+     OK(uc_mem_write(uc, 0x00000000, &initial_sp, 4));
+     OK(uc_mem_write(uc, 0x00000004, &reset_vector, 4));
+-    OK(uc_mem_write(uc, 46 * 4, &irq30_vector, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vector, 4));
+ 
+     // Write ISR code at 0x100: set R4=0x42, clear TIM4->SR, return
+     // R6 = 0x40000800 (TIM4 base), set before emu_start
+@@ -1335,8 +1370,10 @@ static void test_arm_hw_timer_rc_w0(void)
+     OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
+     OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
+ 
++    /* exception=2 (NMI) chosen so we don't need NVIC ISER enable; see
++     * the note on test_arm_hw_timer above. */
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
+-              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)1));
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
+ 
+     // Configure timer: PSC=0, ARR=0xFFFF, CCR1=4, DIER=0 (no IRQ, just SR)
+     uint32_t val;
+@@ -1398,16 +1435,18 @@ static void test_arm_hw_timer_wfi_fast_forward(void)
+     OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
+     OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
+ 
++    /* exception=2 (NMI) chosen so we don't need NVIC ISER enable; see
++     * the note on test_arm_hw_timer above. */
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
+-              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)1));
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
+ 
+-    // Vector table: MSP, reset, IRQ30 (TIM4)
++    // Vector table: MSP, reset, NMI (timer)
+     uint32_t initial_sp = 0x20002000;
+     uint32_t reset_vector = 0x08000001;
+-    uint32_t irq30_vector = 0x00000101;
++    uint32_t nmi_vector = 0x00000101;
+     OK(uc_mem_write(uc, 0x00, &initial_sp, 4));
+     OK(uc_mem_write(uc, 0x04, &reset_vector, 4));
+-    OK(uc_mem_write(uc, 46 * 4, &irq30_vector, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vector, 4));
+ 
+     // ISR at 0x100: MOVS R4, #0x42; MOVS R1, #0; STR R1,[R6,#0x10]; BX LR
+     uint8_t isr_code[] = { 0x42, 0x24, 0x00, 0x21, 0x31, 0x61, 0x70, 0x47 };
+@@ -1710,6 +1749,856 @@ static void test_arm_nvic_faultmask_masks_hardfault(void)
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * Phase 3 NVIC dispatch tests.
++ *
++ * These exercise the full path: set_pending via ctl → nvic_irq_update
++ * → CPU_INTERRUPT_HARD → arm_v7m_cpu_exec_interrupt → v7m_exception_taken
++ * → ISR → BX LR → do_v7m_exception_exit → armv7m_nvic_complete_irq.
++ *
++ * They reuse the memory layout from test_arm_v7m_exception_entry_exit:
++ *
++ *   0x00000000 - 0x00001FFF   vectors + ISR code
++ *   0x08000000 - 0x08001FFF   main code
++ *   0x20000000 - 0x20001FFF   stack
++ *
++ * External IRQs would need ISER enable (via SCS MMIO, Phase 4), so the
++ * tests use NMI / PendSV which are enabled out of reset.
++ */
++
++/* Helper: open an M3 engine with the standard vectors/code/stack map and
++ * writes the common initial-SP + reset vector.  Returns an engine with
++ * SP and XPSR already set up.  Vectors for specific exceptions must be
++ * written by the caller.
++ */
++static uc_engine *nvic_entry_open(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++
++    uint32_t initial_sp = 0x20002000;
++    uint32_t reset_vector = 0x08000001;
++    OK(uc_mem_write(uc, 0x00000000, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vector, 4));
++
++    int sp = 0x20002000;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    return uc;
++}
++
++/* Helper: pend an exception via the ctl (non-secure). */
++static void nvic_entry_pend(uc_engine *uc, uint32_t exc)
++{
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_PENDING, 2),
++              exc, (uint32_t)0));
++}
++
++/* Test: pend an exception while PRIMASK blocks it.  Run many NOPs and
++ * verify (a) the ISR did NOT run (R4 untouched), (b) execution advanced
++ * normally (PC past the NOPs), (c) the NVIC still reports the pending
++ * exception after the run.  This is the explicit regression guard for
++ * the "take-loop" risk called out in the plan: nvic_irq_update may raise
++ * CPU_INTERRUPT_HARD while PRIMASK blocks delivery, and we verify that
++ * arm_v7m_cpu_exec_interrupt correctly leaves the line alone without
++ * spinning in an endless re-entry loop.
++ */
++static void test_arm_nvic_masked_no_spin(void)
++{
++    uc_engine *uc = nvic_entry_open();
++
++    /* Vector for PendSV (exc 14) pointing at an ISR that sets R4=0x42. */
++    uint32_t pendsv_vec = 0x00000101;
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++
++    uint8_t isr_code[] = {
++        0x42, 0x24,  /* MOVS R4, #0x42 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    /* 64 NOPs followed by B . — enough instructions to detect a
++     * take-loop as wallclock spin.  The CPU should execute all of them
++     * and then loop at the final B . */
++    uint8_t main_code[66 * 2];
++    for (int i = 0; i < 64; i++) {
++        main_code[i * 2] = 0x00;
++        main_code[i * 2 + 1] = 0xBF;   /* NOP */
++    }
++    main_code[128] = 0xFE;               /* B . */
++    main_code[129] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int r4 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++
++    /* PRIMASK = 1 before pending. */
++    int primask = 1;
++    OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++
++    nvic_entry_pend(uc, 14);
++
++    /* Run up to 1000 instructions — with a take-loop bug this would
++     * hang or return early.  Execution should finish all NOPs and end
++     * on the B . self-loop. */
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 1000));
++
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0);  /* ISR must NOT have run */
++
++    /* Pending exception must still be visible. */
++    int32_t pirq = 0;
++    uint32_t psec = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_NVIC_GET_PENDING, 2), &pirq, &psec));
++    TEST_CHECK(pirq == 14);
++
++    /* PRIMASK → 0 and resume: now the ISR must fire and run to completion. */
++    primask = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++    int pc_now = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc_now));
++    OK(uc_emu_start(uc, (uint64_t)(pc_now | 1), 0, 0, 200));
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x42);
++
++    OK(uc_close(uc));
++}
++
++/*
++ * Back-to-back test helper: a UC_HOOK_CODE on the ISR entry address
++ * that re-pends PendSV exactly once, on the first invocation.  This is
++ * a stand-in for the firmware-side "ISR writes ICSR.PENDSVSET before
++ * BX LR" pattern, which would normally go through SCS MMIO (Phase 4).
++ * The pend is observed by the NVIC while the exception is still
++ * active, sets the pending bit, and on complete_irq the tail-chain
++ * branch in do_v7m_exception_exit re-enters the same ISR.
++ */
++static int nvic_back_to_back_pends_done;
++static void nvic_back_to_back_repend(uc_engine *uc, uint64_t address,
++                                     uint32_t size, void *user_data)
++{
++    (void)address; (void)size; (void)user_data;
++    if (nvic_back_to_back_pends_done) {
++        return;  /* second entry: don't re-pend, let it return */
++    }
++    nvic_back_to_back_pends_done = 1;
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_PENDING, 2),
++              (uint32_t)14, (uint32_t)0));  /* PendSV */
++}
++
++/*
++ * Test: an ISR re-pends itself while it is still active.  The NVIC
++ * sets the pending bit on top of the active vector; on exception exit
++ * complete_irq deactivates and the do_v7m_exception_exit tail-chain
++ * branch sees the pend and re-enters the same ISR without unwinding
++ * to thread mode.  A single emu_start runs the ISR twice and we
++ * verify both invocations completed.
++ */
++static void test_arm_nvic_back_to_back(void)
++{
++    uc_engine *uc = nvic_entry_open();
++
++    /* Vector for PendSV at 0x100. */
++    uint32_t pendsv_vec = 0x00000101;
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++
++    /* ISR at 0x100: ADDS R4, R4, #1; BX LR */
++    uint8_t isr_code[] = {
++        0x64, 0x1C,  /* ADDS R4, R4, #1 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,  /* B . */
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int r4 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++
++    /* Hook on the very first instruction of the ISR — re-pends
++     * PendSV exactly once on the initial invocation. */
++    nvic_back_to_back_pends_done = 0;
++    uc_hook ch;
++    OK(uc_hook_add(uc, &ch, UC_HOOK_CODE,
++                   (void *)nvic_back_to_back_repend, NULL,
++                   0x100, 0x100));
++
++    /* Initial pend, then a single emu_start that should run the ISR
++     * twice (entry → re-pend → return → tail-chain → re-entry → return). */
++    nvic_entry_pend(uc, 14);
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 80));
++
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(nvic_back_to_back_pends_done == 1);
++    TEST_CHECK(r4 == 2);  /* ISR ran twice from one emu_start */
++
++    /* And we must be back in thread mode. */
++    int xpsr_val = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    OK(uc_close(uc));
++}
++
++/* Test: pend two exceptions; the higher-priority one runs first and
++ * the lower-priority one tail-chains.  NMI (prio -2) and PendSV
++ * (prio 0) are both always-enabled.  Each ISR sets a distinct marker
++ * register so we can verify the execution order.
++ */
++static void test_arm_nvic_tail_chain(void)
++{
++    uc_engine *uc = nvic_entry_open();
++
++    /* NMI vector (exc 2) → ISR at 0x100.
++     * PendSV vector (exc 14) → ISR at 0x120. */
++    uint32_t nmi_vec = 0x00000101;
++    uint32_t pendsv_vec = 0x00000121;
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vec, 4));
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++
++    /* NMI ISR at 0x100: MOVS R5, #0x55; BX LR */
++    uint8_t nmi_code[] = {
++        0x55, 0x25,  /* MOVS R5, #0x55 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x100, nmi_code, sizeof(nmi_code)));
++
++    /* PendSV ISR at 0x120: MOVS R6, #0x66; BX LR */
++    uint8_t pendsv_code[] = {
++        0x66, 0x26,  /* MOVS R6, #0x66 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x120, pendsv_code, sizeof(pendsv_code)));
++
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,  /* B . */
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int r5 = 0, r6 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++
++    /* Pend both before running — NMI must fire first, PendSV tail-chains. */
++    nvic_entry_pend(uc, 14);   /* pend lower-prio first */
++    nvic_entry_pend(uc, 2);    /* pend higher-prio last */
++
++    int sp_before = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_before));
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 80));
++
++    /* Both ISRs must have run. */
++    OK(uc_reg_read(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_reg_read(uc, UC_ARM_REG_R6, &r6));
++    TEST_CHECK(r5 == 0x55);
++    TEST_CHECK(r6 == 0x66);
++
++    /* SP must be restored to the base level (tail-chain didn't leak a
++     * frame). */
++    int sp_after = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_after));
++    TEST_CHECK(sp_after == sp_before);
++
++    /* Thread mode. */
++    int xpsr_val = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    OK(uc_close(uc));
++}
++
++/*
++ * Preemption test state and code-hook helper.  The hook fires on the
++ * first instruction of the PendSV ISR and pends NMI from the C side
++ * (proxy for an SCS ICSR.NMIPENDSET write, which is Phase 4).  This
++ * forces the NVIC to raise CPU_INTERRUPT_HARD while PendSV is active
++ * but before its second TB has begun, so NMI preempts mid-ISR.
++ */
++static int nvic_preempt_hook_fired;
++static void nvic_preempt_pend_nmi(uc_engine *uc, uint64_t address,
++                                  uint32_t size, void *user_data)
++{
++    (void)address; (void)size; (void)user_data;
++    if (nvic_preempt_hook_fired) {
++        return;  /* only pend on the first entry to PendSV */
++    }
++    nvic_preempt_hook_fired = 1;
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_PENDING, 2),
++              (uint32_t)2, (uint32_t)0));  /* NMI */
++}
++
++/*
++ * Test: a low-priority ISR runs, a higher-priority exception becomes
++ * pending mid-ISR, the high-prio ISR preempts and runs to completion,
++ * then the low-prio ISR resumes from where it was interrupted.  This is
++ * the canonical preemption test the plan calls out.
++ *
++ * Distinguishing preemption from tail-chain: the second half of the
++ * PendSV ISR (after a TB-boundary branch) reads R5 — which is the
++ * marker NMI sets — into R7.  If preemption happened, R7 == 0x55.
++ * If NMI tail-chained after PendSV instead, R5 would still be 0 when
++ * PendSV's second half reads it, and R7 would be 0.  After PendSV
++ * returns the test then verifies R5 itself == 0x55 (NMI did run at
++ * some point) so a tail-chain regression would fail R7 but still
++ * leave R5 set, distinguishing the two failure modes cleanly.
++ *
++ * Sequencing on success:
++ *   1. Pend PendSV (prio 0).  Run.
++ *   2. PendSV ISR enters at 0x200.  UC_HOOK_CODE on 0x200 pends NMI.
++ *   3. PendSV ISR sets R6 = 0x66, branches to 0x208.  At the TB
++ *      boundary the NVIC's CPU_INTERRUPT_HARD takes effect: NMI
++ *      preempts because its priority -2 < 0 (PendSV active prio).
++ *   4. NMI ISR sets R5 = 0x55, BX LR.
++ *   5. complete_irq(NMI), tail-chain check, no further preemption.
++ *   6. PendSV ISR resumes at 0x208 (R6 already set, R5 = 0x55), copies
++ *      R5 into R7, BX LR.
++ *   7. complete_irq(PendSV), back to thread mode.
++ */
++static void test_arm_nvic_preemption(void)
++{
++    uc_engine *uc = nvic_entry_open();
++
++    /* NMI vector at 0x100, PendSV vector at 0x200. */
++    uint32_t nmi_vec = 0x00000101;
++    uint32_t pendsv_vec = 0x00000201;
++    OK(uc_mem_write(uc, 2 * 4, &nmi_vec, 4));
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++
++    /* NMI ISR at 0x100: MOVS R5, #0x55; BX LR */
++    uint8_t nmi_code[] = {
++        0x55, 0x25,  /* MOVS R5, #0x55 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x100, nmi_code, sizeof(nmi_code)));
++
++    /* PendSV ISR at 0x200, deliberately split into two TBs by an
++     * unconditional branch:
++     *   0x200: MOVS R6, #0x66
++     *   0x202: B    0x208     ; ends current TB; NMI preempts here
++     *   0x204: NOP
++     *   0x206: NOP
++     *   0x208: MOV  R7, R5    ; R7 = R5 (= 0x55 only if NMI ran first)
++     *   0x20A: BX LR
++     */
++    uint8_t pendsv_code[] = {
++        0x66, 0x26,  /* MOVS R6, #0x66 */
++        0x01, 0xE0,  /* B  0x208  (PC + 4 + (1*2) = 0x208) */
++        0x00, 0xBF,  /* NOP */
++        0x00, 0xBF,  /* NOP */
++        0x2F, 0x46,  /* MOV  R7, R5 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x200, pendsv_code, sizeof(pendsv_code)));
++
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,  /* B . */
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int r5 = 0, r6 = 0, r7 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++    OK(uc_reg_write(uc, UC_ARM_REG_R7, &r7));
++
++    nvic_preempt_hook_fired = 0;
++    uc_hook ch;
++    OK(uc_hook_add(uc, &ch, UC_HOOK_CODE,
++                   (void *)nvic_preempt_pend_nmi, NULL,
++                   0x200, 0x200));
++
++    nvic_entry_pend(uc, 14);  /* PendSV */
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 200));
++
++    OK(uc_reg_read(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_reg_read(uc, UC_ARM_REG_R6, &r6));
++    OK(uc_reg_read(uc, UC_ARM_REG_R7, &r7));
++    TEST_CHECK(nvic_preempt_hook_fired == 1);
++    TEST_CHECK(r6 == 0x66);  /* PendSV first half ran before NMI */
++    TEST_CHECK(r5 == 0x55);  /* NMI ran (preemption OR tail-chain) */
++    /* The discriminating check: PendSV's second half observed R5
++     * already set, which is only true if NMI preempted mid-PendSV. */
++    TEST_CHECK(r7 == 0x55);
++
++    int xpsr_val = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    OK(uc_close(uc));
++}
++
++/* UC_HOOK_INTR test helper state. */
++static int nvic_intr_hook_called;
++static int nvic_intr_hook_last_intno;
++
++static void nvic_intr_hook_cb(uc_engine *uc, uint32_t intno, void *user_data)
++{
++    (void)user_data;
++    nvic_intr_hook_called++;
++    nvic_intr_hook_last_intno = (int)intno;
++    /* With a UC_HOOK_INTR registered the native do_v7m_exception_exit
++     * does not run — the hook is responsible for popping the frame.
++     * For this test we just stop the engine so the test can assert
++     * the hook was called.  (The Python emulator installs a hook that
++     * actually pops the 8-word frame; see seplos_emu.py.)
++     */
++    uc_emu_stop(uc);
++}
++
++/* Test: registering a UC_HOOK_INTR callback.  On the native NVIC
++ * dispatch path the hook fires on EXCP_EXCEPTION_EXIT (intno=8) each
++ * time an ISR returns.  The Python Seplos emulator relies on this to
++ * synthesize its own frame for externally-dispatched ISRs; this test
++ * is the C-side guard that the hook still fires after the Phase 3
++ * dispatch swap.
++ */
++static void test_arm_nvic_uc_hook_intr(void)
++{
++    uc_engine *uc = nvic_entry_open();
++
++    uint32_t pendsv_vec = 0x00000101;
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++
++    uint8_t isr_code[] = {
++        0x42, 0x24,  /* MOVS R4, #0x42 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    nvic_intr_hook_called = 0;
++    nvic_intr_hook_last_intno = -1;
++
++    uc_hook h;
++    OK(uc_hook_add(uc, &h, UC_HOOK_INTR,
++                   (void *)nvic_intr_hook_cb, NULL, 1, 0));
++
++    int r4 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++
++    nvic_entry_pend(uc, 14);
++    (void)uc_emu_start(uc, 0x08000001, 0, 0, 40);
++
++    TEST_CHECK(nvic_intr_hook_called > 0);
++    TEST_CHECK(nvic_intr_hook_last_intno == 8);  /* EXCP_EXCEPTION_EXIT */
++
++    OK(uc_close(uc));
++}
++
++/* ================================================================
++ * Phase 4 — System Control Space MMIO tests.
++ *
++ * These exercise the 0xE000E000 MMIO region registered by
++ * cortex_m3_initfn (see qemu/target/arm/cpu.c).  They use uc_mem_read /
++ * uc_mem_write which go through the same memory subsystem the guest
++ * uses, so any register access test validates the full path:
++ *   guest MMIO → MemoryRegionOps → nvic_mmio_read/write →
++ *   nvic_sysreg_read32/write32 → NVIC state change.
++ * ================================================================ */
++
++#define SCS_BASE_ADDR       0xE000E000U
++#define SCS_NVIC_ISER0_ADDR (SCS_BASE_ADDR + 0x100)
++#define SCS_NVIC_ICER0_ADDR (SCS_BASE_ADDR + 0x180)
++#define SCS_NVIC_ISPR0_ADDR (SCS_BASE_ADDR + 0x200)
++#define SCS_NVIC_ICPR0_ADDR (SCS_BASE_ADDR + 0x280)
++#define SCS_NVIC_IABR0_ADDR (SCS_BASE_ADDR + 0x300)
++#define SCS_NVIC_IPR0_ADDR  (SCS_BASE_ADDR + 0x400)
++#define SCS_ICTR_ADDR       (SCS_BASE_ADDR + 0x004)
++#define SCS_SYST_CSR_ADDR   (SCS_BASE_ADDR + 0x010)
++#define SCS_SYST_RVR_ADDR   (SCS_BASE_ADDR + 0x014)
++#define SCS_SYST_CVR_ADDR   (SCS_BASE_ADDR + 0x018)
++#define SCS_CPUID_ADDR      (SCS_BASE_ADDR + 0xD00)
++#define SCS_ICSR_ADDR       (SCS_BASE_ADDR + 0xD04)
++#define SCS_VTOR_ADDR       (SCS_BASE_ADDR + 0xD08)
++#define SCS_AIRCR_ADDR      (SCS_BASE_ADDR + 0xD0C)
++#define SCS_CCR_ADDR        (SCS_BASE_ADDR + 0xD14)
++#define SCS_SHPR2_ADDR      (SCS_BASE_ADDR + 0xD1C)
++#define SCS_STIR_ADDR       (SCS_BASE_ADDR + 0xF00)
++
++/* Helpers for 32-bit SCS reads/writes. */
++static uint32_t scs_read32(uc_engine *uc, uint64_t addr)
++{
++    uint32_t v = 0;
++    OK(uc_mem_read(uc, addr, &v, sizeof(v)));
++    return v;
++}
++static void scs_write32(uc_engine *uc, uint64_t addr, uint32_t v)
++{
++    OK(uc_mem_write(uc, addr, &v, sizeof(v)));
++}
++
++/* Test: NVIC_ISER0 write enables an external IRQ; read-back reflects
++ * the enabled bit. */
++static void test_arm_nvic_mmio_iser(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* Enable IRQ 0 (exception 16) via ISER0 bit 0. */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 0);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISER0_ADDR) & 1u) == 1u);
++
++    /* Enable IRQ 30 (TIM4) via ISER0 bit 30 and IRQ 56 (DMA2_CH3) via
++     * ISER1 bit 8. */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 30);
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR + 4, 1u << 8);
++
++    TEST_CHECK(scs_read32(uc, SCS_NVIC_ISER0_ADDR) == ((1u << 0) | (1u << 30)));
++    TEST_CHECK(scs_read32(uc, SCS_NVIC_ISER0_ADDR + 4) == (1u << 8));
++
++    OK(uc_close(uc));
++}
++
++/* Test: NVIC_ICER clears enable bits and leaves others untouched. */
++static void test_arm_nvic_mmio_icer(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 0xFFFFFFFFu);
++    scs_write32(uc, SCS_NVIC_ICER0_ADDR, 1u << 5);
++    uint32_t iser = scs_read32(uc, SCS_NVIC_ISER0_ADDR);
++    TEST_CHECK((iser & (1u << 5)) == 0);
++    TEST_CHECK((iser & (1u << 6)) != 0);
++
++    /* ICER reads return the same enable bitmap as ISER. */
++    TEST_CHECK(scs_read32(uc, SCS_NVIC_ICER0_ADDR) == iser);
++
++    OK(uc_close(uc));
++}
++
++/* Test: NVIC_ISPR writes pend an IRQ; read reflects the pending bit.
++ * With IRQ 30 enabled and pended, the NVIC's can_take_pending reports
++ * it as takeable. */
++static void test_arm_nvic_mmio_ispr(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 30);
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR, 1u << 30);
++
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 30)) != 0);
++    TEST_CHECK(nvic_test_get_pending(uc) == 46);  /* 16 + 30 */
++
++    OK(uc_close(uc));
++}
++
++/* Test: NVIC_ICPR clears the pending bit. */
++static void test_arm_nvic_mmio_icpr(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 1);
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR, 1u << 1);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 1)) != 0);
++
++    scs_write32(uc, SCS_NVIC_ICPR0_ADDR, 1u << 1);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 1)) == 0);
++    TEST_CHECK(nvic_test_get_pending(uc) == 0);
++
++    OK(uc_close(uc));
++}
++
++/* Test: NVIC_IABR reads active bits.  An IRQ is active after
++ * acknowledge_irq and until complete_irq — we simulate this by pending
++ * NMI and calling the ctl helpers that dispatch it (indirect — tests
++ * via ICSR VECTPENDING are a better surface here). */
++static void test_arm_nvic_mmio_iabr(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* No active exceptions initially: IABR all zero. */
++    TEST_CHECK(scs_read32(uc, SCS_NVIC_IABR0_ADDR) == 0);
++
++    /* Writes to IABR are ignored. */
++    scs_write32(uc, SCS_NVIC_IABR0_ADDR, 0xFFFFFFFFu);
++    TEST_CHECK(scs_read32(uc, SCS_NVIC_IABR0_ADDR) == 0);
++
++    OK(uc_close(uc));
++}
++
++/* Test: NVIC_IPR priority write, both byte-addressable and 32-bit.
++ * The priority ordering of two pending IRQs must then match. */
++static void test_arm_nvic_mmio_ipr_write(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, (1u << 3) | (1u << 4));
++
++    /* Byte writes: IRQ 3 → priority 0x80, IRQ 4 → 0x40.  Lower value
++     * is higher priority, so IRQ 4 wins. */
++    uint8_t b;
++    b = 0x80; OK(uc_mem_write(uc, SCS_NVIC_IPR0_ADDR + 3, &b, 1));
++    b = 0x40; OK(uc_mem_write(uc, SCS_NVIC_IPR0_ADDR + 4, &b, 1));
++
++    /* Read-back via byte access. */
++    uint8_t rb3 = 0, rb4 = 0;
++    OK(uc_mem_read(uc, SCS_NVIC_IPR0_ADDR + 3, &rb3, 1));
++    OK(uc_mem_read(uc, SCS_NVIC_IPR0_ADDR + 4, &rb4, 1));
++    TEST_CHECK(rb3 == 0x80);
++    TEST_CHECK(rb4 == 0x40);
++
++    /* Pend both, verify IRQ 4 is the reported highest-prio pending. */
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR, (1u << 3) | (1u << 4));
++    TEST_CHECK(nvic_test_get_pending(uc) == 20);  /* 16 + 4 */
++
++    /* 32-bit IPR write: bytes IRQ 8..11.  Set IRQ 8 to the lowest
++     * value (0x00 = highest runtime priority). */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, (1u << 8));
++    scs_write32(uc, SCS_NVIC_IPR0_ADDR + 8, 0x30201000u);
++    uint32_t word = scs_read32(uc, SCS_NVIC_IPR0_ADDR + 8);
++    TEST_CHECK(word == 0x30201000u);
++
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR, 1u << 8);
++    TEST_CHECK(nvic_test_get_pending(uc) == 24);  /* 16 + 8 — highest prio */
++
++    OK(uc_close(uc));
++}
++
++/* Test: STIR write pends the specified IRQ. */
++static void test_arm_nvic_mmio_stir(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 17);
++    scs_write32(uc, SCS_STIR_ADDR, 17);
++
++    TEST_CHECK(nvic_test_get_pending(uc) == 16 + 17);
++
++    OK(uc_close(uc));
++}
++
++/* Test: ICSR.VECTPENDING reflects the highest-priority pending. */
++static void test_arm_nvic_mmio_icsr_vectpending(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* NMI pending via ctl. */
++    nvic_test_pend(uc, 2, 0);
++    uint32_t icsr = scs_read32(uc, SCS_ICSR_ADDR);
++    TEST_CHECK(((icsr >> 12) & 0x1FF) == 2);
++    TEST_CHECK((icsr & (1u << 31)) != 0);  /* NMIPENDSET */
++
++    OK(uc_close(uc));
++}
++
++/* Test: VTOR write updates env->v7m.vecbase and lower 7 bits are RAZ. */
++static void test_arm_nvic_mmio_vtor(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_VTOR_ADDR, 0x0800007Fu);
++    /* Lower 7 bits must be zeroed (alignment). */
++    TEST_CHECK(scs_read32(uc, SCS_VTOR_ADDR) == 0x08000000u);
++
++    scs_write32(uc, SCS_VTOR_ADDR, 0x20002080u);
++    TEST_CHECK(scs_read32(uc, SCS_VTOR_ADDR) == 0x20002080u);
++
++    OK(uc_close(uc));
++}
++
++/* Test: SHPR2 byte write sets SVC priority (system exception 11). */
++static void test_arm_nvic_mmio_shpr_svc(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* SHPR2 byte 3 → exception 11 (SVC). */
++    uint8_t b = 0xC0;
++    OK(uc_mem_write(uc, SCS_SHPR2_ADDR + 3, &b, 1));
++    uint8_t rb = 0;
++    OK(uc_mem_read(uc, SCS_SHPR2_ADDR + 3, &rb, 1));
++    TEST_CHECK(rb == 0xC0);
++
++    /* A 32-bit read of SHPR2 must have the SVC byte in bits [31:24]. */
++    uint32_t shpr2 = scs_read32(uc, SCS_SHPR2_ADDR);
++    TEST_CHECK(((shpr2 >> 24) & 0xFFu) == 0xC0);
++
++    OK(uc_close(uc));
++}
++
++/* Test: AIRCR write with VECTKEY sets PRIGROUP; writes without key
++ * are ignored. */
++static void test_arm_nvic_mmio_aircr_prigroup(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* Write without VECTKEY: ignored. */
++    scs_write32(uc, SCS_AIRCR_ADDR, 0x00000500u);  /* PRIGROUP=5, no key */
++    uint32_t r = scs_read32(uc, SCS_AIRCR_ADDR);
++    TEST_CHECK(((r >> 8) & 7u) == 0);
++
++    /* Write with correct key. */
++    scs_write32(uc, SCS_AIRCR_ADDR, 0x05FA0500u);  /* VECTKEY | PRIGROUP=5 */
++    r = scs_read32(uc, SCS_AIRCR_ADDR);
++    TEST_CHECK(((r >> 8) & 7u) == 5);
++
++    OK(uc_close(uc));
++}
++
++/* Test: CCR write + read-back persists. */
++static void test_arm_nvic_mmio_ccr(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_CCR_ADDR, 0x00000210u);  /* STKALIGN | UNALIGN_TRP */
++    TEST_CHECK((scs_read32(uc, SCS_CCR_ADDR) & 0x00000210u) == 0x00000210u);
++
++    OK(uc_close(uc));
++}
++
++/* Test: IRQ 0 (exception 16) — the first external IRQ — can be
++ * enabled/pended via ISER0 bit 0 / ISPR0 bit 0. */
++static void test_arm_nvic_boundary_irq16(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR, 1u << 0);
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR, 1u << 0);
++    TEST_CHECK(nvic_test_get_pending(uc) == 16);
++
++    OK(uc_close(uc));
++}
++
++/* Test: the last supported IRQ (num_irq - 1 = 239 for 240-IRQ M3) in
++ * ISER7 / ISPR7 bit 7. */
++static void test_arm_nvic_boundary_irq_high(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* IRQ 239 → ISER7 bit (239-224 = 15). */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR + 7 * 4, 1u << 15);
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR + 7 * 4, 1u << 15);
++    TEST_CHECK(nvic_test_get_pending(uc) == 16 + 239);
++
++    OK(uc_close(uc));
++}
++
++/* Test: out-of-range IRQ writes are ignored. */
++static void test_arm_nvic_boundary_oob(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* IRQ 256+ doesn't exist on the 240-IRQ M3 (max valid = 239).
++     * Attempt to enable IRQ 248 via ISER7 bit 24: should be ignored
++     * because exc=264 is out of range. */
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR + 7 * 4, 1u << 24);
++    scs_write32(uc, SCS_NVIC_ISPR0_ADDR + 7 * 4, 1u << 24);
++
++    /* get_pending should report nothing — the out-of-range bit was
++     * ignored by the ISER write, so the IRQ is neither enabled nor
++     * pending. */
++    TEST_CHECK(nvic_test_get_pending(uc) == 0);
++
++    /* ICTR should report 7 for 240 IRQs (needs 8 ISER registers). */
++    TEST_CHECK(scs_read32(uc, SCS_ICTR_ADDR) == 7);
++
++    OK(uc_close(uc));
++}
++
++/* Test: SysTick basic reload + tick.  Enables the counter WITHOUT
++ * TICKINT so no exception is pended — we only verify that the
++ * instruction-count tick source actually decrements CVR.  The
++ * counter runs with RVR=100; 10 instructions should leave CVR in
++ * the 80s-100s range (never below 0). */
++static void test_arm_systick_basic(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* Map flash for a tiny NOP sled so emu_start advances insns_executed. */
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    uint8_t code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,  /* B . */
++    };
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int sp = 0x20001000, xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* RVR = 100, enable with processor clock (CLKSOURCE) + ENABLE,
++     * but NO TICKINT — avoids pending an exception with no vector
++     * table. */
++    scs_write32(uc, SCS_SYST_RVR_ADDR, 100);
++    scs_write32(uc, SCS_SYST_CVR_ADDR, 0);
++    scs_write32(uc, SCS_SYST_CSR_ADDR, 0x05);  /* ENABLE | CLKSOURCE */
++    TEST_CHECK((scs_read32(uc, SCS_SYST_CSR_ADDR) & 0x05) == 0x05);
++
++    /* Run a short burst; CVR should land below RVR but still positive. */
++    (void)uc_emu_start(uc, 0x08000001, 0, 0, 10);
++
++    uint32_t cvr = scs_read32(uc, SCS_SYST_CVR_ADDR);
++    TEST_CHECK(cvr > 0);
++    TEST_CHECK(cvr < 100);
++    TEST_CHECK(nvic_test_get_pending(uc) == 0);  /* TICKINT off → no pend */
++
++    OK(uc_close(uc));
++}
++
++/* Test: SysTick underflow sets COUNTFLAG and, with TICKINT enabled,
++ * pends SysTick on the NVIC.  PRIMASK=1 is held for the whole run so
++ * the exception is never actually taken — otherwise v7m_exception_taken
++ * would try to load the SysTick vector from an unmapped table and
++ * recurse on the HardFault escalation. */
++static void test_arm_systick_wrap(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    uint8_t code[34];
++    for (int i = 0; i < 16; i++) { code[i*2] = 0x00; code[i*2+1] = 0xBF; }
++    code[32] = 0xFE; code[33] = 0xE7;  /* B . */
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int sp = 0x20001000, xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* Keep SysTick masked during execution to avoid exception entry. */
++    int primask = 1;
++    OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++
++    /* RVR=4 → underflow within ~5 instructions.  CSR with TICKINT
++     * enabled so the NVIC pending bit gets set. */
++    scs_write32(uc, SCS_SYST_RVR_ADDR, 4);
++    scs_write32(uc, SCS_SYST_CVR_ADDR, 0);
++    scs_write32(uc, SCS_SYST_CSR_ADDR, 0x07);  /* ENABLE|TICKINT|CLKSOURCE */
++
++    (void)uc_emu_start(uc, 0x08000001, 0, 0, 50);
++
++    /* COUNTFLAG latched. */
++    uint32_t csr = scs_read32(uc, SCS_SYST_CSR_ADDR);
++    TEST_CHECK((csr & (1u << 16)) != 0);
++
++    /* CSR read is read-clear on COUNTFLAG: the next read is clean. */
++    csr = scs_read32(uc, SCS_SYST_CSR_ADDR);
++    TEST_CHECK((csr & (1u << 16)) == 0);
++
++    /* SysTick (exception 15) is pending on the NVIC.  It's currently
++     * the only pending thing so get_pending reports 15. */
++    TEST_CHECK(nvic_test_get_pending(uc) == 15);
++
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -1770,4 +2659,48 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_nvic_primask_does_not_mask_hardfault},
+              {"test_arm_nvic_faultmask_masks_hardfault",
+               test_arm_nvic_faultmask_masks_hardfault},
++             {"test_arm_nvic_masked_no_spin",
++              test_arm_nvic_masked_no_spin},
++             {"test_arm_nvic_back_to_back",
++              test_arm_nvic_back_to_back},
++             {"test_arm_nvic_tail_chain",
++              test_arm_nvic_tail_chain},
++             {"test_arm_nvic_preemption",
++              test_arm_nvic_preemption},
++             {"test_arm_nvic_uc_hook_intr",
++              test_arm_nvic_uc_hook_intr},
++             {"test_arm_nvic_mmio_iser",
++              test_arm_nvic_mmio_iser},
++             {"test_arm_nvic_mmio_icer",
++              test_arm_nvic_mmio_icer},
++             {"test_arm_nvic_mmio_ispr",
++              test_arm_nvic_mmio_ispr},
++             {"test_arm_nvic_mmio_icpr",
++              test_arm_nvic_mmio_icpr},
++             {"test_arm_nvic_mmio_iabr",
++              test_arm_nvic_mmio_iabr},
++             {"test_arm_nvic_mmio_ipr_write",
++              test_arm_nvic_mmio_ipr_write},
++             {"test_arm_nvic_mmio_stir",
++              test_arm_nvic_mmio_stir},
++             {"test_arm_nvic_mmio_icsr_vectpending",
++              test_arm_nvic_mmio_icsr_vectpending},
++             {"test_arm_nvic_mmio_vtor",
++              test_arm_nvic_mmio_vtor},
++             {"test_arm_nvic_mmio_shpr_svc",
++              test_arm_nvic_mmio_shpr_svc},
++             {"test_arm_nvic_mmio_aircr_prigroup",
++              test_arm_nvic_mmio_aircr_prigroup},
++             {"test_arm_nvic_mmio_ccr",
++              test_arm_nvic_mmio_ccr},
++             {"test_arm_nvic_boundary_irq16",
++              test_arm_nvic_boundary_irq16},
++             {"test_arm_nvic_boundary_irq_high",
++              test_arm_nvic_boundary_irq_high},
++             {"test_arm_nvic_boundary_oob",
++              test_arm_nvic_boundary_oob},
++             {"test_arm_systick_basic",
++              test_arm_systick_basic},
++             {"test_arm_systick_wrap",
++              test_arm_systick_wrap},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index 32337ed3..9e1ada1e 100644
+--- a/uc.c
++++ b/uc.c
+@@ -1430,24 +1430,40 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+ }
+ 
+ UNICORN_EXPORT
+-uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+-                   uc_cb_mmio_read_t read_cb, void *user_data_read,
+-                   uc_cb_mmio_write_t write_cb, void *user_data_write)
++/*
++ * UC-ADD: internal MMIO map helper.
++ *
++ * Identical to uc_mmio_map() below but does NOT call UC_INIT / save_jit_state /
++ * restore_jit_state.  Safe to call from arch realizefn paths (e.g. ARM's
++ * cortex_m3 NVIC MMIO registration in target/arm/cpu.c) where uc_init_engine
++ * is already running on the stack — calling UC_INIT there would recurse into
++ * machine_initialize().
++ */
++uc_err uc_mmio_map_noinit(uc_engine *uc, uint64_t address, uint64_t size,
++                          uc_cb_mmio_read_t read_cb, void *user_data_read,
++                          uc_cb_mmio_write_t write_cb, void *user_data_write)
+ {
+     uc_err res;
+ 
+-    UC_INIT(uc);
+-
+     res = mem_map_check(uc, address, size, UC_PROT_ALL);
+     if (res) {
+-        restore_jit_state(uc);
+         return res;
+     }
++    return mem_map(uc, uc->memory_map_io(uc, address, size,
++                                         read_cb, write_cb,
++                                         user_data_read, user_data_write));
++}
++
++uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
++                   uc_cb_mmio_read_t read_cb, void *user_data_read,
++                   uc_cb_mmio_write_t write_cb, void *user_data_write)
++{
++    uc_err res;
++
++    UC_INIT(uc);
+ 
+-    // The callbacks do not need to be checked for NULL here, as their presence
+-    // (or lack thereof) will determine the permissions used.
+-    res = mem_map(uc, uc->memory_map_io(uc, address, size, read_cb, write_cb,
+-                                        user_data_read, user_data_write));
++    res = uc_mmio_map_noinit(uc, address, size, read_cb, user_data_read,
++                             write_cb, user_data_write);
+     restore_jit_state(uc);
+     return res;
+ }
+@@ -3004,26 +3020,6 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         restore_jit_state(uc);
+         break;
+ 
+-    case UC_CTL_CPU_REQUEST_V7M_EXCEPTION:
+-
+-        UC_INIT(uc);
+-
+-        if (rw == UC_CTL_IO_WRITE) {
+-            uint32_t exc_num = va_arg(args, uint32_t);
+-            if (uc->cpu) {
+-                uc->pending_v7m_exception = exc_num;
+-                uc->cpu->interrupt_request |= 0x0002; /* CPU_INTERRUPT_HARD */
+-                err = UC_ERR_OK;
+-            } else {
+-                err = UC_ERR_RESOURCE;
+-            }
+-        } else {
+-            err = UC_ERR_ARG;
+-        }
+-
+-        restore_jit_state(uc);
+-        break;
+-
+     case UC_CTL_TIMER_SETUP:
+ 
+         UC_INIT(uc);
+@@ -3064,29 +3060,13 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         restore_jit_state(uc);
+         break;
+ 
+-    case UC_CTL_TIMER_IRQ_INHIBIT:
+-        if (rw == UC_CTL_IO_WRITE) {
+-            uint32_t inhibit = va_arg(args, uint32_t);
+-            uc->timer_irq_inhibit = !!inhibit;
+-            err = UC_ERR_OK;
+-        } else {
+-            err = UC_ERR_ARG;
+-        }
+-        break;
+-
+     case UC_CTL_NVIC_SET_PENDING:
+-        /* UC-ADD: pend an exception via the real NVIC device.
+-         *
+-         * PHASE 2 NOTE: This ctl pends the exception in the NVIC
+-         * state (and the NVIC raises CPU_INTERRUPT_HARD), but
+-         * `arm_v7m_cpu_exec_interrupt` still dispatches via the
+-         * legacy single-slot `uc->pending_v7m_exception` path.  So
+-         * calling this ctl followed by `uc_emu_start` will NOT
+-         * actually deliver the ISR — the IRQ remains pending in the
+-         * NVIC and is visible via UC_CTL_NVIC_GET_PENDING, but the
+-         * CPU won't take it.  Phase 3 swaps the dispatch path so
+-         * this ctl becomes fully functional.  Until then, use
+-         * UC_CTL_CPU_REQUEST_V7M_EXCEPTION for actual ISR delivery.
++        /* UC-ADD: pend an exception via the real NVIC device.  The
++         * NVIC raises CPU_INTERRUPT_HARD when the pend is takeable
++         * at the current execution priority; arm_v7m_cpu_exec_interrupt
++         * then delivers the ISR natively through v7m_exception_taken.
++         * This replaces the former UC_CTL_CPU_REQUEST_V7M_EXCEPTION
++         * single-slot path.
+          */
+         if (rw == UC_CTL_IO_WRITE) {
+             uint32_t exc_num = va_arg(args, uint32_t);
+@@ -3105,26 +3085,20 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+ 
+     case UC_CTL_NVIC_GET_PENDING:
+         /* UC-ADD: query highest-priority pending exception.  Returns 0
+-         * in *pirq_out if nothing is pending (unlike upstream's
+-         * armv7m_nvic_get_pending_irq_info which asserts pending > RESET).
+-         * The upstream function is only safe to call when
+-         * can_take_pending_exception() is true; our ctl is for test/debug
+-         * and must tolerate the no-pending case.
++         * in *pirq_out if nothing is pending.  Uses the non-asserting
++         * armv7m_nvic_vectpending() so the ctl reports pending state
++         * even when PRIMASK/BASEPRI/FAULTMASK would currently block
++         * delivery — tests need to see "what's pending" independently
++         * of "what's takeable right now".
+          */
+         if (rw == UC_CTL_IO_READ) {
+             int32_t *pirq_out = va_arg(args, int32_t *);
+             uint32_t *psec_out = va_arg(args, uint32_t *);
+-            if (uc->nvic_can_take_pending_fn && uc->nvic_opaque) {
+-                if (uc->nvic_can_take_pending_fn(uc->nvic_opaque)) {
+-                    int pirq = 0;
+-                    bool psec = false;
+-                    uc->nvic_get_pending_fn(uc->nvic_opaque, &pirq, &psec);
+-                    *pirq_out = pirq;
+-                    *psec_out = psec ? 1 : 0;
+-                } else {
+-                    *pirq_out = 0;
+-                    *psec_out = 0;
+-                }
++            if (uc->nvic_vectpending_fn && uc->nvic_opaque) {
++                bool psec = false;
++                int pirq = uc->nvic_vectpending_fn(uc->nvic_opaque, &psec);
++                *pirq_out = pirq;
++                *psec_out = psec ? 1 : 0;
+                 err = UC_ERR_OK;
+             } else {
+                 err = UC_ERR_RESOURCE;

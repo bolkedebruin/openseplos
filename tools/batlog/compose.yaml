@@ -1,0 +1,28 @@
+# Battery logger (tools/batlog in openseplos). Data in ./data, one
+# JSON-lines file per UTC day.
+services:
+  batlog:
+    build: .
+    container_name: batlog
+    restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"  # built locally
+    environment:
+      MQTT_HOST: mqtt.example  # your MQTT broker (the GX or a bridge to it)
+      # PORTAL: the GX portal id; detected from the topics when left out
+      BMS_ADDR: "0"
+      POLL_S: "1.0"
+      # Home Assistant: MQTT discovery on the same broker (ha_bms.py).
+      HA: "1"
+      HA_PERIOD_S: "30"
+      # The time zone the BMS clock is set in (ha_bms.py rtc_iso).
+      BMS_TZ: Etc/UTC
+    volumes:
+      - ./data:/data
+      # The ELFs of the Rust builds you flashed (keep one per flashed image),
+      # to decode the firmware log.
+      - ./elf:/elf:ro
+    # The USB-RS485 adapter on RS485-1 (e.g. an FTDI FT232R). On a host
+    # that does not load its driver by itself, see ftdi-serial.sh.
+    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0

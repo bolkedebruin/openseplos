@@ -1,0 +1,51 @@
+From bec1fcf15d6dff00493df77e38778be9d58d5c85 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 22:43:34 +0200
+Subject: [PATCH 16/45] Fix EXCP_YIELD: WFE no longer raises
+ UC_ERR_INSN_INVALID
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+EXCP_YIELD from HELPER(wfe)/HELPER(yield) was incorrectly
+classified as a "stop interrupt" in arm_stop_interrupt()
+(unicorn_arm.c:589), triggering UC_ERR_INSN_INVALID.  This
+prevented WFE from executing natively — the timer fast-forward
+in HELPER(wfe) ran but then the yield was treated as an invalid
+instruction error.
+
+Fix: return false for EXCP_YIELD in arm_stop_interrupt().  This
+lets tcg_cpu_exec's inner loop handle the yield naturally (loop
+back and continue execution).  The timer fast-forward runs, the
+ISR is dispatched via cpu_handle_interrupt on re-entry, and the
+firmware continues from after WFE.
+
+Verified: minimal WFE test returns UC_ERR_OK with PC past WFE.
+All 73 C tests pass.  Rust firmware Modbus flows at 11+ seconds
+firmware time with SR=0x0 (ISR clears flags).
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/target/arm/unicorn_arm.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/qemu/target/arm/unicorn_arm.c b/qemu/target/arm/unicorn_arm.c
+index 0b3d8a51..accb5b38 100644
+--- a/qemu/target/arm/unicorn_arm.c
++++ b/qemu/target/arm/unicorn_arm.c
+@@ -586,8 +586,14 @@ static bool arm_stop_interrupt(struct uc_struct *uc, int intno)
+     default:
+         return false;
+     case EXCP_UDEF:
+-    case EXCP_YIELD:
+         return true;
++    case EXCP_YIELD:
++        /* UC-ADD: EXCP_YIELD from WFE/WFI is NOT an invalid instruction.
++         * The HELPER(wfe) fast-forward already ran (advancing the timer
++         * and pending any IRQ).  Return false so cpu_exec re-enters the
++         * main loop, which dispatches the pended ISR via
++         * cpu_handle_interrupt → arm_v7m_cpu_exec_interrupt. */
++        return false;
+     case EXCP_INVSTATE:
+         uc->invalid_error = UC_ERR_EXCEPTION;
+         return true;

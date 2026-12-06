@@ -1,0 +1,458 @@
+From e3e2715d5990697b693aac48cd724fced8727dba Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Mar 2026 10:00:08 +0200
+Subject: [PATCH 03/45] Add comprehensive Python tests for Cortex-M3 exception
+ handling
+
+10 tests covering the full interrupt lifecycle:
+- Basic interrupt entry/exit
+- PRIMASK masking (blocks when set, fires when cleared)
+- Stack frame push/pop integrity
+- Multiple sequential interrupts
+- ISR with CPSID/CPSIE critical sections
+- Native exception return (no UC_HOOK_INTR)
+- UC_HOOK_INTR hook manual frame handling
+- M3 EXC_RETURN value verification
+- 20 rapid interrupts with no SP/xPSR corruption
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ tests/python/test_v7m_exceptions.py | 429 ++++++++++++++++++++++++++++
+ 1 file changed, 429 insertions(+)
+ create mode 100644 tests/python/test_v7m_exceptions.py
+
+diff --git a/tests/python/test_v7m_exceptions.py b/tests/python/test_v7m_exceptions.py
+new file mode 100644
+index 00000000..13feeb18
+--- /dev/null
++++ b/tests/python/test_v7m_exceptions.py
+@@ -0,0 +1,429 @@
++#!/usr/bin/env python3
++"""Comprehensive tests for Cortex-M3 exception handling in Unicorn fork.
++
++Tests the full interrupt lifecycle: pending, masking, entry, ISR execution,
++EXC_RETURN, frame pop, and resume. These tests verify the behavior that
++the Seplos BMS emulator depends on.
++"""
++import struct
++import sys
++import os
++
++# Add the bindings path
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'bindings', 'python'))
++
++from unicorn import *
++from unicorn.arm_const import *
++from unicorn.unicorn_const import *
++
++FLASH_BASE = 0x08000000
++FLASH_SIZE = 0x10000
++SRAM_BASE = 0x20000000
++SRAM_SIZE = 0x4000
++VTOR = 0x08008000  # Match our firmware
++
++def setup_uc(cpu_model=UC_CPU_ARM_CORTEX_M3):
++    """Create a Cortex-M3 Unicorn instance with memory mapped."""
++    uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
++    uc.ctl_set_cpu_model(cpu_model)
++    uc.mem_map(0, 0x1000)  # Vector table alias
++    uc.mem_map(FLASH_BASE, FLASH_SIZE)
++    uc.mem_map(SRAM_BASE, SRAM_SIZE)
++    # Map EXC_RETURN trampoline region
++    uc.mem_map(0xFFFFF000, 0x1000)
++    # Fill with infinite loops (BX PC = 0xE7FE in Thumb)
++    uc.mem_write(0xFFFFF000, b'\xfe\xe7' * 0x800)
++    return uc
++
++def write_vector_table(uc, vectors):
++    """Write vector table at VTOR. vectors is dict of {exception_num: handler_addr}."""
++    vt = bytearray(256 * 4)
++    struct.pack_into('<I', vt, 0, SRAM_BASE + SRAM_SIZE)  # Initial SP
++    struct.pack_into('<I', vt, 4, FLASH_BASE | 1)  # Reset vector (Thumb)
++    for exc_num, addr in vectors.items():
++        struct.pack_into('<I', vt, exc_num * 4, addr | 1)  # Thumb bit
++    uc.mem_write(VTOR, bytes(vt))
++    uc.mem_write(0, bytes(vt))  # Also at address 0
++
++def init_cpu(uc):
++    """Set initial CPU state for execution."""
++    uc.reg_write(UC_ARM_REG_SP, SRAM_BASE + SRAM_SIZE)
++    uc.reg_write(UC_ARM_REG_XPSR, 1 << 24)  # T-bit for Thumb mode
++    uc.reg_write(UC_ARM_REG_PRIMASK, 0)
++
++# ─── Test helpers ───────────────────────────────────────────────────────────
++
++def test(name, func):
++    """Run a test and report result."""
++    try:
++        func()
++        print(f"  PASS: {name}")
++        return True
++    except Exception as e:
++        print(f"  FAIL: {name}: {e}")
++        import traceback
++        traceback.print_exc()
++        return False
++
++# ─── Tests ──────────────────────────────────────────────────────────────────
++
++def test_basic_interrupt_fires():
++    """Request interrupt with PRIMASK=0 → ISR runs, returns, execution resumes."""
++    uc = setup_uc()
++
++    # ISR: set R4 = 0x42, then BX LR (EXC_RETURN)
++    isr_code = bytes([
++        0x42, 0x24,  # MOVS R4, #0x42
++        0x70, 0x47,  # BX LR
++    ])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++
++    # Main: NOP loop
++    main_code = bytes([
++        0x01, 0x20,  # MOVS R0, #1  (marker: main ran)
++        0x00, 0xBF,  # NOP
++        0x00, 0xBF,  # NOP
++        0xFB, 0xE7,  # B -10 (back to MOVS)
++    ])
++    uc.mem_write(FLASH_BASE, main_code)
++
++    # Vector table: exception 46 (TIM4 = IRQ30) → ISR
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    # Request interrupt
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++
++    # Run enough instructions for ISR + main
++    uc.emu_start(FLASH_BASE | 1, 0, count=200)
++
++    r0 = uc.reg_read(UC_ARM_REG_R0)
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    xpsr = uc.reg_read(UC_ARM_REG_XPSR)
++    exc_field = xpsr & 0x1FF
++
++    assert r4 == 0x42, f"ISR didn't run: R4={r4:#x} (expected 0x42)"
++    assert r0 == 1, f"Main didn't resume: R0={r0} (expected 1)"
++    assert exc_field == 0, f"Not in thread mode: xPSR exc={exc_field}"
++
++def test_primask_blocks_interrupt():
++    """PRIMASK=1 should prevent interrupt from firing."""
++    uc = setup_uc()
++
++    isr_code = bytes([0x42, 0x24, 0x70, 0x47])  # MOVS R4, #0x42; BX LR
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x00, 0xBF, 0x00, 0xBF, 0xFC, 0xE7])  # NOP NOP B loop
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    # Set PRIMASK=1 then request interrupt
++    uc.reg_write(UC_ARM_REG_PRIMASK, 1)
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++
++    # Run — interrupt should NOT fire
++    uc.emu_start(FLASH_BASE | 1, 0, count=100)
++
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    assert r4 == 0, f"ISR ran despite PRIMASK=1: R4={r4:#x}"
++
++    # Interrupt should still be pending
++    ireq = uc.ctl_get_interrupt_request()
++    assert ireq & UC_CPU_INTERRUPT_HARD, f"Interrupt not pending: {ireq:#x}"
++
++def test_primask_transition_fires():
++    """Interrupt fires when PRIMASK transitions 1→0.
++
++    Note: Unicorn checks PRIMASK between translation blocks, not after
++    every instruction. If CPSID and CPSIE are in the same TB, the
++    interrupt may not fire mid-block. We test by setting PRIMASK=0
++    before emu_start (simulating the executor's WFE idle state).
++    """
++    uc = setup_uc()
++    isr_code = bytes([0x42, 0x24, 0x70, 0x47])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x01, 0x20, 0x00, 0xBF, 0xFC, 0xE7])  # MOVS R0,#1; NOP; B loop
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    # PRIMASK=1, request interrupt, won't fire
++    uc.reg_write(UC_ARM_REG_PRIMASK, 1)
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++    uc.emu_start(FLASH_BASE | 1, 0, count=50)
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    assert r4 == 0, "ISR fired despite PRIMASK=1"
++
++    # Now clear PRIMASK and run again — interrupt should fire
++    uc.reg_write(UC_ARM_REG_PRIMASK, 0)
++    try:
++        pc = uc.reg_read(UC_ARM_REG_PC)
++        uc.emu_start(pc | 1, 0, count=200)
++    except UcError:
++        pass
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    assert r4 == 0x42, f"ISR didn't fire after PRIMASK cleared: R4={r4:#x}"
++
++def test_stack_frame_integrity():
++    """Verify the exception frame is pushed and popped correctly."""
++    uc = setup_uc()
++
++    # ISR: just set R5 as marker (callee-saved, not in exception frame)
++    isr_code = bytes([
++        0x0D, 0x25,  # MOVS R5, #13 (marker: ISR ran)
++        0x70, 0x47,  # BX LR
++    ])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++
++    main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])  # NOP; B .
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    # Set known register values
++    uc.reg_write(UC_ARM_REG_R0, 0xAABBCCDD)
++    uc.reg_write(UC_ARM_REG_R1, 0x11111111)
++    uc.reg_write(UC_ARM_REG_R2, 0x22222222)
++    uc.reg_write(UC_ARM_REG_R3, 0x33333333)
++    uc.reg_write(UC_ARM_REG_R12, 0xCCCCCCCC)
++    sp_before = uc.reg_read(UC_ARM_REG_SP)
++
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++    uc.emu_start(FLASH_BASE | 1, 0, count=200)
++
++    # After ISR returns, registers should be restored
++    r0 = uc.reg_read(UC_ARM_REG_R0)
++    r1 = uc.reg_read(UC_ARM_REG_R1)
++    r2 = uc.reg_read(UC_ARM_REG_R2)
++    r3 = uc.reg_read(UC_ARM_REG_R3)
++    r12 = uc.reg_read(UC_ARM_REG_R12)
++    sp_after = uc.reg_read(UC_ARM_REG_SP)
++    r5 = uc.reg_read(UC_ARM_REG_R5)
++
++    assert r0 == 0xAABBCCDD, f"R0 not restored: {r0:#x}"
++    assert r1 == 0x11111111, f"R1 not restored: {r1:#x}"
++    assert r2 == 0x22222222, f"R2 not restored: {r2:#x}"
++    assert r3 == 0x33333333, f"R3 not restored: {r3:#x}"
++    assert r12 == 0xCCCCCCCC, f"R12 not restored: {r12:#x}"
++    assert sp_after == sp_before, f"SP not restored: {sp_after:#x} != {sp_before:#x}"
++    assert r5 == 13, f"ISR didn't set R5: {r5}"
++
++def test_multiple_interrupts():
++    """Multiple interrupt requests fire sequentially."""
++    uc = setup_uc()
++
++    # ISR: increment R4
++    isr_code = bytes([
++        0x01, 0x34,  # ADDS R4, #1
++        0x70, 0x47,  # BX LR
++    ])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++    uc.reg_write(UC_ARM_REG_R4, 0)
++
++    # Fire interrupt 3 times
++    for i in range(3):
++        uc.ctl_request_v7m_exception(46)
++        uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++        pc = uc.reg_read(UC_ARM_REG_PC)
++        try:
++            uc.emu_start(pc | 1, 0, count=200)
++        except UcError:
++            pass  # UC_ERR_EXCEPTION is expected when interrupt triggers
++
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    assert r4 == 3, f"Expected 3 ISR calls, R4={r4}"
++
++def test_isr_with_critical_section():
++    """ISR that uses CPSID/CPSIE (like Embassy's timer driver)."""
++    uc = setup_uc()
++
++    # ISR: CPSID I; set R4; CPSIE I; BX LR
++    isr_code = bytes([
++        0x72, 0xB6,  # CPSID I (enter critical section)
++        0x42, 0x24,  # MOVS R4, #0x42
++        0x62, 0xB6,  # CPSIE I (exit critical section)
++        0x70, 0x47,  # BX LR
++    ])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++    uc.emu_start(FLASH_BASE | 1, 0, count=200)
++
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    primask = uc.reg_read(UC_ARM_REG_PRIMASK)
++    xpsr = uc.reg_read(UC_ARM_REG_XPSR)
++
++    assert r4 == 0x42, f"ISR didn't run: R4={r4:#x}"
++    assert primask == 0, f"PRIMASK not cleared after ISR: {primask}"
++    assert (xpsr & 0x1FF) == 0, f"Not in thread mode: exc={xpsr & 0x1FF}"
++
++def test_no_hook_intr_registered():
++    """Without UC_HOOK_INTR, native exception return should work."""
++    uc = setup_uc()
++
++    isr_code = bytes([0x42, 0x24, 0x70, 0x47])  # MOVS R4, #0x42; BX LR
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x01, 0x20, 0x00, 0xBF, 0xFC, 0xE7])
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    # Explicitly NOT registering UC_HOOK_INTR
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++    uc.emu_start(FLASH_BASE | 1, 0, count=200)
++
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    r0 = uc.reg_read(UC_ARM_REG_R0)
++    assert r4 == 0x42, f"ISR didn't run: R4={r4:#x}"
++    assert r0 == 1, f"Main didn't resume: R0={r0}"
++
++def test_with_hook_intr_registered():
++    """With UC_HOOK_INTR, exception exit goes through the hook.
++
++    When a hook is registered, the native do_v7m_exception_exit doesn't
++    run. The hook must handle the return (or emu_stop to let Python handle it).
++    """
++    uc = setup_uc()
++
++    isr_code = bytes([0x42, 0x24, 0x70, 0x47])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x01, 0x20, 0x00, 0xBF, 0xFC, 0xE7])
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    hook_called = [0]
++    hook_intno = [0]
++    def on_intr(uc_, intno, data):
++        hook_called[0] += 1
++        hook_intno[0] = intno
++        if intno == 8:  # EXCP_EXCEPTION_EXIT
++            # Must handle return: pop 8-word frame manually
++            sp = uc_.reg_read(UC_ARM_REG_SP)
++            frame = bytes(uc_.mem_read(sp, 32))
++            r0, r1, r2, r3, r12, lr, pc, xpsr = struct.unpack('<8I', frame)
++            uc_.reg_write(UC_ARM_REG_R0, r0)
++            uc_.reg_write(UC_ARM_REG_R1, r1)
++            uc_.reg_write(UC_ARM_REG_R2, r2)
++            uc_.reg_write(UC_ARM_REG_R3, r3)
++            uc_.reg_write(UC_ARM_REG_R12, r12)
++            uc_.reg_write(UC_ARM_REG_LR, lr)
++            uc_.reg_write(UC_ARM_REG_PC, pc & ~1)
++            uc_.reg_write(UC_ARM_REG_SP, sp + 32)
++            uc_.reg_write(UC_ARM_REG_XPSR, (xpsr & ~0x1FF) | (1 << 24))
++
++    uc.hook_add(UC_HOOK_INTR, on_intr)
++
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++    try:
++        uc.emu_start(FLASH_BASE | 1, 0, count=500)
++    except UcError:
++        pass
++
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    assert hook_called[0] > 0, "UC_HOOK_INTR not called"
++    assert hook_intno[0] == 8, f"Expected intno=8, got {hook_intno[0]}"
++    assert r4 == 0x42, f"ISR didn't run: R4={r4:#x}"
++
++def test_exc_return_values_m3():
++    """M3 (v7M) EXC_RETURN: 0xFFFFFFF9 = return to thread mode using MSP."""
++    uc = setup_uc(UC_CPU_ARM_CORTEX_M3)
++
++    # ISR: read LR (should be EXC_RETURN), save to R5, BX LR
++    isr_code = bytes([
++        0x75, 0x46,  # MOV R5, LR
++        0x70, 0x47,  # BX LR
++    ])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    main_code = bytes([0x00, 0xBF, 0xFE, 0xE7])
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++
++    uc.ctl_request_v7m_exception(46)
++    uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++    uc.emu_start(FLASH_BASE | 1, 0, count=200)
++
++    r5 = uc.reg_read(UC_ARM_REG_R5)
++    xpsr = uc.reg_read(UC_ARM_REG_XPSR)
++
++    # v7M: LR should be 0xFFFFFFF9 (return to thread/MSP)
++    assert r5 == 0xFFFFFFF9, f"EXC_RETURN wrong: {r5:#010x} (expected 0xFFFFFFF9)"
++    assert (xpsr & 0x1FF) == 0, f"Not in thread mode after return: exc={xpsr & 0x1FF}"
++
++def test_rapid_interrupt_no_corruption():
++    """Rapid interrupt fire-return cycles don't corrupt state."""
++    uc = setup_uc()
++
++    # ISR: increment R4, BX LR
++    isr_code = bytes([0x01, 0x34, 0x70, 0x47])
++    uc.mem_write(FLASH_BASE + 0x100, isr_code)
++    # Main: increment R0 in loop
++    main_code = bytes([
++        0x01, 0x30,  # ADDS R0, #1
++        0xFE, 0xE7,  # B -4
++    ])
++    uc.mem_write(FLASH_BASE, main_code)
++    write_vector_table(uc, {46: FLASH_BASE + 0x100})
++    init_cpu(uc)
++    uc.reg_write(UC_ARM_REG_R0, 0)
++    uc.reg_write(UC_ARM_REG_R4, 0)
++
++    # Fire 20 interrupts rapidly
++    for i in range(20):
++        uc.ctl_request_v7m_exception(46)
++        uc.ctl_request_interrupt(UC_CPU_INTERRUPT_HARD)
++        pc = uc.reg_read(UC_ARM_REG_PC)
++        try:
++            uc.emu_start(pc | 1, 0, count=200)
++        except UcError:
++            pass
++
++    r0 = uc.reg_read(UC_ARM_REG_R0)
++    r4 = uc.reg_read(UC_ARM_REG_R4)
++    sp = uc.reg_read(UC_ARM_REG_SP)
++    xpsr = uc.reg_read(UC_ARM_REG_XPSR)
++
++    assert r4 == 20, f"Expected 20 ISR calls, got R4={r4}"
++    assert sp == SRAM_BASE + SRAM_SIZE, f"SP corrupted: {sp:#x}"
++    assert (xpsr & 0x1FF) == 0, f"Stuck in handler mode: exc={xpsr & 0x1FF}"
++
++# ─── Main ───────────────────────────────────────────────────────────────────
++
++if __name__ == "__main__":
++    print("Cortex-M3 Exception Handling Tests")
++    print("=" * 50)
++
++    results = []
++    results.append(test("Basic interrupt fires and returns", test_basic_interrupt_fires))
++    results.append(test("PRIMASK=1 blocks interrupt", test_primask_blocks_interrupt))
++    results.append(test("PRIMASK 1→0 transition fires", test_primask_transition_fires))
++    results.append(test("Stack frame push/pop integrity", test_stack_frame_integrity))
++    results.append(test("Multiple interrupts in sequence", test_multiple_interrupts))
++    results.append(test("ISR with CPSID/CPSIE critical section", test_isr_with_critical_section))
++    results.append(test("No UC_HOOK_INTR: native exception return", test_no_hook_intr_registered))
++    results.append(test("With UC_HOOK_INTR: hook receives intno=8", test_with_hook_intr_registered))
++    results.append(test("M3 EXC_RETURN = 0xFFFFFFF9", test_exc_return_values_m3))
++    results.append(test("20 rapid interrupts, no corruption", test_rapid_interrupt_no_corruption))
++
++    print()
++    passed = sum(results)
++    total = len(results)
++    print(f"Results: {passed}/{total} passed")
++    if passed < total:
++        sys.exit(1)

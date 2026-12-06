@@ -1,0 +1,30 @@
+[package]
+name = "openseplos-bl"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "OpenSeplos bootloader (slot image) and its stage 0, for thumbv7m-none-eabi (DESIGN.md)"
+autobins = false
+
+# The bootloader for a slot: built once per slot (feature slot-b for B),
+# linked at that slot's base (build.rs). Release builds only.
+[[bin]]
+name = "openseplos-bl"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Stage 0: at 0x08001C2C, written once and never updated.
+[[bin]]
+name = "stage0"
+path = "src/stage0.rs"
+test = false
+bench = false
+
+[features]
+# Link for slot B (0x08004800) instead of A (0x08002000).
+slot-b = []
+
+[dependencies]
+bootimage = { path = "../bootimage" }

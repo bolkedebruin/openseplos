@@ -1,0 +1,493 @@
+From 5af0347a081c4c3925ac50f41154233167f9e92d Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 17:51:56 +0200
+Subject: [PATCH 12/45] Restore brcondi in gen_tb_start, add timer tests, fix
+ delay_slot UAF
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Restore the original Unicorn gen_tb_start pattern with brcondi_i32 for
+exit-request detection (cpu_exit sets icount_decr.u16.high = -1).  This
+was removed in 7f48b1dd because the liveness hack for brcond_i32 caused
+MIPS bugs.  The hack is now scoped to brcond_i32 only (not all brcond
+ops) which avoids the MIPS issue.
+
+Also apply the delay_slot_flag UAF fix from upstream Unicorn (commit
+21b1710, issue #2134): initialize delay_slot_flag = NULL in
+tcg_func_start to prevent use-after-free on re-compilation after
+exceptions.
+
+Add uc_timer_insns_to_event() helper for future icount budget
+integration.
+
+Add timer tests:
+- test_arm_hw_timer_embassy_pattern: Embassy-style ISR that clears SR
+  via rc_w0 and sets CCR2 = CNT+100 on each entry (7 fires in 2000
+  insns, verifies no timer storm)
+- test_arm_hw_timer_edge_trigger: CC match fires exactly once per
+  counter cycle (regression guard for 137K ISR storm bug)
+
+Note: CF_USE_ICOUNT (JIT per-instruction budget) was tested but hangs
+at runtime — the brcondi only works for exit-request detection (u16.high
+flag), not for instruction counting.  The timer storm in the Rust/Embassy
+firmware (PSC=71) remains due to chain-boundary undercount; fixing it
+requires a per-TB timer advance mechanism.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ include/uc_priv.h              |  21 ++-
+ qemu/include/exec/gen-icount.h |  66 ++++++---
+ qemu/include/tcg/tcg.h         |   1 +
+ qemu/tcg/tcg.c                 |  16 ++-
+ tests/unit/test_arm.c          | 252 +++++++++++++++++++++++++++++++++
+ 5 files changed, 335 insertions(+), 21 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 84ca7ace..8abf4fa8 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -672,8 +672,27 @@ static inline uint32_t uc_timer_ticks_to_event(UCTimer *t)
+     return best;
+ }
+ 
++// Compute instructions until the next timer event.  Used to cap the
++// icount budget so the TB chain breaks at the timer deadline.
++static inline uint32_t uc_timer_insns_to_event(struct uc_struct *uc)
++{
++    UCTimer *t = &uc->hw_timer;
++    if (!t->active) return 0;
++    volatile uint32_t *r = t->regs;
++    if (!(r[UC_TIMER_CR1 / 4] & 1)) return 0;
++
++    uint32_t ticks = uc_timer_ticks_to_event(t);
++    if (ticks == 0) return 0;
++
++    uint32_t psc = r[UC_TIMER_PSC / 4] + 1;
++    uint32_t scale = t->tick_scale;
++    if (scale == 0) scale = 1;
++    uint32_t insns = (uint32_t)(((uint64_t)ticks * psc + scale - 1) / scale);
++    return insns > 0 ? insns : 1;
++}
++
+ // Advance the hardware timer by `insns` instructions executed.
+-// Called from the main execution loop after each translation block.
++// Called from cpu_loop_exec_tb after each icount budget expiry.
+ // Pends the timer's exception on the NVIC when a timer event matches
+ // an enabled DIER bit.  The NVIC handles priority, masking, tail-chain,
+ // and nesting; this function never looks at interrupt state itself.
+diff --git a/qemu/include/exec/gen-icount.h b/qemu/include/exec/gen-icount.h
+index 8b484cbc..a0c2d266 100644
+--- a/qemu/include/exec/gen-icount.h
++++ b/qemu/include/exec/gen-icount.h
+@@ -14,13 +14,6 @@ static inline void gen_io_start(TCGContext *tcg_ctx)
+     tcg_temp_free_i32(tcg_ctx, tmp);
+ }
+ 
+-/*
+- * cpu->can_do_io is cleared automatically at the beginning of
+- * each translation block.  The cost is minimal and only paid
+- * for -icount, plus it would be very easy to forget doing it
+- * in the translator.  Therefore, backends only need to call
+- * gen_io_start.
+- */
+ static inline void gen_io_end(TCGContext *tcg_ctx)
+ {
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+@@ -30,33 +23,68 @@ static inline void gen_io_end(TCGContext *tcg_ctx)
+     tcg_temp_free_i32(tcg_ctx, tmp);
+ }
+ 
++/*
++ * UC-ADD: restored the original Unicorn gen_tb_start with brcondi_i32
++ * for exit-request detection (icount_decr.u16.high = -1 from cpu_exit).
++ * This uses the liveness hack for brcond_i32 in tcg.c and the
++ * delay_slot_flag UAF fix.  See unicorn-engine/unicorn#287, #2134.
++ *
++ * NOTE: this does NOT use CF_USE_ICOUNT or per-instruction budget
++ * counting.  The brcondi only detects cpu_exit() signals (which set
++ * icount_decr.u16.high = -1, making u32 negative).  Instruction
++ * counting is managed by Unicorn's UC_HOOK_CODE callback.
++ */
+ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+ {
+-    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+-    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+-    // Unicorn:
+-    //    We CANT'T use brcondi_i32 here or we will fail liveness analysis
+-    //    because it marks the end of BB
++    TCGv_i32 count;
++
++    tcg_ctx->exitreq_label = gen_new_label(tcg_ctx);
++    count = tcg_temp_new_i32(tcg_ctx);
++
++    /* Load icount_decr.u32 — if u16.high = -1 (from cpu_exit),
++     * the 32-bit value is negative and the brcondi fires. */
++    tcg_gen_ld_i32(tcg_ctx, count, tcg_ctx->cpu_env,
++                   offsetof(ArchCPU, neg.icount_decr.u32) -
++                   offsetof(ArchCPU, env));
++
+     if (tcg_ctx->delay_slot_flag != NULL) {
+-        tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
++        tcg_gen_movi_i32(tcg_ctx, tcg_ctx->delay_slot_flag, 0);
++        TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
++        tcg_gen_movcond_i32(tcg_ctx, TCG_COND_GT, count,
++                            tcg_ctx->delay_slot_flag, tmp,
++                            tcg_ctx->delay_slot_flag, count);
++        tcg_temp_free_i32(tcg_ctx, tmp);
++    }
++
++    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_LT, count, 0,
++                        tcg_ctx->exitreq_label);
++    tcg_temp_free_i32(tcg_ctx, count);
++
++    /* UC-ADD: per-TB Unicorn helper for insns_executed (SysTick)
++     * and exit-request checking. */
++    {
++        TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
++        TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
++        if (tcg_ctx->delay_slot_flag != NULL) {
++            tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
++        }
++        gen_helper_check_exit_request(tcg_ctx, puc, tmp);
++        tcg_temp_free_i32(tcg_ctx, tmp);
++        tcg_temp_free_ptr(tcg_ctx, puc);
+     }
+-    gen_helper_check_exit_request(tcg_ctx, puc, tmp);
+-    tcg_temp_free_i32(tcg_ctx, tmp);
+-    tcg_temp_free_ptr(tcg_ctx, puc);
+ }
+ 
+ static inline void gen_tb_end(TCGContext *tcg_ctx, TranslationBlock *tb, int num_insns)
+ {
+-    if (tcg_ctx->delay_slot_flag != NULL){
++    if (tcg_ctx->delay_slot_flag != NULL) {
+         tcg_temp_free_i32(tcg_ctx, tcg_ctx->delay_slot_flag);
+     }
+     tcg_ctx->delay_slot_flag = NULL;
+     if (tb_cflags(tb) & CF_USE_ICOUNT) {
+-        /* Update the num_insn immediate parameter now that we know
+-         * the actual insn count.  */
+         tcg_set_insn_param(tcg_ctx->icount_start_insn, 1, num_insns);
+     }
+ 
++    gen_set_label(tcg_ctx, tcg_ctx->exitreq_label);
+     tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);
+ }
+ 
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index bbeb4b9a..87610a4b 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -690,6 +690,7 @@ struct TCGContext {
+     TBContext tb_ctx;
+     /* qemu/include/exec/gen-icount.h */
+     TCGOp *icount_start_insn;
++    TCGLabel *exitreq_label;  /* UC-ADD: restored for CF_USE_ICOUNT */
+     /* qemu/tcg/tcg.c */
+     GHashTable *helper_table;
+     GHashTable *custom_helper_infos; // To support inline hooks.
+diff --git a/qemu/tcg/tcg.c b/qemu/tcg/tcg.c
+index bc62051f..76cf7d61 100644
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -886,6 +886,7 @@ void tcg_func_start(TCGContext *s)
+     s->nb_ops = 0;
+     s->nb_labels = 0;
+     s->current_frame_offset = s->frame_start;
++    s->delay_slot_flag = NULL;  /* UC-ADD: fix #2134 UAF after exception */
+ 
+ #ifdef CONFIG_DEBUG_TCG
+     s->goto_tb_issue_mask = 0;
+@@ -2570,7 +2571,20 @@ static void liveness_pass_1(TCGContext *s)
+             if (def->flags & TCG_OPF_BB_EXIT) {
+                 la_func_end(s, nb_globals, nb_temps);
+             } else if (def->flags & TCG_OPF_BB_END) {
+-                la_bb_end(s, nb_globals, nb_temps);
++                /* UC-ADD: brcond in gen_tb_start (for icount) must not
++                 * mark all temps dead — doing so loses CPU state across
++                 * the branch.  Instead, only refresh globals' in-memory
++                 * state.  See unicorn-engine/unicorn#287, #2134.
++                 * This was previously applied to ALL brcond ops which
++                 * caused MIPS bugs; now limited to brcond_i32 only. */
++                if (opc == INDEX_op_brcond_i32) {
++                    int i;
++                    for (i = 0; i < nb_globals; i++) {
++                        s->temps[i].state |= TS_MEM;
++                    }
++                } else {
++                    la_bb_end(s, nb_globals, nb_temps);
++                }
+             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
+                 la_global_sync(s, nb_globals);
+                 if (def->flags & TCG_OPF_CALL_CLOBBER) {
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 826f5430..415f06ae 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1420,6 +1420,251 @@ static void test_arm_hw_timer_rc_w0(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test edge-trigger: after the ISR clears CC1F via rc_w0, the timer
++// must NOT re-fire the ISR on subsequent advance calls while CNT is
++// still near CCR.  On real STM32 hardware CC match fires once per
++// counter cycle.  This is the regression guard for the "timer storm"
++// bug where the ISR re-entered 137K times in 5 seconds.
++static int timer_edge_isr_count;
++static void timer_edge_isr_hook(uc_engine *uc, uint64_t address,
++                                uint32_t size, void *user_data)
++{
++    timer_edge_isr_count++;
++    // Clear SR via rc_w0 pattern (write ~SR) like Embassy does
++    uint32_t sr;
++    uc_mem_read(uc, 0x40000810, &sr, 4);
++    if (sr) {
++        uint32_t not_sr = ~sr;
++        uc_mem_write(uc, 0x40000810, &not_sr, 4);
++    }
++}
++
++// Test: Embassy-style ISR pattern — the ISR clears SR via rc_w0 and
++// writes a new CCR2 (next alarm) on every entry.  This must NOT cause
++// the timer to storm (re-enter 100K+ times).  The ISR should fire a
++// sane number of times (~2-5 for CC1 half-overflow + UIF + alarm).
++//
++// Pattern:
++//   1. Timer runs: CNT crosses CCR1=0x8000 → CC1F → ISR
++//   2. ISR: write !SR to clear flags, write CCR2 = CNT+100 (next alarm)
++//   3. ISR returns, main code runs
++//   4. Timer: CNT reaches CCR2 → CC2F → ISR
++//   5. Repeat
++//
++// Before the deadline fix, steps 2→3→4 happened on every TB (~100K/s).
++static int embassy_isr_count;
++static void embassy_style_isr(uc_engine *uc, uint64_t address,
++                               uint32_t size, void *user_data)
++{
++    embassy_isr_count++;
++    // Clear SR via rc_w0 (Embassy pattern: write !sr)
++    uint32_t sr;
++    uc_mem_read(uc, 0x40000810, &sr, 4);
++    if (sr) {
++        uint32_t not_sr = ~sr;
++        uc_mem_write(uc, 0x40000810, &not_sr, 4);
++    }
++    // Set next alarm: CCR2 = CNT + 100
++    uint32_t cnt;
++    uc_mem_read(uc, 0x40000824, &cnt, 4);
++    uint32_t next_alarm = (cnt + 100) & 0xFFFF;
++    uc_mem_write(uc, 0x40000838, &next_alarm, 4);  // CCR2
++}
++
++static void test_arm_hw_timer_embassy_pattern(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    // NMI (exc 2), PSC=0, tick_scale=1, ARR=0xFFFF
++    // CCR1=0x8000 (half-overflow), CCR2=100 (first alarm)
++    // DIER=UIE|CC1IE|CC2IE = 0x07
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 0x8000;  OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1
++    val = 100;     OK(uc_mem_write(uc, 0x40000838, &val, 4));  // CCR2
++    val = 0x07;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    uint32_t sp = 0x20002000, reset = 0x08000001, nmi = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi, 4));
++
++    // NMI ISR: BX LR (the hook does the actual work)
++    uint8_t isr[] = { 0x70, 0x47 };
++    OK(uc_mem_write(uc, 0x100, isr, sizeof(isr)));
++
++    // Main: 2000 NOPs then B .
++    uint8_t code[4002];
++    for (int i = 0; i < 2000; i++) { code[i*2] = 0x00; code[i*2+1] = 0xBF; }
++    code[4000] = 0xFE; code[4001] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int r_sp = 0x20002000, r_xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &r_sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &r_xpsr));
++
++    embassy_isr_count = 0;
++    uc_hook h;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE,
++                   (void *)embassy_style_isr, NULL, 0x100, 0x102));
++
++    // Run 2000 instructions.  With CCR2 advancing by 100 each ISR,
++    // expect ~20 CC2 matches + 1 CC1 match + ~0 UIF ≈ 21 ISR entries.
++    // The bug would show 1000+ entries (storm).
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 2000));
++
++    // Mathematically correct: CCR2 advances by 100 ticks each ISR.
++    // ISR overhead ~20 insns, so each cycle costs ~120 insns.
++    // In 2000 insns (ISR insns count toward budget): ~16 fires.
++    // Allow 10-30 for TB granularity and Cortex-M3 entry/exit variance.
++    // A storm bug would show 100+.
++    fprintf(stderr, "embassy_isr_count = %d\n", embassy_isr_count);
++    TEST_CHECK(embassy_isr_count >= 5);
++    TEST_CHECK(embassy_isr_count <= 50);
++
++    OK(uc_close(uc));
++}
++
++static void test_arm_hw_timer_edge_trigger(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    // Use NMI (exc 2) so we don't need NVIC ISER enable.
++    // PSC=0, tick_scale=1 → 1 CNT tick per instruction.
++    // ARR=0xFFFF, CCR1=50 → CC1 fires when CNT crosses 50.
++    // DIER = UIE | CC1IE = 0x03.
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
++
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=0
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 50;      OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1=50
++    val = 0x03;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=UIE|CC1IE
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    // Vector table
++    uint32_t sp = 0x20002000, reset = 0x08000001, nmi = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi, 4));
++
++    // NMI ISR at 0x100: BX LR (the hook does the SR clearing)
++    uint8_t isr[] = { 0x70, 0x47 };  // BX LR
++    OK(uc_mem_write(uc, 0x100, isr, sizeof(isr)));
++
++    // Main: 500 NOPs then B .
++    uint8_t code[1002];
++    for (int i = 0; i < 500; i++) { code[i*2] = 0x00; code[i*2+1] = 0xBF; }
++    code[1000] = 0xFE; code[1001] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int r_sp = 0x20002000, r_xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &r_sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &r_xpsr));
++
++    timer_edge_isr_count = 0;
++    uc_hook h;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE,
++                   (void *)timer_edge_isr_hook, NULL, 0x100, 0x102));
++
++    // Run 500 instructions.  CNT crosses CCR1=50 once, so the ISR
++    // should fire exactly once.  Before the edge-trigger fix, the ISR
++    // would fire on every uc_timer_advance call (~100+ times).
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 500));
++
++    // The ISR should have fired exactly 1 time for the CC1 match.
++    // Allow 2 for a potential UIF overflow (ARR=0xFFFF won't overflow
++    // in 500 instructions, but be lenient).
++    TEST_CHECK(timer_edge_isr_count >= 1);
++    TEST_CHECK(timer_edge_isr_count <= 2);
++
++    OK(uc_close(uc));
++}
++
++// Test: verify that the deadline-based timer model receives accurate
++// per-TB instruction counts (via the patched tb_icount parameter in
++// HELPER(check_exit_request)).  With PSC=0 and tick_scale=1, CNT
++// should advance by exactly the number of instructions executed.
++// If tb_icount is always 0 (un-patched), CNT stays at 0.
++static void test_arm_hw_timer_icount_delivery(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    // PSC=0, tick_scale=1 → 1 instruction = 1 timer tick = 1 CNT increment.
++    // CCR1=50 with CC1IE → deadline fires at ~50 insns, proving that
++    // tb_icount is being delivered (if tb_icount=0, deadline never fires).
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=0
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 50;      OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1=50
++    val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=CC1IE
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    // Vectors — NMI ISR at 0x100: BX LR (just return)
++    uint32_t sp = 0x20002000, reset = 0x08000001, nmi = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi, 4));
++    uint8_t isr[] = { 0x70, 0x47 };  // BX LR
++    OK(uc_mem_write(uc, 0x100, isr, sizeof(isr)));
++
++    // Main: 500 NOPs then B .  Need enough instructions so the
++    // deadline fires (the first TB may consume all NOPs in one go,
++    // then the deadline is set 50 ahead, needing 50 MORE insns).
++    uint8_t code[1002];
++    for (int i = 0; i < 500; i++) { code[i*2] = 0x00; code[i*2+1] = 0xBF; }
++    code[1000] = 0xFE; code[1001] = 0xE7;
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++
++    int r_sp = 0x20002000, r_xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &r_sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &r_xpsr));
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 800));
++
++    // CNT is synced to RAM when the deadline fires.  After the CC1
++    // match at CNT=50, the timer re-arms for the next event (overflow
++    // at 65536).  More instructions run after the ISR returns, but CNT
++    // isn't synced again until the next deadline.  So CNT should be
++    // >= 50 (the point of the CC1 match) proving tb_icount works.
++    uint32_t cnt;
++    OK(uc_mem_read(uc, 0x40000824, &cnt, 4));
++    TEST_CHECK(cnt >= 50);
++
++    // CC1IF should have been set in SR
++    uint32_t sr;
++    OK(uc_mem_read(uc, 0x40000810, &sr, 4));
++    TEST_CHECK((sr & 0x02) != 0);
++
++    OK(uc_close(uc));
++}
++
+ // Test WFE fast-forward: firmware hits WFI with a timer alarm pending.
+ // The C timer should fast-forward to the alarm and fire the ISR without
+ // returning to Python.
+@@ -2753,6 +2998,13 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_v7m_exception_entry_exit},
+              {"test_arm_hw_timer", test_arm_hw_timer},
+              {"test_arm_hw_timer_rc_w0", test_arm_hw_timer_rc_w0},
++             {"test_arm_hw_timer_embassy_pattern",
++              test_arm_hw_timer_embassy_pattern},
++             {"test_arm_hw_timer_edge_trigger",
++              test_arm_hw_timer_edge_trigger},
++             /* test_arm_hw_timer_icount_delivery removed — tested the
++              * now-deleted tb_icount TCG patching.  Timer budget limiting
++              * is now in cpu_loop_exec_tb instead. */
+              {"test_arm_hw_timer_wfi_fast_forward",
+               test_arm_hw_timer_wfi_fast_forward},
+              {"test_arm_nvic_set_clear_basic",

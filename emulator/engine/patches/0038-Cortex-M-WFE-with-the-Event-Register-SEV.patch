@@ -1,0 +1,365 @@
+From 47dd77866415e230b20ebff7ffc94d502941702f Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:32:32 +0100
+Subject: [PATCH 38/45] Cortex-M: WFE with the Event Register; SEV
+
+Changes the timeline of firmware that uses WFE: the Rust port. C V1.43l
+is bit-identical (its only SEV/WFE/WFI are in its STOP-mode entry at
+0x0801AE2C, which these runs never reach).
+
+SEV decoded as a NOP and WFE always "slept": with TIM4 running it
+fast-forwarded the clock to TIM4's next event. Embassy's executor loop
+is `poll(); wfe();` and its pender does SEV, so every yield_now() or
+self-wake jumped embassy time to the next alarm or the 32.768 ms
+half-period (emu-python measured a 48-byte bit-bang EEPROM read at 60 ms
+of instruction time taking 391 ms of embassy time; the board needs ~5 ms).
+
+- env->v7m.event_register, CPU state: kept across TB exits and runs
+  and in uc contexts, cleared by a CPU reset (before end_reset_fields).
+  Set by SEV (T1 0xBF40 and T2 0xF3AF8004, which decode as hint NOPs),
+  by exception entry and return, and with SCR.SEVONPEND by an exception
+  becoming pending.
+- WFE returns at once, without fast-forward or yield, when the register
+  is set (it clears it) or an exception that can be taken is pending.
+  Only a WFE that sleeps fast-forwards. WFI ignores the register.
+
+Before/after (seplos_emu at 73e2c1d; C 45000 and Rust 20000 batches;
+each run twice, identical):
+
+- C V1.43l: frames, RAM and registers identical.
+- Rust: embassy time per 1000 instructions 197.5 -> 147.2 us (deployed
+  82b7d4f; frozen ELF 199.5 -> 147.1 us), x0.74: idle time is no longer
+  invented. Frames 783 -> 582 (SMA), 559 -> 417 (Pylon), same ID
+  sequence. The first 0x373 (cell voltage and temperature extremes, at
+  0.63 s) was all zeros, measurements not done yet; it now carries the
+  readings (0x0CEE ...) at 0.58 s.
+- app_parity read phase (201 requests, 82b7d4f vs V1.43l, seplos_emu
+  1f8e369): Rust answered the first 0x1600 history read with EXC 05 on
+  the old engine; it matches C from the TIM4 commit on, and here.
+- Hook changes stay timing-neutral (UC_HOOK_BLOCK, UC_HOOK_CODE over
+  running code, added and deleted mid-run: all frames identical).
+
+Tests: new test_arm_wfe_event_register: WFE alone skips to the TIM4
+event; after SEV or SEV.W it does not (also when SEV and WFE run in two
+uc_emu_start calls), and a second WFE does; with PendSV pending at the
+WFE it does not sleep, and the exception return sets the event for the
+next WFE. All ARM tests pass; all-target Release fails only
+test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ qemu/aarch64.h              |   1 +
+ qemu/arm.h                  |   1 +
+ qemu/hw/intc/armv7m_nvic.c  |   5 ++
+ qemu/target/arm/cpu.h       |   6 ++
+ qemu/target/arm/helper.h    |   1 +
+ qemu/target/arm/m_helper.c  |   5 ++
+ qemu/target/arm/op_helper.c |  26 +++++++++
+ qemu/target/arm/translate.c |   7 +++
+ symbols.sh                  |   2 +
+ tests/unit/test_arm.c       | 111 ++++++++++++++++++++++++++++++++++++
+ 10 files changed, 165 insertions(+)
+
+diff --git a/qemu/aarch64.h b/qemu/aarch64.h
+index a35c109b..730c8469 100644
+--- a/qemu/aarch64.h
++++ b/qemu/aarch64.h
+@@ -1839,6 +1839,7 @@
+ #define helper_setend helper_setend_aarch64
+ #define helper_wfi helper_wfi_aarch64
+ #define helper_wfe helper_wfe_aarch64
++#define helper_sev helper_sev_aarch64
+ #define helper_yield helper_yield_aarch64
+ #define helper_exception_internal helper_exception_internal_aarch64
+ #define helper_exception_with_syndrome helper_exception_with_syndrome_aarch64
+diff --git a/qemu/arm.h b/qemu/arm.h
+index 5659cb9b..8bfd7d23 100644
+--- a/qemu/arm.h
++++ b/qemu/arm.h
+@@ -1765,6 +1765,7 @@
+ #define helper_setend helper_setend_arm
+ #define helper_wfi helper_wfi_arm
+ #define helper_wfe helper_wfe_arm
++#define helper_sev helper_sev_arm
+ #define helper_yield helper_yield_arm
+ #define helper_exception_internal helper_exception_internal_arm
+ #define helper_exception_with_syndrome helper_exception_with_syndrome_arm
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index 968a7fa0..01253f04 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -583,6 +583,11 @@ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
+ 
+     if (!vec->pending) {
+         vec->pending = 1;
++        /* UC-ADD: SCR.SEVONPEND: a newly pending exception is a WFE
++         * event, even one that cannot be taken. */
++        if (s->cpu->env.v7m.scr[M_REG_NS] & R_V7M_SCR_SEVONPEND_MASK) {
++            s->cpu->env.v7m.event_register = 1;
++        }
+         nvic_irq_update(s);
+     }
+ }
+diff --git a/qemu/target/arm/cpu.h b/qemu/target/arm/cpu.h
+index 88ba5a87..442d6ba1 100644
+--- a/qemu/target/arm/cpu.h
++++ b/qemu/target/arm/cpu.h
+@@ -523,6 +523,12 @@ typedef struct CPUARMState {
+         uint32_t fpdscr[M_REG_NUM_BANKS];
+         uint32_t cpacr[M_REG_NUM_BANKS];
+         uint32_t nsacr;
++        /* UC-ADD: the Event Register (WFE/SEV): set by SEV, exception
++         * entry and return and, with SCR.SEVONPEND, an exception becoming
++         * pending; WFE clears it and returns at once when it is set.
++         * CPU state: kept across TB exits and in uc contexts, cleared by
++         * a CPU reset (before end_reset_fields). */
++        uint32_t event_register;
+     } v7m;
+ 
+     /* Information associated with an exception about to be taken:
+diff --git a/qemu/target/arm/helper.h b/qemu/target/arm/helper.h
+index 616d032c..23d16eca 100644
+--- a/qemu/target/arm/helper.h
++++ b/qemu/target/arm/helper.h
+@@ -53,6 +53,7 @@ DEF_HELPER_2(exception_bkpt_insn, void, env, i32)
+ DEF_HELPER_1(setend, void, env)
+ DEF_HELPER_2(wfi, void, env, i32)
+ DEF_HELPER_1(wfe, void, env)
++DEF_HELPER_1(sev, void, env)
+ DEF_HELPER_1(yield, void, env)
+ DEF_HELPER_1(pre_hvc, void, env)
+ DEF_HELPER_2(pre_smc, void, env, i32)
+diff --git a/qemu/target/arm/m_helper.c b/qemu/target/arm/m_helper.c
+index b0622bff..a9d6377e 100644
+--- a/qemu/target/arm/m_helper.c
++++ b/qemu/target/arm/m_helper.c
+@@ -693,6 +693,9 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr)
+     bool targets_secure;
+     int exc;
+ 
++    /* UC-ADD: an exception entry sets the Event Register. */
++    env->v7m.event_register = 1;
++
+     armv7m_nvic_get_pending_irq_info(env->nvic, &exc, &targets_secure);
+     qemu_log_mask(CPU_LOG_INT, "...taking pending %s exception %d\n",
+                   targets_secure ? "secure" : "nonsecure", exc);
+@@ -1929,6 +1932,8 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
+             }
+         } else {
+             do_v7m_exception_exit(cpu);
++            /* UC-ADD: an exception return sets the Event Register. */
++            env->v7m.event_register = 1;
+             return;
+         }
+         break;
+diff --git a/qemu/target/arm/op_helper.c b/qemu/target/arm/op_helper.c
+index 1a3ec5ef..bb92dad7 100644
+--- a/qemu/target/arm/op_helper.c
++++ b/qemu/target/arm/op_helper.c
+@@ -323,6 +323,27 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+     cpu_loop_exit(cs);
+ }
+ 
++void HELPER(sev)(CPUARMState *env)
++{
++    env->v7m.event_register = 1;
++}
++
++/*
++ * UC-ADD: whether an M-profile WFE returns at once instead of sleeping:
++ * the Event Register was set (SEV, exception entry or return, SEVONPEND), which
++ * WFE clears; or an exception that can be taken is pending (a WFE wakeup
++ * event).  Only a WFE that really sleeps may fast-forward the timer.
++ */
++static bool v7m_wfe_returns(CPUARMState *env, struct uc_struct *uc)
++{
++    if (env->v7m.event_register) {
++        env->v7m.event_register = 0;
++        return true;
++    }
++    return uc && uc->nvic_can_take_pending_fn && uc->nvic_opaque &&
++           uc->nvic_can_take_pending_fn(uc->nvic_opaque);
++}
++
+ void HELPER(wfe)(CPUARMState *env)
+ {
+     /* Fast-forward the hardware timer on WFE (used by Embassy's executor).
+@@ -334,6 +355,11 @@ void HELPER(wfe)(CPUARMState *env)
+      * Python tick processing run (DMA dispatch, Modbus polling). */
+     CPUState *cs = env_cpu(env);
+     struct uc_struct *uc = cs->uc;
++    if (arm_feature(env, ARM_FEATURE_M) && v7m_wfe_returns(env, uc)) {
++        /* UC-ADD: no sleep, so no fast-forward and no yield; the TB
++         * ends here and a pending exception is taken next. */
++        return;
++    }
+     if (uc && uc->hw_timer.active &&
+         (uc->hw_timer.regs[UC_TIMER_CR1 / 4] & 1)) {
+         uc_wfx_fast_forward(uc);
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index fc9ebc14..628bfbd1 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -8556,6 +8556,13 @@ static bool trans_WFI(DisasContext *s, arg_WFI *a)
+ 
+ static bool trans_NOP(DisasContext *s, arg_NOP *a)
+ {
++    /* UC-ADD: SEV (T1 0xBF40, T2 0xF3AF8004) decodes as a hint NOP.
++     * On M-profile it sets the Event Register a later WFE consumes. */
++    if (arm_dc_feature(s, ARM_FEATURE_M) && s->thumb &&
++        (s->insn == 0xBF40 || s->insn == 0xF3AF8004)) {
++        TCGContext *tcg_ctx = s->uc->tcg_ctx;
++        gen_helper_sev(tcg_ctx, tcg_ctx->cpu_env);
++    }
+     return true;
+ }
+ 
+diff --git a/symbols.sh b/symbols.sh
+index c50f5414..700c4de5 100755
+--- a/symbols.sh
++++ b/symbols.sh
+@@ -2356,6 +2356,7 @@ helper_usat16 \
+ helper_setend \
+ helper_wfi \
+ helper_wfe \
++helper_sev \
+ helper_yield \
+ helper_exception_internal \
+ helper_exception_with_syndrome \
+@@ -3138,6 +3139,7 @@ helper_usat16 \
+ helper_setend \
+ helper_wfi \
+ helper_wfe \
++helper_sev \
+ helper_yield \
+ helper_exception_internal \
+ helper_exception_with_syndrome \
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 2d499f48..012c5a9f 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1861,6 +1861,116 @@ static void test_arm_mem_hook_flush_in_callback(void)
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * WFE and the Event Register.  With TIM4 running, a WFE that sleeps
++ * fast-forwards the emulated clock to the timer's next event (vclock runs
++ * ahead of icount).  A WFE after SEV, or with a takeable exception
++ * pending, or after an exception return, returns at once and skips no
++ * time.
++ */
++static int wfe_ev_isr_hits;
++static void wfe_ev_isr(uc_engine *uc, uint64_t address, uint32_t size,
++                       void *user_data)
++{
++    (void)uc; (void)address; (void)size; (void)user_data;
++    wfe_ev_isr_hits++;
++}
++
++static uint64_t wfe_ev_run2(const uint8_t *code, size_t len, uint64_t count,
++                           uint64_t first);
++
++static uint64_t wfe_ev_run(const uint8_t *code, size_t len, uint64_t count)
++{
++    return wfe_ev_run2(code, len, count, 0);
++}
++
++/* first > 0: run that many instructions, then the rest in a second
++ * uc_emu_start (the TB exit and the new run in between). */
++static uint64_t wfe_ev_run2(const uint8_t *code, size_t len, uint64_t count,
++                           uint64_t first)
++{
++    uc_engine *uc = nvic_entry_open();
++    uc_hook h;
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)46, (uint32_t)2));
++    uint32_t val;
++    val = 0;      OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC
++    val = 0xFFFF; OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 0;      OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER: no IRQ
++    val = 1;      OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CEN
++    uint32_t pendsv_vec = 0x00000121;
++    OK(uc_mem_write(uc, 14 * 4, &pendsv_vec, 4));
++    uint8_t isr[] = { 0x70, 0x47 };  // BX LR
++    OK(uc_mem_write(uc, 0x120, isr, sizeof(isr)));
++    OK(uc_mem_write(uc, 0x08000000, code, len));
++    wfe_ev_isr_hits = 0;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)wfe_ev_isr, NULL, 0x120,
++                   0x121));
++    if (first) {
++        int pc = 0;
++        OK(uc_emu_start(uc, 0x08000001, 0, 0, first));
++        OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++        OK(uc_emu_start(uc, pc | 1, 0, 0, count - first));
++    } else {
++        OK(uc_emu_start(uc, 0x08000001, 0, 0, count));
++    }
++    uint64_t icount = 0, vclock = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), &icount, &vclock, NULL));
++    OK(uc_close(uc));
++    return vclock - icount;  /* instructions skipped by WFE */
++}
++
++static void test_arm_wfe_event_register(void)
++{
++    /* WFE; B . : sleeps, skips to the TIM4 overflow (65536 ticks at 2
++     * per instruction). */
++    uint8_t sleep[] = { 0x20, 0xBF, 0xFE, 0xE7 };
++    uint64_t skipped = wfe_ev_run(sleep, sizeof(sleep), 10);
++    TEST_CHECK(skipped > 30000);
++    TEST_MSG("WFE alone skipped %llu", (unsigned long long)skipped);
++
++    /* SEV; WFE; B . : the event is set, WFE returns at once. */
++    uint8_t sev[] = { 0x40, 0xBF, 0x20, 0xBF, 0xFE, 0xE7 };
++    skipped = wfe_ev_run(sev, sizeof(sev), 10);
++    TEST_CHECK(skipped == 0);
++    TEST_MSG("SEV; WFE skipped %llu", (unsigned long long)skipped);
++
++    /* SEV, then the run stops and a new uc_emu_start runs the WFE: the
++     * event is CPU state and survives the TB exit. */
++    skipped = wfe_ev_run2(sev, sizeof(sev), 10, 1);
++    TEST_CHECK(skipped == 0);
++
++    /* SEV.W (T2); WFE; WFE; B . : the first WFE consumes the event, the
++     * second sleeps. */
++    uint8_t sevw[] = { 0xAF, 0xF3, 0x04, 0x80, 0x20, 0xBF, 0x20, 0xBF,
++                       0xFE, 0xE7 };
++    skipped = wfe_ev_run(sevw, sizeof(sevw), 10);
++    TEST_CHECK(skipped > 30000);
++
++    /* ICSR = PENDSVSET; WFE; B . : PendSV is pending and takeable at the
++     * WFE (same TB), so WFE does not sleep; the handler runs, and its
++     * exception return sets the event for the next WFE. */
++    uint8_t pend[] = {
++        0x02, 0x49, 0x03, 0x48, 0x08, 0x60, 0x20, 0xBF, 0xFE, 0xE7,
++        0x00, 0xBF, 0x04, 0xED, 0x00, 0xE0, 0x00, 0x00, 0x00, 0x10,
++    };
++    skipped = wfe_ev_run(pend, sizeof(pend), 20);
++    TEST_CHECK(skipped == 0);
++    TEST_CHECK(wfe_ev_isr_hits == 1);
++    TEST_MSG("pend; WFE skipped %llu, handler ran %d times",
++             (unsigned long long)skipped, wfe_ev_isr_hits);
++
++    /* The same with a second WFE after the handler returns: the
++     * exception return's event makes it return at once too. */
++    uint8_t pend2[] = {
++        0x02, 0x49, 0x03, 0x48, 0x08, 0x60, 0x20, 0xBF, 0x20, 0xBF,
++        0xFE, 0xE7, 0x04, 0xED, 0x00, 0xE0, 0x00, 0x00, 0x00, 0x10,
++    };
++    skipped = wfe_ev_run(pend2, sizeof(pend2), 20);
++    TEST_CHECK(skipped == 0);
++}
++
+ // Test: Embassy timer with realistic STM32 prescaler (PSC=71, tick_scale=2).
+ // This matches the actual Rust/Embassy firmware configuration:
+ //   72MHz SYSCLK → PSC=71 → 1MHz timer tick
+@@ -4374,6 +4484,7 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_count_inline_sees_new_hook",
+               test_arm_count_inline_sees_new_hook},
+              {"test_arm_mem_hooks_per_page", test_arm_mem_hooks_per_page},
++             {"test_arm_wfe_event_register", test_arm_wfe_event_register},
+              {"test_arm_mem_hook_flush_in_callback",
+               test_arm_mem_hook_flush_in_callback},
+              {"test_arm_hw_timer_psc71",

@@ -1,0 +1,292 @@
+From 437bd6a33dd6238969a8208fd542c6f3362936bc Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:33:46 +0100
+Subject: [PATCH 36/45] Count hook: count inline where it is the only code hook
+
+Bit-identical to the previous commit.
+
+uc_emu_start(count > 0) puts the count hook before every instruction:
+a call (Unicorn's direct inline-hook call of hook_count_cb, or
+helper_uc_tracecode when other code hooks exist) and then a
+helper_check_exit_request call. Where the count hook is the only
+UC_HOOK_CODE over a Thumb instruction (outside IT blocks),
+gen_uc_count_insn now emits the same as inline TCG:
+
+- if the counter stays within the limit, increment it;
+- otherwise the original call (gen_uc_tracecode), which counts and stops.
+  With other code hooks around (helper_uc_tracecode semantics) also when
+  a stop is already pending (the helper returns without counting) or a
+  code hook was added after the TB was translated (uc->code_hook_gen,
+  bumped by uc_hook_add): the helper walks the live hook list and calls
+  it;
+- then helper_check_exit_request only when icount_decr asks for an exit.
+
+Same counts, same stop instruction, same exits; only at instruction
+start, where no TCG temps live across the branches.
+
+Bit-identity: C V1.43l and both Rust ELFs, SMA and Pylon, twice each:
+CAN frames (batch, ID, data, firmware clock, PC, engine clock), RAM hash
+and registers identical to the previous commit; so are the hook-change
+runs (UC_HOOK_BLOCK, UC_HOOK_CODE over unused and over running code,
+added and deleted mid-run). New test_arm_count_inline_sees_new_hook: a
+code hook added after translation sees every instruction, the count
+stays exact (passes on the previous commit's library too). All ARM tests
+pass; the all-target Release build fails only
+test_mips_simple_coredump_2137, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/uc_priv.h           |   3 +
+ qemu/target/arm/translate.c | 133 ++++++++++++++++++++++++++++++++++--
+ tests/unit/test_arm.c       |  49 +++++++++++++
+ uc.c                        |   3 +
+ 4 files changed, 183 insertions(+), 5 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 1b3b45a2..64b779e2 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -470,6 +470,9 @@ struct uc_struct {
+     struct list hook[UC_HOOK_MAX];
+     struct list hooks_to_del;
+     int hooks_count[UC_HOOK_MAX];
++    /* UC-ADD: bumped by every UC_HOOK_CODE uc_hook_add; code translated
++     * for the count hook alone checks it (gen_uc_count_insn, ARM). */
++    uint32_t code_hook_gen;
+ 
+     // hook to count number of instructions for uc_emu_start()
+     uc_hook count_hook;
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index a57112b4..fc9ebc14 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -11539,6 +11539,123 @@ static bool thumb_insn_is_unconditional(DisasContext *s, uint32_t insn)
+     return false;
+ }
+ 
++/*
++ * UC-ADD: the uc_emu_start instruction counter (count > 0), inline.
++ *
++ * With a count, every instruction gets the count hook (hook_count_cb:
++ * count, and at the limit uc_emu_stop) and then an exit check.  When
++ * the count hook is the only UC_HOOK_CODE over an instruction, this
++ * emits the same thing as inline TCG instead of two helper calls:
++ *
++ *   - Fast path, the counter stays within the limit: increment it.
++ *   - Otherwise the original call, gen_uc_tracecode: the direct
++ *     hook_count_cb call when the count hook is the only code hook
++ *     (Unicorn's inline hook), helper_uc_tracecode when there are others,
++ *     whose early return on a pending stop and whose walk of the live hook
++ *     list (a hook added after this TB was translated: code_hook_gen) the
++ *     fast path then also defers to.
++ *   - Then the exit check: helper_check_exit_request only when
++ *     icount_decr asks for an exit, so it exits at the same instruction.
++ *
++ * Same counts, same stop point, same exits: runs are bit-identical to the
++ * helper calls.  Only at instruction start, where no TCG temps are live
++ * across the branches; not inside IT blocks (no_exit_request: the
++ * original path).
++ */
++static bool uc_count_hook_alone_at(struct uc_struct *uc, uint64_t pc)
++{
++    struct list_item *cur;
++    for (cur = uc->hook[UC_HOOK_CODE_IDX].head; cur != NULL; cur = cur->next) {
++        struct hook *hk = (struct hook *)cur->data;
++        if (hk != (struct hook *)uc->count_hook && HOOK_BOUND_CHECK(hk, pc)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void gen_uc_load_size(TCGContext *tcg_ctx, TCGv_i64 ret, size_t off)
++{
++    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
++    if (sizeof(size_t) == 8) {
++        tcg_gen_ld_i64(tcg_ctx, ret, puc, off);
++    } else {
++        tcg_gen_ld32u_i64(tcg_ctx, ret, puc, off);
++    }
++    tcg_temp_free_ptr(tcg_ctx, puc);
++}
++
++static void gen_uc_count_insn(DisasContext *dc, uint32_t insn_size, uint64_t pc)
++{
++    struct uc_struct *uc = dc->uc;
++    TCGContext *tcg_ctx = uc->tcg_ctx;
++    TCGLabel *l_orig = gen_new_label(tcg_ctx);
++    TCGLabel *l_check = gen_new_label(tcg_ctx);
++    TCGLabel *l_done = gen_new_label(tcg_ctx);
++    bool inline_hook = uc->hooks_count[UC_HOOK_CODE_IDX] == 1;
++    TCGv_ptr puc;
++    TCGv_i32 t32;
++    TCGv_i64 c, n;
++
++    if (!inline_hook) {
++        /* helper_uc_tracecode semantics: a newer hook list, or a stop
++         * already requested (it returns without counting). */
++        puc = tcg_const_ptr(tcg_ctx, uc);
++        t32 = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, t32, puc,
++                       offsetof(struct uc_struct, code_hook_gen));
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, t32, uc->code_hook_gen,
++                            l_orig);
++        tcg_temp_free_i32(tcg_ctx, t32);
++        tcg_temp_free_ptr(tcg_ctx, puc);
++
++        puc = tcg_const_ptr(tcg_ctx, uc);
++        t32 = tcg_temp_new_i32(tcg_ctx);
++        tcg_gen_ld8u_i32(tcg_ctx, t32, puc,
++                         offsetof(struct uc_struct, stop_request));
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, t32, 0, l_orig);
++        tcg_temp_free_i32(tcg_ctx, t32);
++        tcg_temp_free_ptr(tcg_ctx, puc);
++    }
++
++    /* hook_count_cb stops once the counter exceeds emu_count: take the
++     * original call for the increment that would. */
++    c = tcg_temp_new_i64(tcg_ctx);
++    n = tcg_temp_new_i64(tcg_ctx);
++    gen_uc_load_size(tcg_ctx, c, offsetof(struct uc_struct, emu_counter));
++    gen_uc_load_size(tcg_ctx, n, offsetof(struct uc_struct, emu_count));
++    tcg_gen_brcond_i64(tcg_ctx, TCG_COND_GEU, c, n, l_orig);
++    tcg_temp_free_i64(tcg_ctx, n);
++    tcg_temp_free_i64(tcg_ctx, c);
++
++    /* Fast path (new temps: none may live across a branch). */
++    c = tcg_temp_new_i64(tcg_ctx);
++    gen_uc_load_size(tcg_ctx, c, offsetof(struct uc_struct, emu_counter));
++    tcg_gen_addi_i64(tcg_ctx, c, c, 1);
++    puc = tcg_const_ptr(tcg_ctx, uc);
++    if (sizeof(size_t) == 8) {
++        tcg_gen_st_i64(tcg_ctx, c, puc, offsetof(struct uc_struct, emu_counter));
++    } else {
++        tcg_gen_st32_i64(tcg_ctx, c, puc, offsetof(struct uc_struct, emu_counter));
++    }
++    tcg_temp_free_ptr(tcg_ctx, puc);
++    tcg_temp_free_i64(tcg_ctx, c);
++    tcg_gen_br(tcg_ctx, l_check);
++
++    gen_set_label(tcg_ctx, l_orig);
++    gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, pc);
++
++    gen_set_label(tcg_ctx, l_check);
++    t32 = tcg_temp_new_i32(tcg_ctx);
++    tcg_gen_ld_i32(tcg_ctx, t32, tcg_ctx->cpu_env,
++                   offsetof(ArchCPU, neg.icount_decr.u32) -
++                   offsetof(ArchCPU, env));
++    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, t32, 0, l_done);
++    tcg_temp_free_i32(tcg_ctx, t32);
++    check_exit_request(tcg_ctx);
++    gen_set_label(tcg_ctx, l_done);
++}
++
+ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -11598,13 +11715,19 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         // Sync PC in advance
+         gen_set_pc_im(dc, dc->base.pc_next - insn_size);
+ 
+-        if (uc->no_exit_request) {
+-            gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX | UC_HOOK_FLAG_NO_STOP, uc, dc->base.pc_next - insn_size);
++        if (!uc->no_exit_request && uc->count_hook &&
++            uc_count_hook_alone_at(uc, dc->base.pc_next - insn_size)) {
++            /* UC-ADD: the instruction counter alone, counted inline. */
++            gen_uc_count_insn(dc, insn_size, dc->base.pc_next - insn_size);
+         } else {
+-            gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, dc->base.pc_next - insn_size);
++            if (uc->no_exit_request) {
++                gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX | UC_HOOK_FLAG_NO_STOP, uc, dc->base.pc_next - insn_size);
++            } else {
++                gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, dc->base.pc_next - insn_size);
++            }
++            // the callback might want to stop emulation immediately
++            check_exit_request(tcg_ctx);
+         }
+-        // the callback might want to stop emulation immediately
+-        check_exit_request(tcg_ctx);
+     }
+ 
+     tcg_ctx->pc_start = dc->base.pc_next - insn_size;
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 5170a29c..6ef1375f 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1662,6 +1662,53 @@ static void test_arm_clock_exact_hook_neutral(void)
+     }
+ }
+ 
++/*
++ * The inline instruction counter (gen_uc_count_insn) stands in for the
++ * count hook only where no other UC_HOOK_CODE covers the instruction, and
++ * defers to helper_uc_tracecode when a code hook is added after the TB was
++ * translated (code_hook_gen), as the helper would call it.  A loop runs
++ * under count with an unrelated code hook (so not Unicorn's single inline
++ * hook); then a hook over the loop is added: it must see every loop
++ * instruction of the next run, and the count must still be exact.
++ */
++static uc_engine *nvic_entry_open(void);
++static uint64_t count_inline_new_hook_hits;
++static void count_inline_new_hook(uc_engine *uc, uint64_t address,
++                                  uint32_t size, void *user_data)
++{
++    (void)uc; (void)address; (void)size; (void)user_data;
++    count_inline_new_hook_hits++;
++}
++
++static void test_arm_count_inline_sees_new_hook(void)
++{
++    uc_engine *uc = nvic_entry_open();
++    uc_hook h_other, h_new;
++    /* loop: ADDS R0,#1; NOP; NOP; B loop */
++    uint8_t code[] = { 0x01, 0x30, 0x00, 0xBF, 0x00, 0xBF, 0xFB, 0xE7 };
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++    OK(uc_hook_add(uc, &h_other, UC_HOOK_CODE, (void *)clock_noop_block,
++                   NULL, 0x08001000, 0x08001002));
++
++    uint64_t ic0 = 0, ic1 = 0;
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 400));
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), &ic0, NULL, NULL));
++    TEST_CHECK(ic0 == 400);
++
++    count_inline_new_hook_hits = 0;
++    OK(uc_hook_add(uc, &h_new, UC_HOOK_CODE, (void *)count_inline_new_hook,
++                   NULL, 0x08000000, 0x08000007));
++    int pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_emu_start(uc, pc | 1, 0, 0, 400));
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_ICOUNT, 3), &ic1, NULL, NULL));
++    TEST_CHECK(ic1 == 800);
++    TEST_CHECK(count_inline_new_hook_hits == 400);
++    TEST_MSG("new hook ran %llu times for 400 instructions",
++             (unsigned long long)count_inline_new_hook_hits);
++    OK(uc_close(uc));
++}
++
+ // Test: Embassy timer with realistic STM32 prescaler (PSC=71, tick_scale=2).
+ // This matches the actual Rust/Embassy firmware configuration:
+ //   72MHz SYSCLK → PSC=71 → 1MHz timer tick
+@@ -4172,6 +4219,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_hw_timer_embassy_pattern},
+              {"test_arm_clock_exact_hook_neutral",
+               test_arm_clock_exact_hook_neutral},
++             {"test_arm_count_inline_sees_new_hook",
++              test_arm_count_inline_sees_new_hook},
+              {"test_arm_hw_timer_psc71",
+               test_arm_hw_timer_psc71},
+              {"test_arm_hw_timer_edge_trigger",
+diff --git a/uc.c b/uc.c
+index 710c736c..255fed3d 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2082,6 +2082,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
+                     }
+                 }
+                 uc->hooks_count[i]++;
++                if (i == UC_HOOK_CODE_IDX) {
++                    uc->code_hook_gen++;
++                }
+             }
+         }
+         i++;

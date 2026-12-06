@@ -1,0 +1,9 @@
+# Runtime state the emulator writes (EEPROM file, BLE module settings, recordings)
+eeprom.bin
+*.ble.json
+recordings/
+__pycache__/
+.venv/
+# Build outputs: the engine (engine/build.sh) and the boot stand-in
+engine/build/
+bootstub/build/

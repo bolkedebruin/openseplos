@@ -1,0 +1,581 @@
+From 04673abee6a71537eacb7e63d4313e29a0e192da Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 27 Mar 2026 21:39:20 +0100
+Subject: [PATCH 02/45] arm: full Cortex-M exception entry and exit
+
+Implement simplified but functional Cortex-M exception handling:
+- v7m_exception_taken: load vector from table, set handler mode
+- do_v7m_exception_exit: pop exception frame, restore thread mode
+- v7m_push_stack: already worked, unchanged
+- Route EXCP_EXCEPTION_EXIT through do_interrupt for BX LR handling
+
+Add UC_CTL_CPU_REQUEST_V7M_EXCEPTION to set the pending exception
+number. Combined with UC_CTL_CPU_REQUEST_INTERRUPT, Unicorn handles
+the complete ISR lifecycle internally: stack push, vector load,
+ISR execution, EXC_RETURN detection, stack pop, and resume.
+
+Fix CPU model selection for MCLASS mode: respect user-specified
+M-class CPU models (M0, M3, M4, M7, M33) instead of unconditionally
+forcing M33 (ARMv8-M with security extensions).
+
+Includes test_arm_v7m_exception_entry_exit verifying full ISR
+round-trip: interrupt pending -> entry -> ISR runs -> BX LR ->
+exception return -> thread mode restored.
+---
+ bindings/python/unicorn/unicorn_const.py      |   1 +
+ .../python/unicorn/unicorn_py3/unicorn.py     |  15 ++
+ include/uc_priv.h                             |   5 +
+ include/unicorn/unicorn.h                     |   7 +
+ qemu/accel/tcg/cpu-exec.c                     |  39 +++++
+ qemu/target/arm/cpu.c                         |  34 +++--
+ qemu/target/arm/cpu.h                         |   1 +
+ qemu/target/arm/m_helper.c                    | 109 ++++++++++----
+ tests/unit/test_arm.c                         | 135 ++++++++++++++++--
+ uc.c                                          |  20 +++
+ 10 files changed, 319 insertions(+), 47 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index fd165e48..c5f45cb7 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -146,6 +146,7 @@ UC_CTL_TLB_TYPE = 12
+ UC_CTL_TCG_BUFFER_SIZE = 13
+ UC_CTL_CONTEXT_MODE = 14
+ UC_CTL_CPU_REQUEST_INTERRUPT = 15
++UC_CTL_CPU_REQUEST_V7M_EXCEPTION = 16
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 37e079ca..ae38e4e0 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1502,6 +1502,21 @@ class Uc(RegStateManager):
+             (ctypes.c_uint32, None)
+         )
+ 
++    def ctl_request_v7m_exception(self, exc_num: int):
++        """Request an ARMv7-M exception by exception number.
++
++        This sets CPU_INTERRUPT_HARD and stores the exception number so the
++        simplified v7M exception entry can load the correct vector.
++
++        Args:
++            exc_num: Exception number (2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
++                     15=SysTick, 16+=external IRQs where 16+IRQn)
++        """
++
++        self.__ctl_w(uc.UC_CTL_CPU_REQUEST_V7M_EXCEPTION,
++            (ctypes.c_uint32, exc_num)
++        )
++
+ 
+ class UcContext(RegStateManager):
+     """Unicorn internal context.
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index c3132dcc..c0f79bee 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -322,6 +322,11 @@ struct uc_struct {
+         do not need current_cpu to handle current running cpu. */
+     CPUState *cpu;
+ 
++    /* ARMv7-M pending exception number for simplified exception entry.
++     * Set by UC_CTL_CPU_REQUEST_V7M_EXCEPTION, consumed by
++     * arm_v7m_cpu_exec_interrupt. 0 = none. */
++    uint32_t pending_v7m_exception;
++
+     uc_insn_hook_validate insn_hook_validate;
+     uc_opcode_hook_validate_t opcode_hook_invalidate;
+ 
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 3d8bea5b..73373b55 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -613,6 +613,13 @@ typedef enum uc_control_type {
+     // interrupt externally.
+     // Write: @args = (uint32_t interrupt_mask)
+     UC_CTL_CPU_REQUEST_INTERRUPT,
++    // Request an ARMv7-M exception by number.
++    // Sets CPU_INTERRUPT_HARD and stores the exception number so the
++    // simplified v7M exception entry can load the correct vector.
++    // Exception numbers: 2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
++    // 15=SysTick, 16+=external IRQs (16+IRQn).
++    // Write: @args = (uint32_t exception_number)
++    UC_CTL_CPU_REQUEST_V7M_EXCEPTION,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 77168f35..06c8b697 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -378,6 +378,45 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+         cpu->exception_index = -1;
+         return true;
+     } else {
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++        /*
++         * ARMv7-M internal exceptions (EXCP_EXCEPTION_EXIT) must be
++         * handled by do_interrupt directly, not by Unicorn's hook
++         * mechanism.  These are raised during instruction execution
++         * (e.g. BX LR with an EXC_RETURN magic value) and are not
++         * guest-visible interrupts.
++         */
++        /*
++         * ARMv7-M exceptions (EXCP_EXCEPTION_EXIT, faults, SVC, etc.)
++         * must be handled by do_interrupt, which implements the v7M
++         * exception entry/exit machinery.  Without this, Unicorn's
++         * hook-based exception mechanism treats them as unhandled.
++         */
++        /*
++         * ARMv7-M EXC_RETURN: if no interrupt hook is registered, handle
++         * the exception exit internally via do_interrupt (which calls
++         * do_v7m_exception_exit to pop the stack frame and restore state).
++         * If a hook IS registered, let it fall through to the normal
++         * Unicorn hook-based mechanism for backward compatibility.
++         */
++        if (cpu->exception_index == EXCP_EXCEPTION_EXIT) {
++            bool has_intr_hook = false;
++            HOOK_FOREACH_VAR_DECLARE;
++            HOOK_FOREACH(uc, hook, UC_HOOK_INTR) {
++                if (!hook->to_delete) {
++                    has_intr_hook = true;
++                    break;
++                }
++            }
++            if (!has_intr_hook) {
++                CPUClass *cc_arm = CPU_GET_CLASS(cpu);
++                cc_arm->do_interrupt(cpu);
++                cpu->exception_index = -1;
++                *ret = EXCP_INTERRUPT;
++                return false;
++            }
++        }
++#endif
+ #if defined(TARGET_X86_64)
+         CPUArchState *env = cpu->env_ptr;
+         if (env->exception_is_int) {
+diff --git a/qemu/target/arm/cpu.c b/qemu/target/arm/cpu.c
+index f15ede4f..9acf1ce4 100644
+--- a/qemu/target/arm/cpu.c
++++ b/qemu/target/arm/cpu.c
+@@ -532,6 +532,7 @@ bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ #if !defined(TARGET_AARCH64)
+ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ {
++    CPUClass *cc = CPU_GET_CLASS(cs);
+     ARMCPU *cpu = ARM_CPU(cs);
+     CPUARMState *env = &cpu->env;
+     bool ret = false;
+@@ -543,25 +544,29 @@ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+      * (which depends on state like BASEPRI, FAULTMASK and the
+      * currently active exception).
+      *
+-     * Unicorn does not implement the full NVIC, so we provide a
+-     * simplified check: if PRIMASK is set, the interrupt is masked
+-     * and we leave the request pending for later. If PRIMASK is
+-     * clear, we stop execution (EXCP_YIELD) so the caller can
+-     * handle interrupt dispatch externally.
++     * Simplified for Unicorn: check PRIMASK. If clear and there is
++     * a pending_irq, take the exception via do_interrupt.
+      */
+     if (interrupt_request & CPU_INTERRUPT_HARD) {
+         if (env->v7m.primask[env->v7m.secure]) {
+             /* PRIMASK is set — interrupt is masked, leave it pending */
+             ret = false;
++        } else if (env->v7m.pending_irq == 0 &&
++                   cs->uc->pending_v7m_exception == 0) {
++            /* No IRQ number set — clear the request, nothing to do */
++            cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
++            ret = false;
+         } else {
+-            /* PRIMASK is clear — interrupt can fire.
+-             * Clear the request and stop execution so the Unicorn
+-             * user can dispatch the interrupt externally.
+-             */
++            /* PRIMASK is clear and we have a pending IRQ — take it.
++             * Copy the exception number from uc->pending_v7m_exception
++             * into env->v7m.pending_irq if not already set. */
++            if (env->v7m.pending_irq == 0) {
++                env->v7m.pending_irq = cs->uc->pending_v7m_exception;
++                cs->uc->pending_v7m_exception = 0;
++            }
+             cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
+             cs->exception_index = EXCP_IRQ;
+-            cpu_loop_exit(cs);
+-            /* Not reached — cpu_loop_exit does longjmp */
++            cc->do_interrupt(cs);
+             ret = true;
+         }
+     }
+@@ -2126,7 +2131,12 @@ ARMCPU *cpu_arm_init(struct uc_struct *uc)
+ 
+ #if !defined(TARGET_AARCH64)
+     if (uc->mode & UC_MODE_MCLASS) {
+-        uc->cpu_model = UC_CPU_ARM_CORTEX_M33;
++        if (uc->cpu_model >= UC_CPU_ARM_CORTEX_M0 &&
++            uc->cpu_model <= UC_CPU_ARM_CORTEX_M33) {
++            /* User explicitly selected an M-class CPU — use it */
++        } else {
++            uc->cpu_model = UC_CPU_ARM_CORTEX_M33;
++        }
+     } else if (uc->mode & UC_MODE_ARM926) {
+         uc->cpu_model = UC_CPU_ARM_926;
+     } else if (uc->mode & UC_MODE_ARM946) {
+diff --git a/qemu/target/arm/cpu.h b/qemu/target/arm/cpu.h
+index f857850c..23e98005 100644
+--- a/qemu/target/arm/cpu.h
++++ b/qemu/target/arm/cpu.h
+@@ -523,6 +523,7 @@ typedef struct CPUARMState {
+         uint32_t fpdscr[M_REG_NUM_BANKS];
+         uint32_t cpacr[M_REG_NUM_BANKS];
+         uint32_t nsacr;
++        uint32_t pending_irq;  /* IRQ number to take (0 = none, 16+ = ext) */
+     } v7m;
+ 
+     /* Information associated with an exception about to be taken:
+diff --git a/qemu/target/arm/m_helper.c b/qemu/target/arm/m_helper.c
+index 7fd9d219..01f573f5 100644
+--- a/qemu/target/arm/m_helper.c
++++ b/qemu/target/arm/m_helper.c
+@@ -743,8 +743,85 @@ static bool v7m_push_callee_stack(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
+                                 bool ignore_stackfaults)
+ {
+-    return; // FIXME
+-#if 0
++    /*
++     * Simplified exception-taken for Cortex-M3 (no security, no FPU).
++     * Load the vector, activate the exception, switch to handler mode.
++     */
++    CPUARMState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++    uint32_t addr;
++    int exc = env->v7m.pending_irq;
++    MemTxAttrs attrs = { .secure = false, .user = false };
++    MemTxResult result;
++
++    if (exc == 0) {
++        return;  /* No pending exception */
++    }
++
++    qemu_log_mask(CPU_LOG_INT, "v7m_exception_taken: taking exception %d\n",
++                  exc);
++
++    /* Load vector from vector table */
++    uint32_t vecbase = env->v7m.vecbase[M_REG_NS];
++
++#ifdef UNICORN_ARCH_POSTFIX
++    addr = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(
++        cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
++        attrs, &result);
++#else
++    addr = address_space_ldl(
++        cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
++        attrs, &result);
++#endif
++
++    if (result != MEMTX_OK) {
++        qemu_log_mask(CPU_LOG_INT,
++                      "v7m_exception_taken: vector load failed for exc %d "
++                      "at 0x%08x\n", exc, vecbase + exc * 4);
++        /* Escalate to HardFault */
++        exc = ARMV7M_EXCP_HARD;
++        env->v7m.pending_irq = exc;
++#ifdef UNICORN_ARCH_POSTFIX
++        addr = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(
++            cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
++            attrs, &result);
++#else
++        addr = address_space_ldl(
++            cs->uc, arm_addressspace(cs, attrs), vecbase + exc * 4,
++            attrs, &result);
++#endif
++        if (result != MEMTX_OK) {
++            cpu_abort(cs, "Failed to load HardFault vector\n");
++            return;
++        }
++    }
++
++    qemu_log_mask(CPU_LOG_INT,
++                  "v7m_exception_taken: exc %d vector 0x%08x\n", exc, addr);
++
++    /* Activate exception */
++    env->v7m.exception = exc;
++    env->v7m.pending_irq = 0;
++
++    /* Switch to MSP (handler mode always uses MSP) */
++    write_v7m_control_spsel(env, 0);
++    arm_clear_exclusive(env);
++
++    /* Clear FPCA (no effect without FPU but keeps state consistent) */
++    env->v7m.control[M_REG_S] &=
++        ~(R_V7M_CONTROL_FPCA_MASK | R_V7M_CONTROL_SFPA_MASK);
++
++    /* Clear IT bits */
++    env->condexec_bits = 0;
++
++    /* Set up handler state */
++    env->regs[14] = lr;
++    env->regs[15] = addr & 0xfffffffe;
++    env->thumb = addr & 1;
++    arm_rebuild_hflags(env);
++    return;
++
++#if 0  /* Original QEMU implementation below (requires full NVIC) */
+     /*
+      * Do the "take the exception" parts of exception entry,
+      * but not the pushing of state to the stack. This is
+@@ -1249,7 +1326,6 @@ static bool v7m_push_stack(ARMCPU *cpu)
+ 
+ static void do_v7m_exception_exit(ARMCPU *cpu)
+ {
+-    return; // FIXME
+     CPUARMState *env = &cpu->env;
+     uint32_t excret;
+     uint32_t xpsr, xpsr_mask;
+@@ -1343,28 +1419,11 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
+         }
+     }
+ 
+-#if 0
+-    switch (armv7m_nvic_complete_irq(env->nvic, env->v7m.exception,
+-                                     exc_secure)) {
+-    case -1:
+-        /* attempt to exit an exception that isn't active */
+-        ufault = true;
+-        break;
+-    case 0:
+-        /* still an irq active now */
+-        break;
+-    case 1:
+-        /*
+-         * We returned to base exception level, no nesting.
+-         * (In the pseudocode this is written using "NestedActivation != 1"
+-         * where we have 'rettobase == false'.)
+-         */
+-        rettobase = true;
+-        break;
+-    default:
+-        g_assert_not_reached();
+-    }
+-#endif
++    /*
++     * Simplified: deactivate the current exception.
++     * We don't track nesting, so always assume returning to base level.
++     */
++    rettobase = true;
+ 
+     return_to_handler = !(excret & R_V7M_EXCRET_MODE_MASK);
+     return_to_sp_process = excret & R_V7M_EXCRET_SPSEL_MASK;
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 0501075e..3a2798c2 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1033,7 +1033,7 @@ static void test_arm_svc_hvc_syndrome(void)
+ }
+ 
+ // Test that CPU_INTERRUPT_HARD is masked when PRIMASK=1 on Cortex-M
+-// and dispatched (via cpu_loop_exit) when PRIMASK=0.
++// and cleared when PRIMASK=0 (without an IRQ number, just clears).
+ static void test_arm_m_interrupt_masking(void)
+ {
+     uc_engine *uc;
+@@ -1055,14 +1055,11 @@ static void test_arm_m_interrupt_masking(void)
+     int xpsr = (1 << 24);  // T-bit set for Thumb mode
+     OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
+ 
+-    // Enable TIM4 IRQ (IRQ 30) in NVIC — write ISER[0] bit 30
+-    // (Unicorn doesn't model NVIC, but our code checks interrupt_request)
+-
+     // Test 1: PRIMASK=1 — interrupt should be masked, execution continues
+     int primask = 1;
+     OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
+ 
+-    // Request a hard interrupt
++    // Request a hard interrupt (raw, no IRQ number)
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CPU_REQUEST_INTERRUPT, 1),
+               (uint32_t)0x0002));  // CPU_INTERRUPT_HARD
+ 
+@@ -1074,14 +1071,12 @@ static void test_arm_m_interrupt_masking(void)
+     OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_CPU_REQUEST_INTERRUPT, 1), &ireq));
+     TEST_CHECK(ireq & 0x0002);  // CPU_INTERRUPT_HARD still set
+ 
+-    // Test 2: PRIMASK=0 — interrupt should fire, execution stops
++    // Test 2: PRIMASK=0 — no IRQ number set, so interrupt just clears
+     primask = 0;
+     OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
+ 
+-    // Run — should stop quickly due to interrupt dispatch
+-    uc_err err = uc_emu_start(uc, code_start | 1, 0, 0, 100);
+-    // cpu_loop_exit causes emu_start to return with UC_ERR_EXCEPTION
+-    TEST_CHECK(err == UC_ERR_EXCEPTION);
++    // Run — interrupt has no IRQ number, so it is cleared and execution continues
++    OK(uc_emu_start(uc, code_start | 1, 0, 0, 10));
+ 
+     // Verify interrupt_request was cleared
+     ireq = 0;
+@@ -1091,6 +1086,124 @@ static void test_arm_m_interrupt_masking(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test v7M full exception entry and exit on Cortex-M3:
++//   - Sets up vector table, ISR code (sets R4, BX LR), and main NOP loop
++//   - Requests IRQ30 (exception 46) via UC_CTL_CPU_REQUEST_V7M_EXCEPTION
++//   - Verifies: ISR ran (R4 == 0x42), returned to thread mode (xPSR.EXCP == 0),
++//     and SP was restored to pre-interrupt value
++static void test_arm_v7m_exception_entry_exit(void)
++{
++    uc_engine *uc;
++
++    /*
++     * Memory layout:
++     *   0x00000000 - 0x00001FFF: vector table + ISR code (8KB)
++     *   0x08000000 - 0x08001FFF: main code (8KB)
++     *   0x20000000 - 0x20001FFF: SRAM for stack (8KB)
++     *
++     * Vector table at 0x0:
++     *   [0] = 0x20002000 (initial MSP)
++     *   [1] = 0x08000001 (reset vector, Thumb)
++     *   [46] = 0x00000101 (IRQ30 vector, Thumb)
++     *
++     * ISR at 0x100 (Thumb):
++     *   MOVS R4, #0x42      ; 0x2442 (R4 is callee-saved, not stacked)
++     *   BX LR               ; 0x4770
++     *
++     * Main code at 0x08000000 (Thumb):
++     *   MOVS R0, #0 + 7x NOP + B . (infinite loop)
++     */
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    // Map memory regions
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));  // vectors + ISR
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));  // main code
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));  // stack
++
++    // Write vector table
++    // Exception 46 = IRQ30 (offset 46*4 = 184 = 0xB8)
++    uint32_t initial_sp = 0x20002000;
++    uint32_t reset_vector = 0x08000001;  // Thumb
++    uint32_t irq30_vector = 0x00000101;  // ISR at 0x100, Thumb bit set
++    OK(uc_mem_write(uc, 0x00000000, &initial_sp, 4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vector, 4));
++    OK(uc_mem_write(uc, 46 * 4, &irq30_vector, 4));  // exception 46
++
++    // Write ISR code at 0x100
++    // The ISR sets R4 = 0x42. R4 is callee-saved (not part of the hardware
++    // exception frame), so it persists after exception return.
++    uint8_t isr_code[] = {
++        0x42, 0x24,  // MOVS R4, #0x42
++        0x70, 0x47,  // BX LR
++    };
++    OK(uc_mem_write(uc, 0x100, isr_code, sizeof(isr_code)));
++
++    // Write main code at 0x08000000
++    uint8_t main_code[] = {
++        0x00, 0x20,  // MOVS R0, #0
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP  (offset 0x10)
++        0xFE, 0xE7,  // B .  (infinite loop at offset 0x12)
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    // Set up CPU state
++    int sp = 0x20002000;
++    int xpsr = (1 << 24);  // T-bit set for Thumb mode
++    int r0 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++    OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
++
++    // VECBASE = 0x0 (default, but set explicitly)
++    // Note: For Cortex-M3, VTOR (vecbase) defaults to 0x0
++
++    // Step 1: Run a few instructions of main code to get past MOVS R0, #0
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 4));
++
++    // Verify R0 = 0 (from MOVS R0, #0) and PC is in main code
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++    TEST_CHECK(r0 == 0);
++
++    // Read SP before interrupt
++    int sp_before;
++    OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_before));
++
++    // Step 2: Request IRQ30 (exception number 46) using new v7M ctl
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CPU_REQUEST_V7M_EXCEPTION, 1),
++              (uint32_t)46));
++
++    // Step 3: Run more instructions — should enter ISR, execute it, return
++    // The ISR sets R4 = 0x42 then BX LR (EXC_RETURN = 0xFFFFFFF9).
++    // After BX LR, exception exit pops the frame and resumes main code.
++    OK(uc_emu_start(uc, 0x08000005, 0, 0, 20));
++
++    // Step 4: Verify ISR ran (R4 should be 0x42, set by ISR)
++    int r4 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x42);
++
++    // Step 5: Verify we're back in thread mode (exception == 0)
++    // Read xPSR — the exception field (bits 8:0) should be 0
++    int xpsr_val;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);  // not in handler mode
++
++    // Step 6: Verify stack was restored (SP should be back to pre-interrupt value)
++    int sp_after;
++    OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_after));
++    TEST_CHECK(sp_after == sp_before);
++
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -1123,4 +1236,6 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_v7_lpae", test_arm_v7_lpae},
+              {"test_arm_svc_hvc_syndrome", test_arm_svc_hvc_syndrome},
+              {"test_arm_m_interrupt_masking", test_arm_m_interrupt_masking},
++             {"test_arm_v7m_exception_entry_exit",
++              test_arm_v7m_exception_entry_exit},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index 28209c53..ef375cbb 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3004,6 +3004,26 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         restore_jit_state(uc);
+         break;
+ 
++    case UC_CTL_CPU_REQUEST_V7M_EXCEPTION:
++
++        UC_INIT(uc);
++
++        if (rw == UC_CTL_IO_WRITE) {
++            uint32_t exc_num = va_arg(args, uint32_t);
++            if (uc->cpu) {
++                uc->pending_v7m_exception = exc_num;
++                uc->cpu->interrupt_request |= 0x0002; /* CPU_INTERRUPT_HARD */
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_RESOURCE;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++
++        restore_jit_state(uc);
++        break;
++
+     default:
+         err = UC_ERR_ARG;
+         break;

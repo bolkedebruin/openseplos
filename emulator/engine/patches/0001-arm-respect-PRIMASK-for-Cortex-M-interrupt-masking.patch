@@ -1,0 +1,270 @@
+From ce0a274c98aaa293887eb76bd91252a090444f79 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 27 Mar 2026 01:08:38 +0100
+Subject: [PATCH 01/45] arm: respect PRIMASK for Cortex-M interrupt masking
+
+Add proper interrupt masking support for ARMv7-M (Cortex-M) targets.
+When CPU_INTERRUPT_HARD is set and PRIMASK is clear (interrupts
+enabled), execution stops at the next translation block boundary via
+cpu_loop_exit(), allowing the caller to dispatch the interrupt
+externally. When PRIMASK is set (interrupts disabled), the interrupt
+request remains pending until PRIMASK is cleared.
+
+This matches real Cortex-M3/M4 hardware behavior where pending
+interrupts fire immediately after CPSIE I clears PRIMASK.
+
+Previously, arm_v7m_cpu_exec_interrupt() unconditionally called
+do_interrupt() which fell through to the stubbed v7m_exception_taken(),
+making interrupts silently disappear regardless of PRIMASK state.
+
+Also adds UC_CTL_CPU_REQUEST_INTERRUPT to set/read the CPU interrupt
+request flags from the public API, and Python bindings with
+ctl_request_interrupt() / ctl_get_interrupt_request() methods.
+
+Includes a unit test verifying:
+- Interrupt is masked when PRIMASK=1 (execution continues)
+- Interrupt fires when PRIMASK=0 (emu_start returns UC_ERR_EXCEPTION)
+- Interrupt request flag is properly cleared after dispatch
+---
+ bindings/python/unicorn/unicorn_const.py      |  4 ++
+ .../python/unicorn/unicorn_py3/unicorn.py     | 27 +++++++++
+ include/unicorn/unicorn.h                     |  8 +++
+ qemu/target/arm/cpu.c                         | 29 ++++++---
+ tests/unit/test_arm.c                         | 60 +++++++++++++++++++
+ uc.c                                          | 27 +++++++++
+ 6 files changed, 148 insertions(+), 7 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index 82476d20..fd165e48 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -145,5 +145,9 @@ UC_CTL_TLB_FLUSH = 11
+ UC_CTL_TLB_TYPE = 12
+ UC_CTL_TCG_BUFFER_SIZE = 13
+ UC_CTL_CONTEXT_MODE = 14
++UC_CTL_CPU_REQUEST_INTERRUPT = 15
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
++
++# CPU interrupt masks (for UC_CTL_CPU_REQUEST_INTERRUPT)
++UC_CPU_INTERRUPT_HARD = 0x0002
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 6f50eab8..37e079ca 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1475,6 +1475,33 @@ class Uc(RegStateManager):
+             (ctypes.c_uint32, size)
+         )
+ 
++    def ctl_request_interrupt(self, mask: int = 2) -> None:
++        """Request a CPU interrupt.
++
++        For ARM Cortex-M, this sets the CPU_INTERRUPT_HARD flag which is
++        checked between translation blocks. If the interrupt is not masked
++        (e.g. PRIMASK=0 on Cortex-M), emu_start() returns with the CPU
++        stopped at the next instruction boundary so the caller can dispatch
++        the interrupt externally.
++
++        Args:
++            mask: interrupt mask to set (default: UC_CPU_INTERRUPT_HARD = 2)
++        """
++
++        self.__ctl_w(uc.UC_CTL_CPU_REQUEST_INTERRUPT,
++            (ctypes.c_uint32, mask)
++        )
++
++    def ctl_get_interrupt_request(self) -> int:
++        """Read the current CPU interrupt request flags.
++
++        Returns: pending interrupt request flags
++        """
++
++        return self.__ctl_r(uc.UC_CTL_CPU_REQUEST_INTERRUPT,
++            (ctypes.c_uint32, None)
++        )
++
+ 
+ class UcContext(RegStateManager):
+     """Unicorn internal context.
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index b4ffc6bc..3d8bea5b 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -605,6 +605,14 @@ typedef enum uc_control_type {
+     // controle if context_save/restore should work with snapshots
+     // Write: @args = (int)
+     UC_CTL_CONTEXT_MODE,
++    // Request a CPU interrupt.
++    // For ARM Cortex-M, this sets CPU_INTERRUPT_HARD which is checked
++    // between translation blocks. If the interrupt is not masked (e.g.
++    // PRIMASK=0 on Cortex-M), emu_start() returns with the CPU stopped
++    // at the next instruction boundary so the caller can dispatch the
++    // interrupt externally.
++    // Write: @args = (uint32_t interrupt_mask)
++    UC_CTL_CPU_REQUEST_INTERRUPT,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/target/arm/cpu.c b/qemu/target/arm/cpu.c
+index 76133819..f15ede4f 100644
+--- a/qemu/target/arm/cpu.c
++++ b/qemu/target/arm/cpu.c
+@@ -532,9 +532,8 @@ bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ #if !defined(TARGET_AARCH64)
+ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+ {
+-    CPUClass *cc = CPU_GET_CLASS(cs);
+-    // ARMCPU *cpu = ARM_CPU(cs);
+-    // CPUARMState *env = &cpu->env;
++    ARMCPU *cpu = ARM_CPU(cs);
++    CPUARMState *env = &cpu->env;
+     bool ret = false;
+ 
+     /* ARMv7-M interrupt masking works differently than -A or -R.
+@@ -543,12 +542,28 @@ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+      * if it is higher priority than the current execution priority
+      * (which depends on state like BASEPRI, FAULTMASK and the
+      * currently active exception).
++     *
++     * Unicorn does not implement the full NVIC, so we provide a
++     * simplified check: if PRIMASK is set, the interrupt is masked
++     * and we leave the request pending for later. If PRIMASK is
++     * clear, we stop execution (EXCP_YIELD) so the caller can
++     * handle interrupt dispatch externally.
+      */
+     if (interrupt_request & CPU_INTERRUPT_HARD) {
+-        // && (armv7m_nvic_can_take_pending_exception(env->nvic))) {
+-        cs->exception_index = EXCP_IRQ;
+-        cc->do_interrupt(cs);
+-        ret = true;
++        if (env->v7m.primask[env->v7m.secure]) {
++            /* PRIMASK is set — interrupt is masked, leave it pending */
++            ret = false;
++        } else {
++            /* PRIMASK is clear — interrupt can fire.
++             * Clear the request and stop execution so the Unicorn
++             * user can dispatch the interrupt externally.
++             */
++            cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
++            cs->exception_index = EXCP_IRQ;
++            cpu_loop_exit(cs);
++            /* Not reached — cpu_loop_exit does longjmp */
++            ret = true;
++        }
+     }
+     return ret;
+ }
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 4297839a..0501075e 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1032,6 +1032,65 @@ static void test_arm_svc_hvc_syndrome(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test that CPU_INTERRUPT_HARD is masked when PRIMASK=1 on Cortex-M
++// and dispatched (via cpu_loop_exit) when PRIMASK=0.
++static void test_arm_m_interrupt_masking(void)
++{
++    uc_engine *uc;
++    // Thumb code: infinite loop of NOPs
++    // 0x1000: NOP (0xBF00)
++    // 0x1002: NOP (0xBF00)
++    // 0x1004: B -4 (0xE7FC) -> back to 0x1000
++    uint8_t code[] = {
++        0x00, 0xBF,  // NOP
++        0x00, 0xBF,  // NOP
++        0xFC, 0xE7,  // B 0x1000
++    };
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_mem_map(uc, code_start, code_len, UC_PROT_ALL));
++    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
++
++    // Set initial state
++    int xpsr = (1 << 24);  // T-bit set for Thumb mode
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    // Enable TIM4 IRQ (IRQ 30) in NVIC — write ISER[0] bit 30
++    // (Unicorn doesn't model NVIC, but our code checks interrupt_request)
++
++    // Test 1: PRIMASK=1 — interrupt should be masked, execution continues
++    int primask = 1;
++    OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++
++    // Request a hard interrupt
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CPU_REQUEST_INTERRUPT, 1),
++              (uint32_t)0x0002));  // CPU_INTERRUPT_HARD
++
++    // Run some instructions — should NOT stop for interrupt
++    OK(uc_emu_start(uc, code_start | 1, 0, 0, 10));
++
++    // Verify interrupt_request is still pending (not cleared)
++    uint32_t ireq = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_CPU_REQUEST_INTERRUPT, 1), &ireq));
++    TEST_CHECK(ireq & 0x0002);  // CPU_INTERRUPT_HARD still set
++
++    // Test 2: PRIMASK=0 — interrupt should fire, execution stops
++    primask = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_PRIMASK, &primask));
++
++    // Run — should stop quickly due to interrupt dispatch
++    uc_err err = uc_emu_start(uc, code_start | 1, 0, 0, 100);
++    // cpu_loop_exit causes emu_start to return with UC_ERR_EXCEPTION
++    TEST_CHECK(err == UC_ERR_EXCEPTION);
++
++    // Verify interrupt_request was cleared
++    ireq = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_CPU_REQUEST_INTERRUPT, 1), &ireq));
++    TEST_CHECK((ireq & 0x0002) == 0);  // CPU_INTERRUPT_HARD cleared
++
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -1063,4 +1122,5 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_cp15_c1_c0_2", test_arm_cp15_c1_c0_2},
+              {"test_arm_v7_lpae", test_arm_v7_lpae},
+              {"test_arm_svc_hvc_syndrome", test_arm_svc_hvc_syndrome},
++             {"test_arm_m_interrupt_masking", test_arm_m_interrupt_masking},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index 75b89a01..28209c53 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2977,6 +2977,33 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         restore_jit_state(uc);
+         break;
+ 
++    case UC_CTL_CPU_REQUEST_INTERRUPT:
++
++        UC_INIT(uc);
++
++        if (rw == UC_CTL_IO_WRITE) {
++            uint32_t mask = va_arg(args, uint32_t);
++            if (uc->cpu) {
++                uc->cpu->interrupt_request |= (int)mask;
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_RESOURCE;
++            }
++        } else if (rw == UC_CTL_IO_READ) {
++            uint32_t *result = va_arg(args, uint32_t *);
++            if (uc->cpu) {
++                *result = (uint32_t)uc->cpu->interrupt_request;
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_RESOURCE;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++
++        restore_jit_state(uc);
++        break;
++
+     default:
+         err = UC_ERR_ARG;
+         break;

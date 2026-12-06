@@ -1,0 +1,112 @@
+# On pushes to main (merges) and by hand: the firmware and the bootloader
+# in the emulator (the boot and update paths), fake_updater's serial mode,
+# and short runs of the bank simulator and the regs-equiv harness.
+#
+# The firmware here is built for the emulator: patches/apply.sh patches
+# embassy-stm32 in this job's cargo registry (an emulator-only workaround;
+# never in an image for a pack). Its rust-cache `key` keeps those builds
+# apart from ci.yml's, which builds the release images unpatched.
+name: Integration
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  emulator:
+    name: Boot and update paths in the emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential cmake pkg-config binutils-arm-none-eabi
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: emulator-patched
+      - name: Cache defmt-print
+        id: defmt-print
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/defmt-print
+          key: defmt-print-1.0.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install defmt-print
+        if: steps.defmt-print.outputs.cache-hit != 'true'
+        run: cargo install defmt-print --version 1.0.0 --locked --root ~/.local/defmt-print
+      - name: defmt-print on PATH
+        run: echo "$HOME/.local/defmt-print/bin" >> "$GITHUB_PATH"
+      - name: Cache the engine
+        uses: actions/cache@v4
+        with:
+          path: emulator/engine/build
+          key: unicorn-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('emulator/engine/patches/**', 'emulator/engine/build.sh') }}
+      - name: Build the engine
+        run: emulator/engine/build.sh
+      - uses: astral-sh/setup-uv@v6
+      - name: Emulator venv
+        working-directory: emulator
+        run: LIBUNICORN_PATH="$PWD/engine/build/lib" uv sync --locked
+      - name: Patch embassy-stm32 for the emulator (patches/apply.sh)
+        run: |
+          cargo fetch
+          patches/apply.sh
+      - name: Build the firmware and the bootloader
+        run: |
+          env -u DEFMT_LOG cargo build-fw --release
+          python3 tools/osbl/osbl.py build
+          python3 tools/mkimage.py target/thumbv7m-none-eabi/release/openseplos target/openseplos.ehex
+      - name: Boot scenarios
+        run: python3 emulator/ci/boot_scenarios.py --out boot-logs
+      - name: fake_updater serial mode
+        working-directory: emulator/bridge
+        run: python3 test_serial_updater.py ../../target/openseplos.ehex
+      - name: Upload the boot logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-logs-${{ github.sha }}
+          path: boot-logs/
+          if-no-files-found: ignore
+
+  simulations:
+    name: Bank simulator and regs-equiv
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: host-sims
+      # bank-sim exits 0 whatever it finds: the check is its "violations: N" line.
+      - name: cargo bank-sim (CAN, 400 seeds)
+        run: |
+          cargo bank-sim 400 | tee "$RUNNER_TEMP/bank-sim-can.txt"
+          grep -qx 'violations: 0' "$RUNNER_TEMP/bank-sim-can.txt"
+      - name: cargo bank-sim (RS485, 200 seeds)
+        run: |
+          cargo bank-sim 200 --rs485 115200 | tee "$RUNNER_TEMP/bank-sim-rs485.txt"
+          grep -qx 'violations: 0' "$RUNNER_TEMP/bank-sim-rs485.txt"
+      # A smoke test: it runs, and the same seed gives the same file.
+      - name: cargo regs-equiv
+        run: |
+          cargo regs-equiv "$RUNNER_TEMP/regs-equiv-1.txt" 200000 1
+          cargo regs-equiv "$RUNNER_TEMP/regs-equiv-2.txt" 200000 1
+          test -s "$RUNNER_TEMP/regs-equiv-1.txt"
+          cmp "$RUNNER_TEMP/regs-equiv-1.txt" "$RUNNER_TEMP/regs-equiv-2.txt"

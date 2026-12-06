@@ -1,0 +1,66 @@
+From 935100649923ff269da7e51ca887e6c169134ab6 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:34:23 +0100
+Subject: [PATCH 32/45] Count hook: skip the Apple JIT write-protect guard
+
+uc_emu_start(count > 0) installs hook_count_cb as a UC_HOOK_CODE over
+every instruction. helper_uc_tracecode called it through
+JIT_CALLBACK_GUARD, which re-applies the thread's JIT write-protect
+state (pthread_jit_write_protect_np) after the callback, before every
+guest instruction. The counter never touches JIT memory: it counts and,
+at the limit, calls uc_emu_stop, whose save/restore_jit_state are nested
+inside the running uc_emu_start and toggle nothing. helper_uc_tracecode
+now calls it directly; every other hook keeps the guard.
+
+Bit-identical: C V1.43l and both Rust ELFs, SMA and Pylon, give the
+same CAN frames (batch, ID, data, firmware clock, PC), the same RAM
+hash and the same registers as the Debug build. ARM unit tests pass;
+the all-target Release build fails only test_mips_simple_coredump_2137,
+as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ uc.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/uc.c b/uc.c
+index 6745319c..b74feb2c 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2203,16 +2203,32 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+         if (size == 0) {
+             if (index == UC_HOOK_CODE_IDX && uc->count_hook) {
+                 // this is the instruction counter (first hook in the list)
+-                JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
+-                    uc, address, size, hook->user_data));
++                if (hook->callback == (void *)hook_count_cb) {
++                    hook_count_cb(uc, address, size, hook->user_data);
++                } else {
++                    JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
++                        uc, address, size, hook->user_data));
++                }
+             }
+ 
+             return;
+         }
+ 
+         if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
+-            JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
+-                uc, address, size, hook->user_data));
++            /* UC-ADD: the internal instruction counter (uc_emu_start with
++             * count > 0) runs before every instruction.  It never touches
++             * JIT memory: it only counts and, at the limit, calls
++             * uc_emu_stop, whose save/restore_jit_state are nested here
++             * and toggle nothing.  So it skips JIT_CALLBACK_GUARD, the
++             * Apple Silicon write-protect restore after every callback
++             * (pthread_jit_write_protect_np: a quarter of the run time
++             * with the counter installed).  User hooks keep the guard. */
++            if (hook->callback == (void *)hook_count_cb) {
++                hook_count_cb(uc, address, size, hook->user_data);
++            } else {
++                JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
++                    uc, address, size, hook->user_data));
++            }
+         }
+ 
+         // the last callback may already asked to stop emulation

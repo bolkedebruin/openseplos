@@ -1,0 +1,59 @@
+{
+    "_comment": "Seplos BMS 48200 emulator configuration. Edit values and restart.",
+
+    "can_protocol": "pylon",
+    "_can_protocols": "pylon growatt growatt_lv goodwe sofar sma victron studer luxpower voltronic deye_rs485 seplos_v2 seplos_v1 sigenergy schneider growatt_spf tbb fox_ess egs_ei goodwe_hv pylon_alt afore solark didu",
+
+    "battery": {
+        "cells_in_series": 16,
+        "battery_type": 0,
+        "rated_capacity_ah": 200,
+        "charge_capacity_ah": 200,
+        "cell_voltages_mv": [
+            3320, 3318, 3322, 3315, 3325, 3310, 3319, 3321,
+            3317, 3323, 3312, 3326, 3314, 3320, 3316, 3324
+        ],
+        "cell_temps_01c": [
+            250, 252, 248, 251
+        ],
+        "mosfet_temp_01c": 280,
+        "ambient_temp_01c": 245,
+        "pack_current_10ma": 0,
+        "soc_permille": 800,
+        "cycle_count": 42
+    },
+    "protection": {
+        "cell_ov_threshold_mv": 3650,
+        "cell_ov_release_mv": 3550,
+        "cell_uv_threshold_mv": 2500,
+        "cell_uv_release_mv": 2800,
+        "pack_ov_threshold_mv": 29600,
+        "pack_ov_release_mv": 29200,
+        "pack_uv_threshold_mv": 22000,
+        "pack_uv_release_mv": 22400,
+        "charge_oc_threshold_10ma": 10000,
+        "discharge_oc_threshold_10ma": 10000,
+        "charge_temp_high_01c": 450,
+        "charge_temp_low_01c": 0,
+        "discharge_temp_high_01c": 600,
+        "discharge_temp_low_01c": -200,
+        "protection_delay_ms": 2000,
+        "vdiff_alarm_threshold_mv": 200,
+        "vdiff_alarm_release_mv": 100,
+        "vdiff_warn_threshold_mv": 100,
+        "vdiff_warn_release_mv": 50,
+        "max_balance_current_ma": 1000
+    },
+    "device": {
+        "uid": "SEPLOS-BMS-EMU1",
+        "_comment": "STM32 unique device ID (up to 12 chars, padded with zeros)"
+    },
+
+    "eeprom": {
+        "soc_stored_permille": 800,
+        "charge_stored": 0,
+        "remaining_capacity_wh": 7680,
+        "cycle_count": 42,
+        "_comment": "eeprom.bin stores raw 24Cxx EEPROM data (auto-created)"
+    }
+}

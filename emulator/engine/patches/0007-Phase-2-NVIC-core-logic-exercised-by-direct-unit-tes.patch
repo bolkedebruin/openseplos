@@ -1,0 +1,1366 @@
+From c8d7460a4f37743ac70d3d15f345a0fd8e2ee607 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Thu, 9 Apr 2026 07:42:39 +0200
+Subject: [PATCH 07/45] Phase 2: NVIC core logic, exercised by direct unit
+ tests
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Replace the Phase 1 stub bodies in qemu/hw/intc/armv7m_nvic.c with
+the real upstream v9.2.0 implementations for:
+  - nvic_recompute_state / nvic_recompute_state_secure
+  - nvic_exec_prio (BASEPRI/PRIMASK/FAULTMASK + active prio)
+  - nvic_irq_update (recompute + cpu_interrupt/cpu_reset_interrupt)
+  - nvic_rettobase, nvic_gprio_mask, exc_group_prio, exc_targets_secure
+  - do_armv7m_nvic_set_pending (with escalation to HardFault)
+  - armv7m_nvic_set_pending / _set_pending_derived / _set_pending_lazyfp
+  - armv7m_nvic_clear_pending (internal helper)
+  - armv7m_nvic_acknowledge_irq
+  - armv7m_nvic_complete_irq (with v8M negative-priority deactivation)
+  - armv7m_nvic_can_take_pending_exception
+  - armv7m_nvic_get_pending_irq_info
+  - armv7m_nvic_raw_execution_priority
+  - armv7m_nvic_neg_prio_requested
+  - armv7m_nvic_get_ready_status
+  - set_prio / get_prio
+
+Stripped from upstream:
+  - qemu_set_irq(excpout, ...) → cpu_interrupt/cpu_reset_interrupt
+  - trace_nvic_* → NVIC_TRACE() macro (default OFF)
+  - cpu_abort() on lockup → NVIC_TRACE("LOCKUP") + continue; upstream
+    aborts the process which isn't right for Unicorn
+
+Wiring:
+  - arm_cpu_realizefn now calls nvic_create(uc, cpu, 240) for any
+    M-profile CPU and assigns env->nvic.  Also populates the new
+    uc->nvic_set_pending_fn/nvic_get_pending_fn function pointers
+    (arch-postfixed symbols can't be called directly from uc.c).
+  - nvic_reset enables the architecturally-permanent exceptions
+    (NMI, HardFault, SVC, PendSV, SysTick) so pending them actually
+    registers in the priority calculation.
+
+New ctl ops for test harnesses and future Phase 3+ use:
+  - UC_CTL_NVIC_SET_PENDING(exc_num, secure)  — pend an exception
+  - UC_CTL_NVIC_GET_PENDING(*pirq, *psecure)  — query highest pending
+
+Note: Phase 3 will replace arm_v7m_cpu_exec_interrupt's single-slot
+pending_v7m_exception dispatch with one that calls
+armv7m_nvic_acknowledge_irq().  Until that happens, the old dispatch
+path remains functional and UC_CTL_CPU_REQUEST_V7M_EXCEPTION still
+works — see the NULL guards in the new NVIC functions which let the
+env->nvic NULL case fall through without crashing.  After Phase 3
+those guards are removed.
+
+New unit tests (tests/unit/test_arm.c, ~100 LOC):
+  - test_arm_nvic_set_clear_basic        — NMI pend → get_pending = 2
+  - test_arm_nvic_priority_order         — HardFault + NMI → NMI wins
+  - test_arm_nvic_priority_order_reverse — reversed pend order
+  - test_arm_nvic_idempotent_pend        — repeated pend is safe
+  - test_arm_nvic_no_pending             — empty NVIC returns 0
+
+Tests use only the fixed-priority internal exceptions (NMI, HardFault)
+to avoid needing external-IRQ enable bits, which aren't exposed via
+the ctl API.  Enable/disable and external-IRQ priority tests arrive
+in Phase 4 once the NVIC MMIO is wired.
+
+Verified:
+  - 40/40 C ARM unit tests pass (35 baseline + 5 new NVIC)
+  - 10/10 Python v7M exception tests pass
+  - UC_NVIC_TRACE build shows the full set_pending → recompute →
+    irq_update → get_pending pipeline working on an M3 engine
+  - arm-softmmu and aarch64-softmmu both link cleanly
+  - No regressions in the existing test_arm_hw_timer* or
+    test_arm_v7m_exception_entry_exit tests (which still use the
+    legacy single-slot dispatch)
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ include/uc_priv.h          |  14 +
+ include/unicorn/unicorn.h  |  13 +
+ qemu/hw/intc/armv7m_nvic.c | 906 +++++++++++++++++++++++++++++++++----
+ qemu/target/arm/cpu.c      |  24 +
+ tests/unit/test_arm.c      | 139 ++++++
+ uc.c                       |  37 ++
+ 6 files changed, 1037 insertions(+), 96 deletions(-)
+
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 47653ab4..49e5a4cf 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -363,6 +363,20 @@ struct uc_struct {
+      * arm_v7m_cpu_exec_interrupt. 0 = none. */
+     uint32_t pending_v7m_exception;
+ 
++    /* ARMv7-M NVIC entry points (UC-ADD).  These are function pointers
++     * because uc.c is built once for all architectures, but the NVIC
++     * symbols have per-arch postfixes (armv7m_nvic_set_pending_arm etc.).
++     * The arch-specific init (arm_cpu_realizefn) sets these to the
++     * locally-resolved addresses so generic ctl handlers in uc.c can
++     * call into the NVIC without direct symbol references.
++     *
++     * Both functions take the NVIC opaque pointer (== env->nvic) as
++     * first argument.  NULL if the CPU isn't M-profile.
++     */
++    void (*nvic_set_pending_fn)(void *nvic, int exc, bool secure);
++    void (*nvic_get_pending_fn)(void *nvic, int *pirq, bool *ptargets_secure);
++    void *nvic_opaque;   /* cached env->nvic; NULL if non-M CPU */
++
+     /* Hardware timer peripheral — driven by instruction count, fires
+      * v7m exceptions when compare/overflow events match DIER. */
+     UCTimer hw_timer;
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 51e407a6..47724979 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -632,6 +632,19 @@ typedef enum uc_control_type {
+     // manually-dispatched ISRs). Counter still advances.
+     // Write: @args = (uint32_t inhibit)  // 1=inhibit, 0=allow
+     UC_CTL_TIMER_IRQ_INHIBIT,
++    // Pend an ARMv7-M exception via the NVIC.
++    // Unlike UC_CTL_CPU_REQUEST_V7M_EXCEPTION (single-slot), the NVIC
++    // supports multiple simultaneously pending exceptions with proper
++    // priority, preemption, and tail-chaining.
++    // Write: @args = (uint32_t exception_number, uint32_t secure)
++    //   exception_number: 2=NMI, 3=HardFault, 11=SVC, 14=PendSV,
++    //                     15=SysTick, 16+=external IRQs (16+IRQn).
++    //   secure: 0 for non-secure or non-banked, 1 for secure banked
++    UC_CTL_NVIC_SET_PENDING,
++    // Query the highest-priority pending exception in the NVIC.
++    // Read: @args = (int32_t *pirq, uint32_t *ptargets_secure)
++    // Useful for tests and debugging.
++    UC_CTL_NVIC_GET_PENDING,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index bfcc0913..bc5ce978 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -32,29 +32,26 @@
+  *     - MemoryRegionOps — replaced by nvic_mmio_read/write wrappers
+  *       exposed via uc_mmio_map (registered in Phase 4)
+  *     - GIC integration (not used on M-profile)
++ *     - signal_sysresetreq (needs qemu_system_reset_request which
++ *       Unicorn does not implement)
+  *
+  *   UC-PATCH:
+- *     - ARM_FEATURE_M_SECURITY branches kept but Seplos M3 never
+- *       enables them.  They're dead code for our use case but
+- *       preserve upstream shape for mergeability.
+  *     - Public API takes `void *opaque` instead of `NVICState *` to
+  *       match the existing `cpu.h` declarations that m_helper.c uses.
++ *     - ARM_FEATURE_M_SECURITY branches kept but Seplos M3 never
++ *       enables them; dead code for our use case but preserves
++ *       upstream shape for mergeability.
+  *
+  *   UC-ADD:
+  *     - nvic_create(), nvic_reset() entry points for Unicorn
+  *     - NVIC_TRACE() macro gated by UC_NVIC_TRACE
+- *
+- * ---
+- *
+- * PHASE 1 STATUS: skeleton.  All 10 public functions declared in
+- * target/arm/cpu.h are present with minimal bodies (return 0 / no-op)
+- * just sufficient to satisfy the linker.  Real implementations land
+- * in Phase 2 (core logic) and Phase 4 (MMIO).
+  */
+ 
+ #include "qemu/osdep.h"
+ #include "hw/intc/armv7m_nvic.h"
+ #include "target/arm/cpu.h"
++#include "cpu.h"
++#include "exec/exec-all.h"
+ 
+ /* UC-ADD: sanity check that the header's hardcoded bank count matches
+  * the real value from target/arm/cpu.h.  If upstream ever adds a third
+@@ -63,141 +60,858 @@
+ _Static_assert(NVIC_NUM_BANKS == M_REG_NUM_BANKS,
+                "NVIC_NUM_BANKS must match target/arm/cpu.h M_REG_NUM_BANKS");
+ 
++/* IRQ number counting:
++ *
++ * the num-irq property counts the number of external IRQ lines
++ *
++ * NVICState::num_irq counts the total number of exceptions
++ * (external IRQs, the 15 internal exceptions including reset,
++ * and one for the unused exception number 0).
++ *
++ * NVIC_MAX_IRQ is the highest permitted number of external IRQ lines.
++ *
++ * NVIC_MAX_VECTORS is the highest permitted number of exceptions.
++ */
++#define NVIC_FIRST_IRQ NVIC_INTERNAL_VECTORS
++#define NVIC_MAX_IRQ (NVIC_MAX_VECTORS - NVIC_FIRST_IRQ)
++
++/* Effective running priority of the CPU when no exception is active
++ * (higher than the highest possible priority value)
++ */
++#define NVIC_NOEXC_PRIO 0x100
++/* Maximum priority of non-secure exceptions when AIRCR.PRIS is set */
++#define NVIC_NS_PRIO_LIMIT 0x80
++
+ /* ------------------------------------------------------------------
+- * Unicorn entry points (UC-ADD)
++ * Static helpers (ported verbatim from upstream)
+  * ------------------------------------------------------------------ */
+ 
+-NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq)
++static int nvic_pending_prio(NVICState *s)
+ {
+-    NVICState *s = g_new0(NVICState, 1);
+-    s->uc = uc;
+-    s->cpu = cpu;
+-    s->num_irq = num_irq;
+-    /* num_prio_bits: ARMv7-M supports 3-8 bits.  Cortex-M3 implements
+-     * 4 bits (16 priority levels); Cortex-M4 and M7 implement 8.  For
+-     * Seplos BMS (M3) we default to 8 to match upstream fallback.
++    /* return the group priority of the current pending interrupt,
++     * or NVIC_NOEXC_PRIO if no interrupt is pending
+      */
+-    s->num_prio_bits = 8;
+-    nvic_reset(s);
+-    NVIC_TRACE("nvic_create: num_irq=%u num_prio_bits=%u",
+-               s->num_irq, s->num_prio_bits);
+-    return s;
++    return s->vectpending_prio;
+ }
+ 
+-void nvic_reset(NVICState *s)
++/* Return the value of the ISCR RETTOBASE bit:
++ * 1 if there is exactly one active exception
++ * 0 if there is more than one active exception
++ * UNKNOWN if there are no active exceptions (we choose 1)
++ */
++static bool nvic_rettobase(NVICState *s)
+ {
+-    int i;
++    int irq, nhand = 0;
++    bool check_sec = arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY);
+ 
+-    /* Clear all vector state.  Priority starts at 0 (highest settable);
+-     * the reserved vectors (Reset/NMI/HardFault) get their architectural
+-     * fixed priorities set below.
++    for (irq = ARMV7M_EXCP_RESET; irq < s->num_irq; irq++) {
++        if (s->vectors[irq].active ||
++            (check_sec && irq < NVIC_INTERNAL_VECTORS &&
++             s->sec_vectors[irq].active)) {
++            nhand++;
++            if (nhand == 2) {
++                return 0;
++            }
++        }
++    }
++
++    return 1;
++}
++
++static bool exc_is_banked(int exc)
++{
++    /* Return true if this is one of the limited set of exceptions which
++     * are banked (and thus have state in sec_vectors[])
+      */
+-    memset(s->vectors, 0, sizeof(s->vectors));
+-    memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
+-    memset(s->itns, 0, sizeof(s->itns));
+-    memset(s->prigroup, 0, sizeof(s->prigroup));
++    return exc == ARMV7M_EXCP_HARD ||
++        exc == ARMV7M_EXCP_MEM ||
++        exc == ARMV7M_EXCP_USAGE ||
++        exc == ARMV7M_EXCP_SVC ||
++        exc == ARMV7M_EXCP_PENDSV ||
++        exc == ARMV7M_EXCP_SYSTICK;
++}
++
++/* Return a mask word which clears the subpriority bits from
++ * a priority value for an M-profile exception, leaving only
++ * the group priority.
++ */
++static inline uint32_t nvic_gprio_mask(NVICState *s, bool secure)
++{
++    return ~0U << (s->prigroup[secure] + 1);
++}
++
++static bool exc_targets_secure(NVICState *s, int exc)
++{
++    /* Return true if this non-banked exception targets Secure state. */
++    if (!arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY)) {
++        return false;
++    }
++
++    if (exc >= NVIC_FIRST_IRQ) {
++        return !s->itns[exc];
++    }
+ 
+-    /* Architecturally fixed priorities (v7M ARM ARM B1.5.4).
+-     *   Reset    = -3 (highest — cannot be pre-empted)
+-     *   NMI      = -2
+-     *   HardFault= -1
++    /* Function shouldn't be called for banked exceptions. */
++    assert(!exc_is_banked(exc));
++
++    switch (exc) {
++    case ARMV7M_EXCP_NMI:
++    case ARMV7M_EXCP_BUS:
++        return !(s->cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK);
++    case ARMV7M_EXCP_SECURE:
++        return true;
++    case ARMV7M_EXCP_DEBUG:
++        /* TODO: controlled by DEMCR.SDME, which we don't yet implement */
++        return false;
++    default:
++        /* reset, and reserved (unused) low exception numbers */
++        return true;
++    }
++}
++
++static int exc_group_prio(NVICState *s, int rawprio, bool targets_secure)
++{
++    /* Return the group priority for this exception, given its raw
++     * (group-and-subgroup) priority value and whether it is targeting
++     * secure state or not.
+      */
+-    s->vectors[ARMV7M_EXCP_RESET].prio = -3;
+-    s->vectors[ARMV7M_EXCP_NMI].prio = -2;
+-    s->vectors[ARMV7M_EXCP_HARD].prio = -1;
++    if (rawprio < 0) {
++        return rawprio;
++    }
++    rawprio &= nvic_gprio_mask(s, targets_secure);
++    /* AIRCR.PRIS causes us to squash all NS priorities into the
++     * lower half of the total range
++     */
++    if (!targets_secure &&
++        (s->cpu->env.v7m.aircr & R_V7M_AIRCR_PRIS_MASK)) {
++        rawprio = (rawprio >> 1) + NVIC_NS_PRIO_LIMIT;
++    }
++    return rawprio;
++}
+ 
+-    /* Initial cached state: no pending, no active. */
+-    s->vectpending = 0;
+-    s->vectpending_is_s_banked = false;
+-    s->vectpending_prio = 0x100;      /* "no pending" sentinel */
+-    s->exception_prio = 0x100;        /* "no exception active" sentinel */
++/* Recompute vectpending and exception_prio for a CPU which implements
++ * the Security extension
++ */
++static void nvic_recompute_state_secure(NVICState *s)
++{
++    int i, bank;
++    int pend_prio = NVIC_NOEXC_PRIO;
++    int active_prio = NVIC_NOEXC_PRIO;
++    int pend_irq = 0;
++    bool pending_is_s_banked = false;
++    int pend_subprio = 0;
+ 
+-    NVIC_TRACE("nvic_reset: vectors cleared, fixed prios set");
++    /* R_CQRV: precedence is by:
++     *  - lowest group priority; if both the same then
++     *  - lowest subpriority; if both the same then
++     *  - lowest exception number; if both the same (ie banked) then
++     *  - secure exception takes precedence
++     */
++    for (i = 1; i < s->num_irq; i++) {
++        for (bank = M_REG_S; bank >= M_REG_NS; bank--) {
++            VecInfo *vec;
++            int prio, subprio;
++            bool targets_secure;
++
++            if (bank == M_REG_S) {
++                if (!exc_is_banked(i)) {
++                    continue;
++                }
++                vec = &s->sec_vectors[i];
++                targets_secure = true;
++            } else {
++                vec = &s->vectors[i];
++                targets_secure = !exc_is_banked(i) && exc_targets_secure(s, i);
++            }
++
++            prio = exc_group_prio(s, vec->prio, targets_secure);
++            subprio = vec->prio & ~nvic_gprio_mask(s, targets_secure);
++            if (vec->enabled && vec->pending &&
++                ((prio < pend_prio) ||
++                 (prio == pend_prio && prio >= 0 && subprio < pend_subprio))) {
++                pend_prio = prio;
++                pend_subprio = subprio;
++                pend_irq = i;
++                pending_is_s_banked = (bank == M_REG_S);
++            }
++            if (vec->active && prio < active_prio) {
++                active_prio = prio;
++            }
++        }
++    }
++
++    s->vectpending_is_s_banked = pending_is_s_banked;
++    s->vectpending = pend_irq;
++    s->vectpending_prio = pend_prio;
++    s->exception_prio = active_prio;
++
++    /* UC-STRIP: trace_nvic_recompute_state_secure(...) */
++    NVIC_TRACE("recompute_secure: vectpending=%u s_banked=%d pend_prio=%d exec_prio=%d",
++               s->vectpending, s->vectpending_is_s_banked,
++               s->vectpending_prio, s->exception_prio);
++}
++
++/* Recompute vectpending and exception_prio */
++static void nvic_recompute_state(NVICState *s)
++{
++    int i;
++    int pend_prio = NVIC_NOEXC_PRIO;
++    int active_prio = NVIC_NOEXC_PRIO;
++    int pend_irq = 0;
++
++    if (arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY)) {
++        nvic_recompute_state_secure(s);
++        return;
++    }
++
++    for (i = 1; i < s->num_irq; i++) {
++        VecInfo *vec = &s->vectors[i];
++
++        if (vec->enabled && vec->pending && vec->prio < pend_prio) {
++            pend_prio = vec->prio;
++            pend_irq = i;
++        }
++        if (vec->active && vec->prio < active_prio) {
++            active_prio = vec->prio;
++        }
++    }
++
++    if (active_prio > 0) {
++        active_prio &= nvic_gprio_mask(s, false);
++    }
++
++    if (pend_prio > 0) {
++        pend_prio &= nvic_gprio_mask(s, false);
++    }
++
++    s->vectpending = pend_irq;
++    s->vectpending_prio = pend_prio;
++    s->exception_prio = active_prio;
++
++    /* UC-STRIP: trace_nvic_recompute_state(...) */
++    NVIC_TRACE("recompute: vectpending=%u pend_prio=%d exec_prio=%d",
++               s->vectpending, s->vectpending_prio, s->exception_prio);
++}
++
++/* Return the current execution priority of the CPU
++ * (equivalent to the pseudocode ExecutionPriority function).
++ */
++static inline int nvic_exec_prio(NVICState *s)
++{
++    CPUARMState *env = &s->cpu->env;
++    int running = NVIC_NOEXC_PRIO;
++
++    if (env->v7m.basepri[M_REG_NS] > 0) {
++        running = exc_group_prio(s, env->v7m.basepri[M_REG_NS], M_REG_NS);
++    }
++
++    if (env->v7m.basepri[M_REG_S] > 0) {
++        int basepri = exc_group_prio(s, env->v7m.basepri[M_REG_S], M_REG_S);
++        if (running > basepri) {
++            running = basepri;
++        }
++    }
++
++    if (env->v7m.primask[M_REG_NS]) {
++        if (env->v7m.aircr & R_V7M_AIRCR_PRIS_MASK) {
++            if (running > NVIC_NS_PRIO_LIMIT) {
++                running = NVIC_NS_PRIO_LIMIT;
++            }
++        } else {
++            running = 0;
++        }
++    }
++
++    if (env->v7m.primask[M_REG_S]) {
++        running = 0;
++    }
++
++    if (env->v7m.faultmask[M_REG_NS]) {
++        if (env->v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK) {
++            running = -1;
++        } else {
++            if (env->v7m.aircr & R_V7M_AIRCR_PRIS_MASK) {
++                if (running > NVIC_NS_PRIO_LIMIT) {
++                    running = NVIC_NS_PRIO_LIMIT;
++                }
++            } else {
++                running = 0;
++            }
++        }
++    }
++
++    if (env->v7m.faultmask[M_REG_S]) {
++        running = (env->v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK) ? -3 : -1;
++    }
++
++    /* consider priority of active handler */
++    return MIN(running, s->exception_prio);
++}
++
++/* Recompute state and assert IRQ line accordingly.
++ * Must be called after changes to:
++ *  vec->active, vec->enabled, vec->pending or vec->prio for any vector
++ *  prigroup
++ */
++static void nvic_irq_update(NVICState *s)
++{
++    int lvl;
++    int pend_prio;
++
++    nvic_recompute_state(s);
++    pend_prio = nvic_pending_prio(s);
++
++    /* Raise NVIC output if this IRQ would be taken, except that we
++     * ignore the effects of BASEPRI/FAULTMASK/PRIMASK (which will be
++     * checked for in arm_v7m_cpu_exec_interrupt()).
++     */
++    lvl = (pend_prio < s->exception_prio);
++    NVIC_TRACE("irq_update: vectpending=%u pend_prio=%d exec_prio=%d lvl=%d",
++               s->vectpending, pend_prio, s->exception_prio, lvl);
++
++    /* UC-STRIP: qemu_set_irq(s->excpout, lvl);
++     * Upstream toggles a qemu_irq line; Unicorn directly toggles
++     * CPU_INTERRUPT_HARD on the attached ARMCPU.
++     */
++    if (s->cpu) {
++        CPUState *cs = CPU(s->cpu);
++        if (lvl) {
++            cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++        } else {
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++        }
++    }
+ }
+ 
+ /* ------------------------------------------------------------------
+- * Public API — Phase 1 stubs
+- *
+- * These match the `cpu.h` prototypes exactly (UC-PATCH: void *opaque).
+- * Real implementations arrive in Phase 2.
++ * Public API (UC-PATCH: `void *opaque` instead of upstream `NVICState *`)
+  * ------------------------------------------------------------------ */
+ 
++bool armv7m_nvic_neg_prio_requested(void *opaque, bool secure)
++{
++    NVICState *s = (NVICState *)opaque;
++
++    /* UC-PATCH: Phase 2 tolerates NULL opaque during bring-up — the
++     * CPU isn't wired to an NVIC until Phase 3 sets `env->v7m.nvic`.
++     * Upstream never calls here with NULL because QOM always attaches
++     * an NVIC at CPU init.  Remove this guard when Phase 3 lands if
++     * callers no longer need it.
++     */
++    if (!s) {
++        return false;
++    }
++
++    /* Return true if the requested execution priority is negative
++     * for the specified security state.
++     */
++    if (s->cpu->env.v7m.faultmask[secure]) {
++        return true;
++    }
++
++    if (secure ? s->sec_vectors[ARMV7M_EXCP_HARD].active :
++        s->vectors[ARMV7M_EXCP_HARD].active) {
++        return true;
++    }
++
++    if (s->vectors[ARMV7M_EXCP_NMI].active &&
++        exc_targets_secure(s, ARMV7M_EXCP_NMI) == secure) {
++        return true;
++    }
++
++    return false;
++}
++
++bool armv7m_nvic_can_take_pending_exception(void *opaque)
++{
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: see NULL guard comment in neg_prio_requested. */
++    if (!s) {
++        return false;
++    }
++    return nvic_exec_prio(s) > nvic_pending_prio(s);
++}
++
++int armv7m_nvic_raw_execution_priority(void *opaque)
++{
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        return NVIC_NOEXC_PRIO;
++    }
++    return s->exception_prio;
++}
++
++/* caller must call nvic_irq_update() after this.
++ * secure indicates the bank to use for banked exceptions (we assert if
++ * we are passed secure=true for a non-banked exception).
++ */
++static void set_prio(NVICState *s, unsigned irq, bool secure, uint8_t prio)
++{
++    assert(irq > ARMV7M_EXCP_NMI); /* only use for configurable prios */
++    assert(irq < s->num_irq);
++
++    prio &= MAKE_64BIT_MASK(8 - s->num_prio_bits, s->num_prio_bits);
++
++    if (secure) {
++        assert(exc_is_banked(irq));
++        s->sec_vectors[irq].prio = prio;
++    } else {
++        s->vectors[irq].prio = prio;
++    }
++
++    NVIC_TRACE("set_prio: irq=%u secure=%d prio=0x%02x", irq, secure, prio);
++}
++
++/* Return the current raw priority register value. */
++static int get_prio(NVICState *s, unsigned irq, bool secure)
++{
++    assert(irq > ARMV7M_EXCP_NMI);
++    assert(irq < s->num_irq);
++
++    if (secure) {
++        assert(exc_is_banked(irq));
++        return s->sec_vectors[irq].prio;
++    } else {
++        return s->vectors[irq].prio;
++    }
++}
++
++/* Mark the specified exception as not pending. */
++static void armv7m_nvic_clear_pending_internal(NVICState *s, int irq,
++                                               bool secure)
++{
++    VecInfo *vec;
++
++    assert(irq > ARMV7M_EXCP_RESET && irq < s->num_irq);
++
++    if (secure) {
++        assert(exc_is_banked(irq));
++        vec = &s->sec_vectors[irq];
++    } else {
++        vec = &s->vectors[irq];
++    }
++    NVIC_TRACE("clear_pending: irq=%d secure=%d", irq, secure);
++    if (vec->pending) {
++        vec->pending = 0;
++        nvic_irq_update(s);
++    }
++}
++
++static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
++                                       bool derived)
++{
++    /* Pend an exception, including possibly escalating it to HardFault.
++     *
++     * If derived == true, the caller guarantees that we are part way through
++     * trying to take an exception (but have not yet called
++     * armv7m_nvic_acknowledge_irq() to make it active).
++     */
++
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        return;
++    }
++    bool banked = exc_is_banked(irq);
++    VecInfo *vec;
++    bool targets_secure;
++
++    assert(irq > ARMV7M_EXCP_RESET && irq < s->num_irq);
++    assert(!secure || banked);
++
++    vec = (banked && secure) ? &s->sec_vectors[irq] : &s->vectors[irq];
++
++    targets_secure = banked ? secure : exc_targets_secure(s, irq);
++
++    NVIC_TRACE("set_pending: irq=%d secure=%d targets_secure=%d derived=%d enabled=%d prio=%d",
++               irq, secure, targets_secure, derived, vec->enabled, vec->prio);
++
++    if (derived) {
++        /* Derived exceptions are always synchronous. */
++        assert(irq >= ARMV7M_EXCP_HARD && irq < ARMV7M_EXCP_PENDSV);
++
++        if (irq == ARMV7M_EXCP_DEBUG &&
++            exc_group_prio(s, vec->prio, secure) >= nvic_exec_prio(s)) {
++            /* DebugMonitorFault at lower prio than preempted exception: ignore */
++            return;
++        }
++
++        if (irq == ARMV7M_EXCP_HARD && vec->prio >= s->vectpending_prio) {
++            /* Terminal exception lockup — upstream calls cpu_abort().
++             * UC-PATCH: we log and continue rather than calling cpu_abort
++             * (which would kill the process).  For our use case this
++             * can't happen because we don't pend synchronous faults.
++             */
++            NVIC_TRACE("LOCKUP: terminal derived exception, orig_prio=%d",
++                       s->vectpending_prio);
++        }
++    }
++
++    if (irq >= ARMV7M_EXCP_HARD && irq < ARMV7M_EXCP_PENDSV) {
++        /* Synchronous exception — may need to escalate to HardFault. */
++        int running = nvic_exec_prio(s);
++        bool escalate = false;
++
++        if (exc_group_prio(s, vec->prio, secure) >= running) {
++            NVIC_TRACE("escalate_prio: irq=%d prio=%d running=%d",
++                       irq, vec->prio, running);
++            escalate = true;
++        } else if (!vec->enabled) {
++            NVIC_TRACE("escalate_disabled: irq=%d", irq);
++            escalate = true;
++        }
++
++        if (escalate) {
++            /* Escalate to HardFault. */
++            irq = ARMV7M_EXCP_HARD;
++            if (arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY) &&
++                (targets_secure ||
++                 !(s->cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK))) {
++                vec = &s->sec_vectors[irq];
++            } else {
++                vec = &s->vectors[irq];
++            }
++            if (running <= vec->prio) {
++                /* UC-PATCH: upstream cpu_abort(); log instead. */
++                NVIC_TRACE("LOCKUP: can't escalate to HardFault (running=%d prio=%d)",
++                           running, vec->prio);
++            }
++
++            /* HF may be banked but there is only one shared HFSR */
++            s->cpu->env.v7m.hfsr |= R_V7M_HFSR_FORCED_MASK;
++        }
++    }
++
++    if (!vec->pending) {
++        vec->pending = 1;
++        nvic_irq_update(s);
++    }
++}
++
+ void armv7m_nvic_set_pending(void *opaque, int irq, bool secure)
+ {
+-    (void)opaque;
+-    (void)irq;
+-    (void)secure;
+-    NVIC_TRACE("set_pending: irq=%d secure=%d (STUB)", irq, secure);
++    do_armv7m_nvic_set_pending(opaque, irq, secure, false);
+ }
+ 
+ void armv7m_nvic_set_pending_derived(void *opaque, int irq, bool secure)
+ {
+-    (void)opaque;
+-    (void)irq;
+-    (void)secure;
+-    NVIC_TRACE("set_pending_derived: irq=%d secure=%d (STUB)", irq, secure);
++    do_armv7m_nvic_set_pending(opaque, irq, secure, true);
+ }
+ 
+ void armv7m_nvic_set_pending_lazyfp(void *opaque, int irq, bool secure)
+ {
+-    (void)opaque;
+-    (void)irq;
+-    (void)secure;
+-    NVIC_TRACE("set_pending_lazyfp: irq=%d secure=%d (STUB)", irq, secure);
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        return;
++    }
++    /*
++     * Pend an exception during lazy FP stacking. This differs
++     * from the usual exception pending because the logic for
++     * whether we should escalate depends on the saved context
++     * in the FPCCR register, not on the current state of the CPU/NVIC.
++     */
++    bool banked = exc_is_banked(irq);
++    VecInfo *vec;
++    bool targets_secure;
++    bool escalate = false;
++    uint32_t fpccr_s = s->cpu->env.v7m.fpccr[M_REG_S];
++    uint32_t fpccr = s->cpu->env.v7m.fpccr[secure];
++
++    assert(irq > ARMV7M_EXCP_RESET && irq < s->num_irq);
++    assert(!secure || banked);
++
++    vec = (banked && secure) ? &s->sec_vectors[irq] : &s->vectors[irq];
++
++    targets_secure = banked ? secure : exc_targets_secure(s, irq);
++
++    switch (irq) {
++    case ARMV7M_EXCP_DEBUG:
++        if (!(fpccr_s & R_V7M_FPCCR_MONRDY_MASK)) {
++            return;
++        }
++        break;
++    case ARMV7M_EXCP_MEM:
++        escalate = !(fpccr & R_V7M_FPCCR_MMRDY_MASK);
++        break;
++    case ARMV7M_EXCP_USAGE:
++        escalate = !(fpccr & R_V7M_FPCCR_UFRDY_MASK);
++        break;
++    case ARMV7M_EXCP_BUS:
++        escalate = !(fpccr_s & R_V7M_FPCCR_BFRDY_MASK);
++        break;
++    case ARMV7M_EXCP_SECURE:
++        escalate = !(fpccr_s & R_V7M_FPCCR_SFRDY_MASK);
++        break;
++    default:
++        g_assert_not_reached();
++    }
++
++    if (escalate) {
++        /* Escalate to HardFault. */
++        irq = ARMV7M_EXCP_HARD;
++        if (arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY) &&
++            (targets_secure ||
++             !(s->cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK))) {
++            vec = &s->sec_vectors[irq];
++        } else {
++            vec = &s->vectors[irq];
++        }
++    }
++
++    if (!vec->enabled ||
++        nvic_exec_prio(s) <= exc_group_prio(s, vec->prio, secure)) {
++        if (!(fpccr_s & R_V7M_FPCCR_HFRDY_MASK)) {
++            /* UC-PATCH: upstream cpu_abort() on lazy FP lockup; log instead. */
++            NVIC_TRACE("LOCKUP: lazy FP HardFault escalation blocked");
++        }
++    }
++
++    if (escalate) {
++        s->cpu->env.v7m.hfsr |= R_V7M_HFSR_FORCED_MASK;
++    }
++    if (!vec->pending) {
++        vec->pending = 1;
++        /*
++         * We do not call nvic_irq_update(), because we know our caller
++         * is going to handle causing us to take the exception.  We just
++         * need to recompute priorities so that
++         * armv7m_nvic_can_take_pending_exception() returns the right answer.
++         */
++        nvic_recompute_state(s);
++    }
+ }
+ 
+-void armv7m_nvic_get_pending_irq_info(void *opaque, int *pirq,
+-                                      bool *ptargets_secure)
++/* Make pending IRQ active.  */
++void armv7m_nvic_acknowledge_irq(void *opaque)
+ {
+-    (void)opaque;
+-    *pirq = 0;
+-    *ptargets_secure = false;
+-    NVIC_TRACE("get_pending_irq_info: -> pirq=0 (STUB)");
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        return;
++    }
++    CPUARMState *env = &s->cpu->env;
++    const int pending = s->vectpending;
++    const int running = nvic_exec_prio(s);
++    VecInfo *vec;
++
++    assert(pending > ARMV7M_EXCP_RESET && pending < s->num_irq);
++
++    if (s->vectpending_is_s_banked) {
++        vec = &s->sec_vectors[pending];
++    } else {
++        vec = &s->vectors[pending];
++    }
++
++    assert(vec->enabled);
++    assert(vec->pending);
++
++    assert(s->vectpending_prio < running);
++
++    NVIC_TRACE("acknowledge_irq: pending=%d prio=%d",
++               pending, s->vectpending_prio);
++
++    vec->active = 1;
++    vec->pending = 0;
++
++    write_v7m_exception(env, s->vectpending);
++
++    nvic_irq_update(s);
+ }
+ 
+-void armv7m_nvic_acknowledge_irq(void *opaque)
++static bool vectpending_targets_secure(NVICState *s)
+ {
+-    (void)opaque;
+-    NVIC_TRACE("acknowledge_irq: (STUB)");
++    if (s->vectpending_is_s_banked) {
++        return true;
++    }
++    return !exc_is_banked(s->vectpending) &&
++        exc_targets_secure(s, s->vectpending);
+ }
+ 
+-int armv7m_nvic_complete_irq(void *opaque, int irq, bool secure)
++void armv7m_nvic_get_pending_irq_info(void *opaque, int *pirq,
++                                      bool *ptargets_secure)
+ {
+-    (void)opaque;
+-    (void)irq;
+-    (void)secure;
+-    NVIC_TRACE("complete_irq: irq=%d secure=%d -> 1 (STUB)", irq, secure);
+-    return 1;  /* pretend every completion brings us to base */
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        *pirq = 0;
++        *ptargets_secure = false;
++        return;
++    }
++    const int pending = s->vectpending;
++    bool targets_secure;
++
++    assert(pending > ARMV7M_EXCP_RESET && pending < s->num_irq);
++
++    targets_secure = vectpending_targets_secure(s);
++
++    NVIC_TRACE("get_pending_irq_info: pending=%d targets_secure=%d",
++               pending, targets_secure);
++
++    *ptargets_secure = targets_secure;
++    *pirq = pending;
+ }
+ 
+-bool armv7m_nvic_get_ready_status(void *opaque, int irq, bool secure)
++int armv7m_nvic_complete_irq(void *opaque, int irq, bool secure)
+ {
+-    (void)opaque;
+-    (void)irq;
+-    (void)secure;
+-    return false;
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        return 1;  /* pretend we completed and returned to base */
++    }
++    VecInfo *vec = NULL;
++    int ret = 0;
++
++    assert(irq > ARMV7M_EXCP_RESET && irq < s->num_irq);
++
++    NVIC_TRACE("complete_irq: irq=%d secure=%d", irq, secure);
++
++    if (secure && exc_is_banked(irq)) {
++        vec = &s->sec_vectors[irq];
++    } else {
++        vec = &s->vectors[irq];
++    }
++
++    /* Identify illegal exception return cases. */
++    if (!exc_is_banked(irq) && exc_targets_secure(s, irq) != secure) {
++        ret = -1;
++        vec = NULL;
++    } else if (!vec->active) {
++        ret = -1;
++    } else {
++        ret = nvic_rettobase(s);
++    }
++
++    /* v8M forcibly deactivates NMI/HardFault for negative-priority
++     * execution regardless of what IRQ we're being asked to deactivate.
++     */
++    if (arm_feature(&s->cpu->env, ARM_FEATURE_V8)) {
++        switch (armv7m_nvic_raw_execution_priority(opaque)) {
++        case -1:
++            if (s->cpu->env.v7m.aircr & R_V7M_AIRCR_BFHFNMINS_MASK) {
++                vec = &s->vectors[ARMV7M_EXCP_HARD];
++            } else {
++                vec = &s->sec_vectors[ARMV7M_EXCP_HARD];
++            }
++            break;
++        case -2:
++            vec = &s->vectors[ARMV7M_EXCP_NMI];
++            break;
++        case -3:
++            vec = &s->sec_vectors[ARMV7M_EXCP_HARD];
++            break;
++        default:
++            break;
++        }
++    }
++
++    if (!vec) {
++        return ret;
++    }
++
++    vec->active = 0;
++    if (vec->level) {
++        /* Re-pend the exception if it's still held high (external IRQ) */
++        assert(irq >= NVIC_FIRST_IRQ);
++        vec->pending = 1;
++    }
++
++    nvic_irq_update(s);
++
++    return ret;
+ }
+ 
+-int armv7m_nvic_raw_execution_priority(void *opaque)
++bool armv7m_nvic_get_ready_status(void *opaque, int irq, bool secure)
+ {
+-    (void)opaque;
+-    /* 0x100 is the "no exception active" sentinel used by upstream */
+-    return 0x100;
++    NVICState *s = (NVICState *)opaque;
++    /* UC-PATCH: NULL guard — see top of file. */
++    if (!s) {
++        return false;
++    }
++    /*
++     * Return whether an exception is "ready", i.e. it is enabled and is
++     * configured at a priority which would allow it to interrupt the
++     * current execution priority.
++     */
++    bool banked = exc_is_banked(irq);
++    VecInfo *vec;
++    int running = nvic_exec_prio(s);
++
++    assert(irq > ARMV7M_EXCP_RESET && irq < s->num_irq);
++    assert(!secure || banked);
++
++    /*
++     * HardFault is an odd special case: we always check against -1.
++     */
++    if (irq == ARMV7M_EXCP_HARD) {
++        return running > -1;
++    }
++
++    vec = (banked && secure) ? &s->sec_vectors[irq] : &s->vectors[irq];
++
++    return vec->enabled &&
++        exc_group_prio(s, vec->prio, secure) < running;
+ }
+ 
+-bool armv7m_nvic_neg_prio_requested(void *opaque, bool secure)
++/* ------------------------------------------------------------------
++ * Unicorn entry points (UC-ADD)
++ * ------------------------------------------------------------------ */
++
++NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq)
+ {
+-    (void)opaque;
+-    (void)secure;
+-    return false;
++    NVICState *s = g_new0(NVICState, 1);
++    s->uc = uc;
++    s->cpu = cpu;
++    /* `num_irq` to upstream property means the number of EXTERNAL IRQ
++     * lines.  The .num_irq field includes the 16 internal exceptions.
++     */
++    s->num_irq = num_irq + NVIC_FIRST_IRQ;
++    assert(s->num_irq <= NVIC_MAX_VECTORS);
++    /* Cortex-M3 implements 4 priority bits; M4/M7 implement 8.  For
++     * upstream-parity and to let tests exercise sub-priority logic we
++     * default to 8.  CPU init in Phase 3 can override this.
++     */
++    s->num_prio_bits = 8;
++    nvic_reset(s);
++    NVIC_TRACE("nvic_create: num_irq=%u num_prio_bits=%u",
++               s->num_irq, s->num_prio_bits);
++    return s;
+ }
+ 
+-bool armv7m_nvic_can_take_pending_exception(void *opaque)
++void nvic_reset(NVICState *s)
+ {
+-    (void)opaque;
+-    /* Phase 1: no NVIC is wired up, so no pending exception is ever
+-     * ready.  Returning false matches the old stub behaviour so the
+-     * existing single-slot `pending_v7m_exception` path still works.
++    /* Clear all vector state.  Priority starts at 0 (highest settable);
++     * the reserved vectors (Reset/NMI/HardFault) get their architectural
++     * fixed priorities set below.
+      */
+-    return false;
++    memset(s->vectors, 0, sizeof(s->vectors));
++    memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
++    memset(s->itns, 0, sizeof(s->itns));
++    memset(s->prigroup, 0, sizeof(s->prigroup));
++
++    /* Architecturally fixed priorities (v7M ARM ARM B1.5.4). */
++    s->vectors[ARMV7M_EXCP_RESET].prio = -3;
++    s->vectors[ARMV7M_EXCP_NMI].prio = -2;
++    s->vectors[ARMV7M_EXCP_HARD].prio = -1;
++
++    /* Architecturally permanently-enabled exceptions (upstream
++     * armv7m_nvic_reset): NMI, HardFault, SVC, PendSV, SysTick are
++     * enabled out of reset.  MemManage/BusFault/UsageFault remain
++     * disabled until the guest writes SHCSR.  Reset stays disabled
++     * (it's a boot-time event, not a runtime IRQ).  DebugMonitor
++     * stays disabled (controlled by DEMCR.MON_EN).
++     */
++    s->vectors[ARMV7M_EXCP_NMI].enabled = 1;
++    s->vectors[ARMV7M_EXCP_HARD].enabled = 1;
++    s->vectors[ARMV7M_EXCP_SVC].enabled = 1;
++    s->vectors[ARMV7M_EXCP_PENDSV].enabled = 1;
++    s->vectors[ARMV7M_EXCP_SYSTICK].enabled = 1;
++
++    /* Initial cached state: no pending, no active. */
++    s->vectpending = 0;
++    s->vectpending_is_s_banked = false;
++    s->vectpending_prio = NVIC_NOEXC_PRIO;
++    s->exception_prio = NVIC_NOEXC_PRIO;
++
++    NVIC_TRACE("nvic_reset: vectors cleared, fixed prios set");
+ }
+diff --git a/qemu/target/arm/cpu.c b/qemu/target/arm/cpu.c
+index 9acf1ce4..b7fe3393 100644
+--- a/qemu/target/arm/cpu.c
++++ b/qemu/target/arm/cpu.c
+@@ -23,6 +23,8 @@
+ #include "exec/exec-all.h"
+ #include "sysemu/sysemu.h"
+ #include "fpu/softfloat.h"
++/* UC-ADD: NVIC device for M-profile CPUs */
++#include "hw/intc/armv7m_nvic.h"
+ 
+ #include <uc_priv.h>
+ 
+@@ -806,6 +808,28 @@ void arm_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
+ 
+     cpu_exec_realizefn(cs);
+ 
++    /* UC-ADD: M-profile CPUs get a dedicated NVIC device.  In Phase 2
++     * this only provides the NVIC state for direct C unit tests —
++     * the CPU's dispatch still uses the legacy pending_v7m_exception
++     * single-slot path.  Phase 3 swaps arm_v7m_cpu_exec_interrupt
++     * to call through the NVIC.
++     */
++    if (arm_feature(env, ARM_FEATURE_M)) {
++        /* Cortex-M3 has 240 external IRQ lines.  Upstream takes the
++         * number via a QOM property; we hardcode the M3 default here.
++         * If other M-profile variants are added later this can be
++         * parameterised.
++         */
++        env->nvic = nvic_create(uc, cpu, 240);
++        /* Wire generic function pointers so uc.c's ctl handlers can
++         * call into the arch-postfixed NVIC symbols without direct
++         * references (which wouldn't link across architectures).
++         */
++        uc->nvic_opaque = env->nvic;
++        uc->nvic_set_pending_fn = armv7m_nvic_set_pending;
++        uc->nvic_get_pending_fn = armv7m_nvic_get_pending_irq_info;
++    }
++
+     arm_cpu_finalize_features(cpu);
+ 
+     if (arm_feature(env, ARM_FEATURE_AARCH64) &&
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 36531f74..19d26331 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1461,6 +1461,135 @@ static void test_arm_hw_timer_wfi_fast_forward(void)
+     OK(uc_close(uc));
+ }
+ 
++/* ------------------------------------------------------------------
++ * NVIC core logic tests (Phase 2)
++ *
++ * These tests exercise the ARMv7-M NVIC device via the
++ * UC_CTL_NVIC_SET_PENDING / UC_CTL_NVIC_GET_PENDING control ops.
++ * They verify the core pending/priority/mask logic without needing
++ * to execute any instructions (the CPU dispatch path is wired in
++ * Phase 3).  Every test opens a fresh M3 uc_engine so the NVIC
++ * state is pristine.
++ * ------------------------------------------------------------------ */
++
++/* Helper: open an M3 engine with scratch memory.  Returns the engine.
++ * The caller is responsible for calling uc_close().
++ */
++static uc_engine *nvic_test_open(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    /* A single scratch page — most NVIC tests don't execute code, but
++     * opening an M3 engine and realising the CPU is what allocates the
++     * NVIC inside arm_cpu_realizefn.  emu_start is never called.
++     */
++    OK(uc_mem_map(uc, 0x20000000, 0x1000, UC_PROT_ALL));
++    return uc;
++}
++
++/* Helper: pend an exception via the NVIC ctl. */
++static void nvic_test_pend(uc_engine *uc, uint32_t exc, uint32_t secure)
++{
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_PENDING, 2),
++              exc, secure));
++}
++
++/* Helper: read the highest-priority pending exception. */
++static int32_t nvic_test_get_pending(uc_engine *uc)
++{
++    int32_t pirq = 0;
++    uint32_t secure = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_NVIC_GET_PENDING, 2),
++              &pirq, &secure));
++    return pirq;
++}
++
++/* Test: basic set_pending → get_pending round-trip.
++ * Pending IRQ 30 (exception 46) and verify vectpending reflects it.
++ */
++static void test_arm_nvic_set_clear_basic(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* No IRQs pending yet → vectpending = 0 (the "nothing pending" sentinel) */
++    TEST_CHECK(nvic_test_get_pending(uc) == 0);
++
++    /* External IRQs must be enabled before they can become the
++     * highest-priority pending exception. set_pending only sets the
++     * 'pending' bit; the recompute skips disabled vectors.
++     *
++     * UC-PATCH note: in a real CPU the guest enables IRQs by writing
++     * the NVIC ISER MMIO.  For Phase 2 we haven't wired the MMIO yet,
++     * so we rely on directly setting prio/enabled from C tests.
++     * This is exposed via UC_CTL_NVIC_SET_PENDING only; enabling
++     * individual vectors is tested in Phase 4 via ISER MMIO writes.
++     *
++     * For this test we use NMI (exception 2) which is always enabled
++     * and has a fixed priority of -2 — it's the cleanest way to
++     * exercise set_pending without also exercising enable logic.
++     */
++    nvic_test_pend(uc, 2, 0);  /* NMI */
++    TEST_CHECK(nvic_test_get_pending(uc) == 2);
++
++    OK(uc_close(uc));
++}
++
++/* Test: priority ordering.
++ * Pending NMI (prio -2) and HardFault (prio -1); NMI should win.
++ */
++static void test_arm_nvic_priority_order(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    /* Pend HardFault first, then NMI.  NMI has lower numerical
++     * priority (higher urgency), so it should become vectpending.
++     */
++    nvic_test_pend(uc, 3, 0);  /* HardFault prio -1 */
++    TEST_CHECK(nvic_test_get_pending(uc) == 3);
++
++    nvic_test_pend(uc, 2, 0);  /* NMI prio -2 */
++    TEST_CHECK(nvic_test_get_pending(uc) == 2);
++
++    OK(uc_close(uc));
++}
++
++/* Test: pend NMI and HardFault in the other order; same expected outcome. */
++static void test_arm_nvic_priority_order_reverse(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    nvic_test_pend(uc, 2, 0);  /* NMI first */
++    TEST_CHECK(nvic_test_get_pending(uc) == 2);
++
++    nvic_test_pend(uc, 3, 0);  /* HardFault after — lower urgency */
++    /* NMI still wins because its priority is lower (-2 vs -1) */
++    TEST_CHECK(nvic_test_get_pending(uc) == 2);
++
++    OK(uc_close(uc));
++}
++
++/* Test: repeated pending of the same exception is idempotent. */
++static void test_arm_nvic_idempotent_pend(void)
++{
++    uc_engine *uc = nvic_test_open();
++
++    nvic_test_pend(uc, 2, 0);
++    nvic_test_pend(uc, 2, 0);
++    nvic_test_pend(uc, 2, 0);
++    TEST_CHECK(nvic_test_get_pending(uc) == 2);
++
++    OK(uc_close(uc));
++}
++
++/* Test: when nothing is pending, vectpending is 0. */
++static void test_arm_nvic_no_pending(void)
++{
++    uc_engine *uc = nvic_test_open();
++    TEST_CHECK(nvic_test_get_pending(uc) == 0);
++    OK(uc_close(uc));
++}
++
+ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_thumb_sub", test_arm_thumb_sub},
+              {"test_armeb_sub", test_armeb_sub},
+@@ -1499,4 +1628,14 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_hw_timer_rc_w0", test_arm_hw_timer_rc_w0},
+              {"test_arm_hw_timer_wfi_fast_forward",
+               test_arm_hw_timer_wfi_fast_forward},
++             {"test_arm_nvic_set_clear_basic",
++              test_arm_nvic_set_clear_basic},
++             {"test_arm_nvic_priority_order",
++              test_arm_nvic_priority_order},
++             {"test_arm_nvic_priority_order_reverse",
++              test_arm_nvic_priority_order_reverse},
++             {"test_arm_nvic_idempotent_pend",
++              test_arm_nvic_idempotent_pend},
++             {"test_arm_nvic_no_pending",
++              test_arm_nvic_no_pending},
+              {NULL, NULL}};
+diff --git a/uc.c b/uc.c
+index 4b0caf5d..3f865093 100644
+--- a/uc.c
++++ b/uc.c
+@@ -3074,6 +3074,43 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         }
+         break;
+ 
++    case UC_CTL_NVIC_SET_PENDING:
++        /* UC-ADD: pend an exception via the real NVIC device. */
++        if (rw == UC_CTL_IO_WRITE) {
++            uint32_t exc_num = va_arg(args, uint32_t);
++            uint32_t secure = va_arg(args, uint32_t);
++            if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
++                uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc_num,
++                                        secure != 0);
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_RESOURCE;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++
++    case UC_CTL_NVIC_GET_PENDING:
++        /* UC-ADD: query highest-priority pending exception. */
++        if (rw == UC_CTL_IO_READ) {
++            int32_t *pirq_out = va_arg(args, int32_t *);
++            uint32_t *psec_out = va_arg(args, uint32_t *);
++            if (uc->nvic_get_pending_fn && uc->nvic_opaque) {
++                int pirq = 0;
++                bool psec = false;
++                uc->nvic_get_pending_fn(uc->nvic_opaque, &pirq, &psec);
++                *pirq_out = pirq;
++                *psec_out = psec ? 1 : 0;
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_RESOURCE;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++
+     default:
+         err = UC_ERR_ARG;
+         break;

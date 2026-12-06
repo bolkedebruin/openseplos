@@ -1,0 +1,111 @@
+From a621a42c3e05a14fa6bb6427ed645b32d84762d6 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 08:13:21 +0200
+Subject: [PATCH 11/45] Phase 6: add NVIC port README, finalize cleanup
+
+Document port origin (QEMU v9.2.0), UC-STRIP/ADD/PATCH tag convention,
+SysTick tick-source choice (instruction count), trace usage, and
+public API.
+
+Verification sweep:
+- No #if 0 blocks in m_helper.c, nvic, or systick files
+- No stray fprintf outside NVIC_TRACE/UC_TIMER_LOG macros
+- No TODO without upstream provenance in new code
+- pending_v7m_exception, timer_irq_inhibit, env->v7m.pending_irq:
+  all absent from live code
+- Clean build with and without -DUC_NVIC_TRACE -DUC_TIMER_TRACE
+- All 69 ARM unit tests pass
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ qemu/hw/intc/README.armv7m_nvic.md | 81 ++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+ create mode 100644 qemu/hw/intc/README.armv7m_nvic.md
+
+diff --git a/qemu/hw/intc/README.armv7m_nvic.md b/qemu/hw/intc/README.armv7m_nvic.md
+new file mode 100644
+index 00000000..3e985733
+--- /dev/null
++++ b/qemu/hw/intc/README.armv7m_nvic.md
+@@ -0,0 +1,81 @@
++# ARMv7-M NVIC — Unicorn fork port
++
++## Origin
++
++`armv7m_nvic.c` and `armv7m_nvic.h` are ported from **QEMU v9.2.0**
++(`hw/intc/armv7m_nvic.c`).
++
++To compare against upstream:
++
++```bash
++curl https://raw.githubusercontent.com/qemu/qemu/v9.2.0/hw/intc/armv7m_nvic.c \
++  > /tmp/upstream_nvic.c
++diff -u /tmp/upstream_nvic.c qemu/hw/intc/armv7m_nvic.c
++```
++
++## Deviation tags
++
++Every local change is marked with one of three inline tags
++immediately above the modified line:
++
++| Tag | Meaning |
++|-----|---------|
++| `UC-STRIP` | Removed upstream code (QOM, VMState, trace points, qemu_irq, MemoryRegionOps, GIC, sysresetreq) |
++| `UC-ADD` | New code added for Unicorn (entry points, NVIC_TRACE macro, MMIO wrappers) |
++| `UC-PATCH` | Upstream code modified in-place (void* API, function pointer wiring) |
++
++List all deviations:
++
++```bash
++grep -n 'UC-' qemu/hw/intc/armv7m_nvic.c
++```
++
++## SysTick
++
++`armv7m_systick.c` in `qemu/hw/timer/` is a minimal SysTick port.
++Its tick source is **instruction count** (via `uc->insns_executed`,
++incremented per translation block in `HELPER(check_exit_request)`),
++not wallclock timers.  This is a deliberate divergence from upstream
++tagged `UC-PATCH` — it makes emulation deterministic and matches the
++stashed UCTimer's tick source.
++
++## Tracing
++
++Two compile-time trace macros are available.  Both default OFF and
++compile to `((void)0)`:
++
++| Macro | Flag | Prefix | Defined in |
++|-------|------|--------|------------|
++| `NVIC_TRACE` | `-DUC_NVIC_TRACE` | `[NVIC]` | `qemu/include/hw/intc/armv7m_nvic.h` |
++| `UC_TIMER_LOG` | `-DUC_TIMER_TRACE` | `[TIM]` | `include/uc_priv.h` |
++
++Enable during build:
++
++```bash
++cmake --build build --target arm-softmmu -- CFLAGS="-DUC_NVIC_TRACE -DUC_TIMER_TRACE"
++```
++
++Run firmware — trace output on stderr shows the full lifecycle:
++
++```
++[NVIC] set_pending: irq=46 ...
++[TIM]  IRQ fire: exc=46 SR=0x7 DIER=0x7 CNT=...
++[NVIC] recompute: vectpending=46 ...
++```
++
++## Public API
++
++The NVIC exposes these entry points (declared in `armv7m_nvic.h`):
++
++| Function | Purpose |
++|----------|---------|
++| `nvic_create(uc, cpu, num_irq)` | Allocate and init an NVICState |
++| `nvic_reset(s)` | Reset to power-on state |
++| `nvic_mmio_read/write` | MMIO callbacks for `uc_mmio_map` |
++| `nvic_systick_tick(s, insns)` | Advance SysTick by instruction count |
++| `armv7m_nvic_set_pending(opaque, irq, secure)` | Pend an exception |
++| `armv7m_nvic_acknowledge_irq(opaque)` | Transition pending→active |
++| `armv7m_nvic_complete_irq(opaque, irq, secure)` | Deactivate after ISR |
++
++`m_helper.c` calls the `armv7m_nvic_*` functions directly.
++Python/external code uses `uc.ctl_nvic_set_pending(exc_num)`.

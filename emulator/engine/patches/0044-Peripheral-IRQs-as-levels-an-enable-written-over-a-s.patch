@@ -1,0 +1,1400 @@
+From 1d79ef6a26b36b9d746393c3907d4d0ffc6090fc Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:15:54 +0100
+Subject: [PATCH 44/45] Peripheral IRQs as levels (an enable written over a set
+ flag pends); CPUID settable
+
+Changes the timeline of both firmwares (C V1.43l: one more TIM2 tick at
+boot; both: fewer USART interrupts); CAN frame IDs and data are unchanged.
+
+On the chip a peripheral's interrupt request is a level, flag AND enable,
+which the NVIC pends on its rising edge and again at the handler's
+exception return while it is still high (and clearing the pending bit
+does not stick while it is high). The engine's models pended only at
+some events, so:
+- TIMx: an interrupt enabled in DIER while its flag was already set did
+  not pend (C V1.43l's TIM_TimeBaseInit sets UIF with its UG, URS clear,
+  then enables UIE: the chip interrupts at once, the engine waited for
+  the first update); a handler returning with its flag set did not run
+  again; a flag set by EGR never pended.
+- DMA: TCIE/HTIE/TEIE written while TCIF/HTIF/TEIF was set did not pend.
+- USART: CR1 already re-evaluated the line, but the model pended at every
+  re-evaluation (an RX push, a DR read or write, a CR1 write) instead of
+  on edges: a DR write in a handler that then cleared TXEIE left one
+  spurious handler run after every TX burst, and a handler that returned
+  without reading DR (RXNE still set) did not run again.
+
+Now:
+- NVIC: armv7m_nvic_set_irq_level (QEMU's set_irq_level, which the port
+  lacked) on uc->nvic_set_level_fn: pend on a rising edge, again at
+  exception return while high (QEMU's complete_irq already did), and an
+  ICPR write does not clear a line still high whose handler is not
+  running. Exceptions 1-15 used as a line (unit tests wire a timer to
+  NMI): rising edge only. UC_CTL_NVIC_SET_LEVEL (32) and the Python
+  ctl_nvic_set_level for models the host runs.
+- TIMx: the line is SR & DIER (UIF, CC1-4IF, TIF). Guest writes to DIER,
+  SR (rc_w0) and EGR take effect at the write (an internal write hook,
+  which f40bcdcf added for EGR), so the line follows at once; a guest
+  read of SR after a write in the same TB reads the register (an internal
+  read hook), not the value written. Host writes and the line are also
+  brought up to date at every catch-up while CEN is clear. EGR's TG sets
+  TIF.
+- DMA: the line per IRQ is the OR of its channels' flag AND enable,
+  updated after transfers, IFCR and CCR writes (and the UART's DMA RX
+  completion, which also used the wrong exception for DMA2 ch4/5 when
+  the IRQ is not shared).
+- USART: uart_update_irq drives the line (also on SR writes and IDLE).
+- CPUID (0xE000ED00) reads 0x410FC241 (Cortex-M4 r0p1), what the real
+  board's clone MCU returns (2026-11-25), instead of the hardcoded
+  0x412FC231 (Cortex-M3 r2p1, a genuine STM32F105); UC_CTL_NVIC_CPUID
+  (33) reads and sets it (Python ctl_nvic_cpuid / ctl_set_nvic_cpuid).
+  The CPU model is unchanged. Neither firmware nor the bootloader reads
+  CPUID: the runs below are identical with either value.
+- Not changed (listed): the ADC raises no interrupt at all (EOC pinned 1;
+  C V1.43l's ADC1_2 vector is a fault trap and Rust has none); DMA sets
+  no HTIF and, in circular mode, no TCIF at the wrap; USART TXE/TC are
+  pinned 1 (instant transmit). Host (Python) models still pend by pulse:
+  bxCAN (it re-pends level-style by polling), EXTI (PR set with IMR
+  clear, then IMR set, does not pend), seplos_emu's Python DMA class.
+
+Measured (seplos_emu 872ade7; this commit vs f40bcdcf):
+- C V1.43l, 60 s: SMA 880 / Pylon 769 frames, the same IDs and data in
+  the same order. One more TIM2 interrupt at boot (0.034009 s, the UG's
+  UIF once UIE and the NVIC enable it), so its TIM2-counted schedule runs
+  1 ms earlier: SMA every frame -1.0 ms (-0.99 to -1.08; first 0x351 at
+  5.1340 s, was 5.1350); Pylon's first 3 frames -1 ms, then its slots fall on the same
+  times again (x.3221 / x.8221 s, within 5 us). 0x351 every 1000.0 ms.
+  Over 40 s Pylon: USART2 4251 -> 3858 and USART3 4551 -> 4116 handler
+  runs, one less per TX burst (the spurious run after the burst).
+- Rust main 0b7a3ef (opt "s", fat LTO), 60 s: SMA 1192 / Pylon 853
+  frames, the same IDs and data; times identical until the first
+  divergence at 3.8168 s (one USART3 handler run less, the BLE module's
+  TX burst end), then -13.7 to +4.6 ms over the run. In 20 s: USART3
+  3300 -> 3242 runs, TIM4 25879 -> 25863 (timing), DMA and USART2
+  unchanged. 1 ms task: no gap over 10 ms, max lateness 2.2-2.6 ms.
+- app_parity --phase all, absolute --rust (main 0b7a3ef): the same JSON
+  as f40bcdcf (273 same, 5 different, the known ones).
+
+Tests: new test_arm_tim_level_irq (CC1IE written over CC1IF pends at the
+write; a handler leaving CC1IF set runs again; one clearing it runs once),
+test_arm_dma_enable_with_flag_set, test_arm_uart_level_rxne,
+test_arm_nvic_set_level_ctl and test_arm_nvic_cpuid; the first three fail
+on f40bcdcf. Changed to
+the chip's behaviour: test_arm_tim23_* (one interrupt at the start: the
+UG's UIF with UIE on), test_arm_tim_egr_at_write and
+test_arm_wfx_event_in_tb (a handler that clears every flag; a UG without
+URS while UIE is on interrupts), test_arm_uart5_c_model_tx (its handler
+now clears TXEIE on an empty ring, as embassy's BufferedUart does: with
+TXEIE left set the line stays high on the chip too; phase A resumes at
+the PC instead of address 0). All ARM tests pass (test_arm, the
+test_arm_* binaries); test_ctl and test_mem fail in the ARM-only build as
+before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bindings/python/unicorn/unicorn_const.py      |   2 +
+ .../python/unicorn/unicorn_py3/unicorn.py     |  27 ++
+ include/uc_priv.h                             |  76 +++--
+ include/unicorn/unicorn.h                     |  12 +
+ qemu/aarch64.h                                |   3 +
+ qemu/arm.h                                    |   3 +
+ qemu/hw/intc/armv7m_nvic.c                    |  66 +++-
+ qemu/hw/stm32/stm32_dma.c                     |  53 ++--
+ qemu/hw/stm32/stm32_uart.c                    |  54 ++--
+ qemu/include/hw/intc/armv7m_nvic.h            |   9 +
+ qemu/include/hw/stm32_dma.h                   |   5 +
+ qemu/target/arm/cpu.c                         |   3 +
+ qemu/target/arm/cpu.h                         |   4 +
+ tests/unit/test_arm.c                         | 291 ++++++++++++++++--
+ tests/unit/test_arm_uart5_c_model_tx.c        |  37 ++-
+ uc.c                                          | 128 ++++++--
+ 16 files changed, 640 insertions(+), 133 deletions(-)
+
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index 8b8eac8a..90d90515 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -162,6 +162,8 @@ UC_CTL_ADC_PUSH_SAMPLES = 28
+ UC_CTL_NVIC_SYSRESETREQ = 29
+ UC_CTL_UC_ICOUNT = 30
+ UC_CTL_WAKE_DEADLINE = 31
++UC_CTL_NVIC_SET_LEVEL = 32
++UC_CTL_NVIC_CPUID = 33
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
+ 
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 0ae69c3e..3a9e718f 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -1522,6 +1522,33 @@ class Uc(RegStateManager):
+             (ctypes.c_uint32, int(bool(secure)))
+         )
+ 
++    def ctl_nvic_set_level(self, exc_num: int, level: bool) -> None:
++        """UC-ADD: drive a level-sensitive external interrupt line (a
++        peripheral model in the host: flag AND enable).  The NVIC pends
++        it on the rising edge and, while it stays high, again when its
++        handler returns, as on the chip.
++
++        Args:
++            exc_num: 16 + IRQn.
++            level: the line, True while asserted.
++        """
++        self.__ctl_w(uc.UC_CTL_NVIC_SET_LEVEL,
++            (ctypes.c_uint32, exc_num),
++            (ctypes.c_uint32, int(bool(level)))
++        )
++
++    def ctl_set_nvic_cpuid(self, cpuid: int) -> None:
++        """UC-ADD: the value the CPUID register (0xE000ED00) reads.
++        Default 0x410FC241 (Cortex-M4 r0p1, the Seplos board's clone MCU);
++        a genuine STM32F105 reads 0x412FC231 (Cortex-M3 r2p1)."""
++        self.__ctl_w(uc.UC_CTL_NVIC_CPUID, (ctypes.c_uint32, cpuid))
++
++    def ctl_nvic_cpuid(self) -> int:
++        """UC-ADD: the value the CPUID register reads."""
++        v = ctypes.c_uint32(0)
++        self.ctl(uc.UC_CTL_NVIC_CPUID, uc.UC_CTL_IO_READ, ctypes.byref(v))
++        return v.value
++
+     def ctl_nvic_get_pending(self):
+         """Return (irq, targets_secure) for the highest-priority pending
+         exception, or (0, False) if nothing is pending.  Primarily for
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 4a84565e..580e47cd 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -311,8 +311,12 @@ typedef struct UCTimer {
+                               // preloaded: loaded by an update event)
+     uint32_t arr_act;         // UC-ADD: ARR in force when CR1.ARPE
+     bool active;              // Timer is configured and RAM pointer resolved
+-    bool egr_done;            // UC-ADD: the EGR write hook applied the value
+-                              // EGR still holds (uc_timer_egr_write)
++    bool egr_done;            // UC-ADD: the register write hook applied the
++                              // value EGR still holds (uc_timer_reg_write)
++    bool sr_done;             // UC-ADD: likewise for SR (rc_w0): last_sr is
++                              // the register, SR's RAM the value written
++    bool irq_level;           // UC-ADD: the interrupt line (SR & DIER) as
++                              // last given to the NVIC
+ } UCTimer;
+ 
+ // UC-ADD: the general-purpose timers the engine runs (TIM2, TIM3, TIM4):
+@@ -386,6 +390,9 @@ struct uc_struct {
+      * first argument.  NULL if the CPU isn't M-profile.
+      */
+     void (*nvic_set_pending_fn)(void *nvic, int exc, bool secure);
++    /* UC-ADD: a peripheral model's level-sensitive IRQ line (exception
++     * number); the peripheral models drive their IRQs through this. */
++    void (*nvic_set_level_fn)(void *nvic, int exc, bool level);
+     void (*nvic_get_pending_fn)(void *nvic, int *pirq, bool *ptargets_secure);
+     int  (*nvic_vectpending_fn)(void *nvic, bool *ptargets_secure);
+     bool (*nvic_can_take_pending_fn)(void *nvic);
+@@ -396,6 +403,9 @@ struct uc_struct {
+      * run loop after every TB to advance the instruction-count
+      * SysTick clock. */
+     void (*nvic_systick_tick_fn)(void *nvic);
++    /* UC-ADD: the CPUID register (UC_CTL_NVIC_CPUID) */
++    uint32_t (*nvic_get_cpuid_fn)(void *nvic);
++    void (*nvic_set_cpuid_fn)(void *nvic, uint32_t cpuid);
+     void *nvic_opaque;   /* cached env->nvic; NULL if non-M CPU */
+ 
+     /* Hardware timer peripherals — driven by the emulated clock, fire
+@@ -767,12 +777,38 @@ static inline bool uc_any_timer_running(struct uc_struct *uc)
+     return false;
+ }
+ 
+-// Process firmware writes to SR (rc_w0) without advancing CNT.
++// UC-ADD: the timer's interrupt line: an SR flag set while its DIER
++// enable is set (UIF/UIE, CCxIF/CCxIE, TIF/TIE), a level on the NVIC
++// (nvic_set_level_fn): pended on the rising edge, and again at the
++// handler's exception return while still high.  So enabling an interrupt
++// whose flag is already set pends it, as on the chip.
++#define UC_TIMER_IRQ_FLAGS 0x5Fu
++static inline void uc_timer_set_level(struct uc_struct *uc, UCTimer *t,
++                                      uint32_t sr, uint32_t dier)
++{
++    bool level = (sr & dier & UC_TIMER_IRQ_FLAGS) != 0;
++    if (level != t->irq_level) {
++        t->irq_level = level;
++        UC_TIMER_LOG("IRQ line %d: exc=%u SR=0x%X DIER=0x%X CNT=%u",
++                     level, t->irq_num, sr, dier, t->regs[UC_TIMER_CNT / 4]);
++        if (uc->nvic_set_level_fn && uc->nvic_opaque) {
++            uc->nvic_set_level_fn(uc->nvic_opaque, (int)t->irq_num, level);
++        }
++    }
++}
++
++// Process firmware writes to SR (rc_w0) without advancing CNT.  A guest
++// write was applied at the write (uc_timer_reg_write in uc.c): SR's RAM
++// still holds the value written and gets the register's.  A host write
++// (uc_mem_write, no hook) is decoded here as before.
+ static inline void uc_timer_process_sr(UCTimer *t)
+ {
+     volatile uint32_t *r = t->regs;
+     uint32_t raw_sr = r[UC_TIMER_SR / 4];
+-    if (raw_sr != t->last_sr) {
++    if (t->sr_done) {
++        t->sr_done = false;
++        r[UC_TIMER_SR / 4] = t->last_sr;
++    } else if (raw_sr != t->last_sr) {
+         if (raw_sr & ~0x1Fu) {
+             uint32_t clean_sr = t->last_sr & raw_sr;
+             UC_TIMER_LOG("SR rc_w0: raw=0x%08X last=0x%08X -> clean=0x%08X",
+@@ -788,11 +824,11 @@ static inline void uc_timer_process_sr(UCTimer *t)
+ // UC-ADD: an EGR value takes effect, with `cr1` the CR1 of the moment it
+ // was written: UG re-initialises the counter and the prescaler counter,
+ // loads the PSC and ARR preloads and sets UIF unless CR1.URS; CCxG sets
+-// CCxIF.  As before, a flag set here does not pend the interrupt.
++// CCxIF, TG sets TIF.  The caller updates the interrupt line.
+ static inline void uc_timer_egr(UCTimer *t, uint32_t egr, uint32_t cr1)
+ {
+     volatile uint32_t *r = t->regs;
+-    uint32_t flags = egr & 0x1F;
++    uint32_t flags = egr & UC_TIMER_IRQ_FLAGS;
+     if ((egr & 1) && (cr1 & UC_TIMER_CR1_URS)) {
+         flags &= ~1u;  /* UG with URS: no UIF */
+     }
+@@ -806,10 +842,11 @@ static inline void uc_timer_egr(UCTimer *t, uint32_t egr, uint32_t cr1)
+     }
+ }
+ 
+-// Process firmware writes to SR (rc_w0) and EGR without advancing CNT.
+-// A guest's EGR write was applied at the write (uc_timer_egr_write in
+-// uc.c); one by the host (uc_mem_write, no hook) is applied here.
+-static inline void uc_timer_process_sr_egr(UCTimer *t)
++// Process firmware writes to SR (rc_w0) and EGR without advancing CNT, and
++// bring the interrupt line up to date (a host write of DIER is seen here).
++// A guest's writes were applied at the write (uc_timer_reg_write in uc.c);
++// the host's (uc_mem_write, no hook) are applied here.
++static inline void uc_timer_process_sr_egr(struct uc_struct *uc, UCTimer *t)
+ {
+     volatile uint32_t *r = t->regs;
+     uc_timer_process_sr(t);
+@@ -824,9 +861,10 @@ static inline void uc_timer_process_sr_egr(UCTimer *t)
+             uc_timer_egr(t, egr, r[UC_TIMER_CR1 / 4]);
+         }
+     }
++    uc_timer_set_level(uc, t, t->last_sr, r[UC_TIMER_DIER / 4]);
+ }
+ 
+-// Advance CNT by exactly `ticks`, set SR flags, pend IRQ.
++// Advance CNT by exactly `ticks`, set SR flags, update the IRQ line.
+ // Caller ensures ticks <= ticks_to_next_event (no multi-wrap).
+ static inline void uc_timer_step(struct uc_struct *uc, UCTimer *t,
+                                  uint32_t ticks)
+@@ -873,15 +911,7 @@ static inline void uc_timer_step(struct uc_struct *uc, UCTimer *t,
+     }
+ 
+     if (sr_new) {
+-        uint32_t dier = r[UC_TIMER_DIER / 4];
+-        if (r[UC_TIMER_SR / 4] & dier & 0x1F) {
+-            UC_TIMER_LOG("IRQ fire: exc=%u SR=0x%X DIER=0x%X CNT=%u",
+-                         t->irq_num, r[UC_TIMER_SR / 4],
+-                         dier, r[UC_TIMER_CNT / 4]);
+-            if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
+-                uc->nvic_set_pending_fn(uc->nvic_opaque, t->irq_num, false);
+-            }
+-        }
++        uc_timer_set_level(uc, t, t->last_sr, r[UC_TIMER_DIER / 4]);
+     }
+ }
+ 
+@@ -903,7 +933,7 @@ static inline void uc_timer_advance(struct uc_struct *uc, UCTimer *t,
+     volatile uint32_t *r = t->regs;
+     if (!(r[UC_TIMER_CR1 / 4] & 1)) return;
+ 
+-    uc_timer_process_sr_egr(t);
++    uc_timer_process_sr_egr(uc, t);
+ 
+     // Convert instructions to timer ticks
+     uint32_t psc = t->psc_act + 1;
+@@ -919,7 +949,7 @@ static inline void uc_timer_advance(struct uc_struct *uc, UCTimer *t,
+     // Cap iterations to avoid infinite loop if ticks_to_event returns 0.
+     int max_iter = 256;  // enough for one full ARR cycle with 4 CCR matches
+     while (ticks_remaining > 0 && max_iter-- > 0) {
+-        uc_timer_process_sr_egr(t);  // ISR may have cleared flags
++        uc_timer_process_sr_egr(uc, t);  // ISR may have cleared flags
+         uint32_t to_event = uc_timer_ticks_to_event(t);
+         if (to_event == 0) to_event = uc_timer_arr(t) + 1;  // safety
+         uint32_t step = (ticks_remaining < to_event) ? ticks_remaining : to_event;
+@@ -957,6 +987,8 @@ static inline void uc_clock_sync(struct uc_struct *uc)
+         if (!t->active) {
+             continue;
+         }
++        /* UC-ADD: host writes and the IRQ line, also while CEN is clear */
++        uc_timer_process_sr_egr(uc, t);
+         while (dt > UINT32_MAX) {
+             uc_timer_advance(uc, t, UINT32_MAX);
+             dt -= UINT32_MAX;
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index 753ba103..d4541de1 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -716,6 +716,18 @@ typedef enum uc_control_type {
+     // Write: @args = (uint64_t cycles); UINT64_MAX clears it.
+     // Read: @args = (uint64_t *cycles); UINT64_MAX when none is set.
+     UC_CTL_WAKE_DEADLINE,
++    // UC-ADD: a level-sensitive external interrupt line, for a peripheral
++    // model the host runs: the NVIC pends it on the rising edge and, while
++    // it is still high, again at its handler's exception return.
++    // Write: @args = (uint32_t exception_number (16 + IRQn), uint32_t level)
++    UC_CTL_NVIC_SET_LEVEL,
++    // UC-ADD: the value the CPUID register (0xE000ED00) reads.  Default
++    // 0x410FC241 (Cortex-M4 r0p1: the Seplos board's clone MCU); a genuine
++    // STM32F105 reads 0x412FC231 (Cortex-M3 r2p1).  The CPU model itself
++    // is unchanged.
++    // Write: @args = (uint32_t cpuid)
++    // Read: @args = (uint32_t *cpuid)
++    UC_CTL_NVIC_CPUID,
+ } uc_control_type;
+ 
+ /*
+diff --git a/qemu/aarch64.h b/qemu/aarch64.h
+index 730c8469..64d04bcd 100644
+--- a/qemu/aarch64.h
++++ b/qemu/aarch64.h
+@@ -1616,11 +1616,14 @@
+ #define armv7m_nvic_get_ready_status armv7m_nvic_get_ready_status_aarch64
+ #define armv7m_nvic_raw_execution_priority armv7m_nvic_raw_execution_priority_aarch64
+ #define armv7m_nvic_can_take_pending_exception armv7m_nvic_can_take_pending_exception_aarch64
++#define armv7m_nvic_set_irq_level armv7m_nvic_set_irq_level_aarch64
+ #define nvic_create nvic_create_aarch64
+ #define nvic_reset nvic_reset_aarch64
+ #define nvic_mmio_read nvic_mmio_read_aarch64
+ #define nvic_mmio_write nvic_mmio_write_aarch64
+ #define nvic_systick_tick nvic_systick_tick_aarch64
++#define nvic_get_cpuid nvic_get_cpuid_aarch64
++#define nvic_set_cpuid nvic_set_cpuid_aarch64
+ #define helper_v7m_preserve_fp_state helper_v7m_preserve_fp_state_aarch64
+ #define write_v7m_exception write_v7m_exception_aarch64
+ #define helper_v7m_bxns helper_v7m_bxns_aarch64
+diff --git a/qemu/arm.h b/qemu/arm.h
+index 8bfd7d23..33636c38 100644
+--- a/qemu/arm.h
++++ b/qemu/arm.h
+@@ -1542,11 +1542,14 @@
+ #define armv7m_nvic_get_ready_status armv7m_nvic_get_ready_status_arm
+ #define armv7m_nvic_raw_execution_priority armv7m_nvic_raw_execution_priority_arm
+ #define armv7m_nvic_can_take_pending_exception armv7m_nvic_can_take_pending_exception_arm
++#define armv7m_nvic_set_irq_level armv7m_nvic_set_irq_level_arm
+ #define nvic_create nvic_create_arm
+ #define nvic_reset nvic_reset_arm
+ #define nvic_mmio_read nvic_mmio_read_arm
+ #define nvic_mmio_write nvic_mmio_write_arm
+ #define nvic_systick_tick nvic_systick_tick_arm
++#define nvic_get_cpuid nvic_get_cpuid_arm
++#define nvic_set_cpuid nvic_set_cpuid_arm
+ #define helper_v7m_preserve_fp_state helper_v7m_preserve_fp_state_arm
+ #define write_v7m_exception write_v7m_exception_arm
+ #define helper_v7m_bxns helper_v7m_bxns_arm
+diff --git a/qemu/hw/intc/armv7m_nvic.c b/qemu/hw/intc/armv7m_nvic.c
+index cd40ebac..b668e883 100644
+--- a/qemu/hw/intc/armv7m_nvic.c
++++ b/qemu/hw/intc/armv7m_nvic.c
+@@ -597,6 +597,46 @@ void armv7m_nvic_set_pending(void *opaque, int irq, bool secure)
+     do_armv7m_nvic_set_pending(opaque, irq, secure, false);
+ }
+ 
++/*
++ * UC-ADD: an external interrupt line that a peripheral model holds at
++ * `level` (QEMU's set_irq_level; Unicorn's port has no qdev GPIO lines).
++ * As for a level-sensitive interrupt on the NVIC, the pending state is
++ * latched on a rising edge and, while the line is still high, again at
++ * the handler's exception return (armv7m_nvic_complete_irq).  So a flag
++ * that is already set when software enables its interrupt pends it, and
++ * a handler that returns without clearing its flag runs again.  `exc` is
++ * the exception number (16 + IRQ).
++ */
++void armv7m_nvic_set_irq_level(void *opaque, int exc, bool level)
++{
++    NVICState *s = (NVICState *)opaque;
++    VecInfo *vec;
++
++    if (exc > 0 && exc < NVIC_FIRST_IRQ) {
++        /* an internal exception as a peripheral's line (unit tests wire
++         * a timer to NMI): pended on the rising edge only */
++        uint32_t bit = 1u << exc;
++        bool was = (s->uc_internal_level & bit) != 0;
++        if (level && !was) {
++            s->uc_internal_level |= bit;
++            armv7m_nvic_set_pending(s, exc, false);
++        } else if (!level) {
++            s->uc_internal_level &= ~bit;
++        }
++        return;
++    }
++    if (exc < NVIC_FIRST_IRQ || exc >= s->num_irq) {
++        return;
++    }
++    vec = &s->vectors[exc];
++    if (level != (vec->level != 0)) {
++        vec->level = level;
++        if (level) {
++            armv7m_nvic_set_pending(s, exc, false);
++        }
++    }
++}
++
+ void armv7m_nvic_set_pending_derived(void *opaque, int irq, bool secure)
+ {
+     do_armv7m_nvic_set_pending(opaque, irq, secure, true);
+@@ -865,6 +905,17 @@ bool armv7m_nvic_get_ready_status(void *opaque, int irq, bool secure)
+  * Unicorn entry points (UC-ADD)
+  * ------------------------------------------------------------------ */
+ 
++/* UC-ADD: the CPUID register's value (UC_CTL_NVIC_CPUID). */
++uint32_t nvic_get_cpuid(void *opaque)
++{
++    return ((NVICState *)opaque)->cpuid;
++}
++
++void nvic_set_cpuid(void *opaque, uint32_t cpuid)
++{
++    ((NVICState *)opaque)->cpuid = cpuid;
++}
++
+ NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq)
+ {
+     NVICState *s = g_new0(NVICState, 1);
+@@ -880,6 +931,7 @@ NVICState *nvic_create(struct uc_struct *uc, ARMCPU *cpu, uint32_t num_irq)
+      * default to 8.  CPU init in Phase 3 can override this.
+      */
+     s->num_prio_bits = 8;
++    s->cpuid = NVIC_DEFAULT_CPUID;
+     nvic_reset(s);
+     NVIC_TRACE("nvic_create: num_irq=%u num_prio_bits=%u",
+                s->num_irq, s->num_prio_bits);
+@@ -896,6 +948,7 @@ void nvic_reset(NVICState *s)
+     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
+     memset(s->itns, 0, sizeof(s->itns));
+     memset(s->prigroup, 0, sizeof(s->prigroup));
++    s->uc_internal_level = 0;
+ 
+     /* Architecturally fixed priorities (v7M ARM ARM B1.5.4). */
+     s->vectors[ARMV7M_EXCP_RESET].prio = -3;
+@@ -1222,9 +1275,10 @@ static uint32_t nvic_sysreg_read32(NVICState *s, uint32_t offset)
+         return s->syst_calib;
+ 
+     case SCS_CPUID:
+-        /* Cortex-M3 r2p1.  Implementer 0x41 (ARM), variant 2,
+-         * architecture 0xF (ARMv7-M), part 0xC23, revision 1. */
+-        return 0x412FC231;
++        /* UC-ADD: settable (UC_CTL_NVIC_CPUID); by default the Seplos
++         * board's clone, 0x410FC241 (Cortex-M4 r0p1), not the Cortex-M3
++         * r2p1 (0x412FC231) of a genuine STM32F105 the port returned. */
++        return s->cpuid;
+ 
+     case SCS_ICSR: {
+         uint32_t v = 0;
+@@ -1366,7 +1420,11 @@ static void nvic_sysreg_write32(NVICState *s, uint32_t offset, uint32_t value)
+             } else if (set_pending) {
+                 do_armv7m_nvic_set_pending(s, exc, false, false);
+                 /* set_pending → already nvic_irq_update inside */
+-            } else if (clear_pending && vec->pending) {
++            } else if (clear_pending && vec->pending &&
++                       !(vec->level && !vec->active)) {
++                /* UC-ADD: a level-sensitive line still asserted (and its
++                 * handler not running) is pended again at once, as the
++                 * NVIC samples it: clearing it does not stick. */
+                 vec->pending = 0;
+                 changed = true;
+             }
+diff --git a/qemu/hw/stm32/stm32_dma.c b/qemu/hw/stm32/stm32_dma.c
+index c2f3ec6e..0f5a21ef 100644
+--- a/qemu/hw/stm32/stm32_dma.c
++++ b/qemu/hw/stm32/stm32_dma.c
+@@ -6,7 +6,7 @@
+  *
+  * Transfers execute synchronously on CCR.EN rising edge.
+  * Memory access uses uc_mem_read/uc_mem_write from the public API.
+- * IRQ pending uses nvic_set_pending_fn from uc_struct.
++ * IRQ lines are levels on the NVIC (nvic_set_level_fn from uc_struct).
+  *
+  * UC-ADD: entirely new file for the Unicorn fork.
+  * SPDX-License-Identifier: GPL-2.0-or-later
+@@ -81,34 +81,47 @@ static UCADCState *find_adc_for_paddr(UCDMAState *s, uint32_t paddr)
+     return NULL;
+ }
+ 
+-/* Raise TEIF (transfer error) and pend IRQ if TEIE set; clear EN */
++/* UC-ADD: whether channel ch asserts its interrupt: TCIF/HTIF/TEIF with
++ * TCIE/HTIE/TEIE (the ISR nibble and CCR bits 1-3 line up). */
++static bool dma_channel_irq(UCDMAState *s, uint32_t ch)
++{
++    return ((s->isr >> (ch * 4)) & s->channels[ch].ccr & 0xEu) != 0;
++}
++
++void stm32_dma_update_irq(UCDMAState *s)
++{
++    struct uc_struct *uc = s->uc;
++    if (!uc || !uc->nvic_set_level_fn || !uc->nvic_opaque) return;
++    for (uint32_t ch = 0; ch < s->num_channels; ch++) {
++        uint32_t exc = dma_irq_exc(s, (int)ch);
++        bool level = false;
++        for (uint32_t k = 0; k < s->num_channels; k++) {
++            if (dma_irq_exc(s, (int)k) == exc && dma_channel_irq(s, k)) {
++                level = true;
++            }
++        }
++        uc->nvic_set_level_fn(uc->nvic_opaque, (int)exc, level);
++    }
++}
++
++/* Raise TEIF (transfer error), clear EN; the IRQ if TEIE */
+ static void dma_signal_error(UCDMAState *s, int ch, uint32_t ccr)
+ {
+     UCDMAChannel *c = &s->channels[ch];
++    (void)ccr;
+     s->isr |= (DMA_ISR_TEIF << (ch * 4)) | (DMA_ISR_GIF << (ch * 4));
+     c->ccr &= ~DMA_CCR_EN;
+-    if (ccr & DMA_CCR_TEIE) {
+-        uint32_t exc = dma_irq_exc(s, ch);
+-        struct uc_struct *uc = s->uc;
+-        if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
+-            uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc, false);
+-        }
+-    }
++    stm32_dma_update_irq(s);
+ }
+ 
+-/* Raise TCIF and pend IRQ if TCIE set; clear EN */
++/* Raise TCIF, clear EN; the IRQ if TCIE */
+ static void dma_signal_complete(UCDMAState *s, int ch, uint32_t ccr)
+ {
+     UCDMAChannel *c = &s->channels[ch];
++    (void)ccr;
+     s->isr |= (DMA_ISR_TCIF << (ch * 4)) | (DMA_ISR_GIF << (ch * 4));
+     c->ccr &= ~DMA_CCR_EN;
+-    if (ccr & DMA_CCR_TCIE) {
+-        uint32_t exc = dma_irq_exc(s, ch);
+-        struct uc_struct *uc = s->uc;
+-        if (uc->nvic_set_pending_fn && uc->nvic_opaque) {
+-            uc->nvic_set_pending_fn(uc->nvic_opaque, (int)exc, false);
+-        }
+-    }
++    stm32_dma_update_irq(s);
+ }
+ 
+ /* Execute a synchronous DMA transfer for one channel */
+@@ -294,7 +307,7 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+ 
+     if (offset == STM32_DMA_ISR) return; /* read-only */
+ 
+-    /* IFCR: write-1-to-clear ISR bits. NO reassertion.
++    /* IFCR: write-1-to-clear ISR bits (the IRQ line follows).
+      * Per RM0008 13.4.2, writing 1 to CGIFx (bit 0 of channel group)
+      * also clears CTCIFx/CHTIFx/CTEIFx of that channel.  Expand each
+      * CGIFx bit in the write value to the full 4-bit channel mask. */
+@@ -307,6 +320,7 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+             }
+         }
+         s->isr &= ~clear_mask;
++        stm32_dma_update_irq(s);
+         return;
+     }
+ 
+@@ -330,6 +344,9 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+                 c->ndtr_reload = c->cndtr;
+                 dma_do_transfer(s, (int)ch);
+             }
++            /* UC-ADD: an enable written while its flag is set raises
++             * the IRQ, one cleared lowers it. */
++            stm32_dma_update_irq(s);
+             break;
+         }
+         case 0x04: c->cndtr = val32; break;
+diff --git a/qemu/hw/stm32/stm32_uart.c b/qemu/hw/stm32/stm32_uart.c
+index 94ec9f78..03521038 100644
+--- a/qemu/hw/stm32/stm32_uart.c
++++ b/qemu/hw/stm32/stm32_uart.c
+@@ -22,29 +22,30 @@ static inline void uart_rx_push(UCUARTState *s, uint8_t byte)
+     s->rx_count++;
+ }
+ 
+-/* Re-evaluate which UART IRQ sources are active and pend the NVIC line
+- * if any enabled source asserts.  Models the level-sensitive behaviour
+- * of the real STM32 USART, where RXNE+RXNEIE / TXE+TXEIE / TC+TCIE /
+- * IDLE+IDLEIE all keep the IRQ asserted as long as the underlying
+- * condition stays true.  Without this, after an ISR ACKs the NVIC and
+- * returns, an unprocessed-FIFO byte (RXNE still high) or an unfinished
+- * SW TX ring (TXEIE still set, TXE always 1 in this model) would never
+- * re-fire the IRQ, and per-byte ISR draining would stall.
++/* The USART's interrupt line: RXNE+RXNEIE / TXE+TXEIE / TC+TCIE /
++ * IDLE+IDLEIE, level-sensitive as on the real STM32 USART: the line stays
++ * asserted as long as the condition is true.  UC-ADD: a level on the NVIC
++ * (nvic_set_level_fn), which pends on the rising edge and again at the
++ * handler's exception return while still high, so an unprocessed FIFO
++ * byte (RXNE still high) or an unfinished SW TX ring (TXEIE still set,
++ * TXE always 1 in this model) re-runs the handler, and an enable written
++ * while its flag is set pends at once.  It used to pend at every
++ * re-evaluation instead (DR read/write, CR1 write, RX push), also while
++ * the handler had already cleared the condition.
+  *
+  * Call from any place that changes RX FIFO occupancy, IDLE state, CR1,
+  * or completes a TX byte. */
+ static inline void uart_update_irq(UCUARTState *s)
+ {
+-    bool fire = false;
+-    if ((s->cr1 & USART_CR1_RXNEIE) && s->rx_count > 0) fire = true;
+-    if ((s->cr1 & USART_CR1_IDLEIE) && (s->sr & USART_SR_IDLE)) fire = true;
+-    /* TXE / TC are pinned to 1 by mmio_read; their IEs alone gate firing. */
+-    if (s->cr1 & USART_CR1_TXEIE) fire = true;
+-    if (s->cr1 & USART_CR1_TCIE)  fire = true;
++    bool level = false;
++    if ((s->cr1 & USART_CR1_RXNEIE) && s->rx_count > 0) level = true;
++    if ((s->cr1 & USART_CR1_IDLEIE) && (s->sr & USART_SR_IDLE)) level = true;
++    /* TXE / TC are pinned to 1 by mmio_read; their IEs alone gate it. */
++    if (s->cr1 & USART_CR1_TXEIE) level = true;
++    if (s->cr1 & USART_CR1_TCIE)  level = true;
+ 
+-    if (fire && s->uc && s->uc->nvic_set_pending_fn && s->uc->nvic_opaque) {
+-        s->uc->nvic_set_pending_fn(s->uc->nvic_opaque,
+-                                    (int)s->irq_exc, false);
++    if (s->uc && s->uc->nvic_set_level_fn && s->uc->nvic_opaque) {
++        s->uc->nvic_set_level_fn(s->uc->nvic_opaque, (int)s->irq_exc, level);
+     }
+ }
+ 
+@@ -125,6 +126,7 @@ void stm32_uart_mmio_write(struct uc_struct *uc, uint64_t offset,
+     switch (offset) {
+     case STM32_USART_SR:
+         s->sr &= (uint32_t)value; /* rc_w0 clearing */
++        uart_update_irq(s);       /* UC-ADD: IDLE cleared lowers the line */
+         break;
+     case STM32_USART_DR: {
+         /* TX byte: push to TX FIFO for Python to collect */
+@@ -227,18 +229,10 @@ void stm32_uart_push_rx(UCUARTState *s, const uint8_t *data, uint32_t len)
+                 c->cndtr -= n;
+                 /* Raise TC on drain so non-IDLE DMA consumers see completion. */
+                 if (c->cndtr == 0) {
+-                    uint32_t ccr_before = c->ccr;
+                     dma->isr |= (DMA_ISR_TCIF << (chi * 4)) |
+                                 (DMA_ISR_GIF  << (chi * 4));
+                     c->ccr &= ~DMA_CCR_EN;
+-                    if ((ccr_before & DMA_CCR_TCIE) &&
+-                        uc->nvic_set_pending_fn && uc->nvic_opaque) {
+-                        uint32_t exc = (dma->num_channels == 5 && chi >= 3)
+-                                           ? dma->irq_ch45_shared
+-                                           : (dma->irq_base + chi);
+-                        uc->nvic_set_pending_fn(uc->nvic_opaque,
+-                                                 (int)exc, false);
+-                    }
++                    stm32_dma_update_irq(dma);  /* UC-ADD: the IRQ line */
+                 }
+             }
+             return;  /* Data went to DMA memory, not FIFO */
+@@ -272,11 +266,5 @@ uint32_t stm32_uart_pop_tx(UCUARTState *s, uint8_t *buf, uint32_t max_len)
+ void stm32_uart_set_idle(UCUARTState *s)
+ {
+     s->sr |= USART_SR_IDLE;
+-
+-    if (s->cr1 & USART_CR1_IDLEIE) {
+-        if (s->uc && s->uc->nvic_set_pending_fn && s->uc->nvic_opaque) {
+-            s->uc->nvic_set_pending_fn(s->uc->nvic_opaque,
+-                                        (int)s->irq_exc, false);
+-        }
+-    }
++    uart_update_irq(s);  /* UC-ADD: the IRQ line, if IDLEIE */
+ }
+diff --git a/qemu/include/hw/intc/armv7m_nvic.h b/qemu/include/hw/intc/armv7m_nvic.h
+index 985d0216..85781977 100644
+--- a/qemu/include/hw/intc/armv7m_nvic.h
++++ b/qemu/include/hw/intc/armv7m_nvic.h
+@@ -71,6 +71,11 @@ typedef struct NVICState {
+     ARMCPU *cpu;
+ 
+     VecInfo vectors[NVIC_MAX_VECTORS];
++    /* UC-ADD: armv7m_nvic_set_irq_level's line state for exceptions 0-15
++     * (a test wires a timer to NMI): edge only, no re-pend at return. */
++    uint32_t uc_internal_level;
++    /* UC-ADD: what CPUID (0xE000ED00) reads, UC_CTL_NVIC_CPUID */
++    uint32_t cpuid;
+     /* If the v8M security extension is implemented, some of the internal
+      * exceptions are banked between security states (ie there exists both
+      * a Secure and a NonSecure version of the exception and its state):
+@@ -210,6 +215,10 @@ void nvic_mmio_write(struct uc_struct *uc, uint64_t offset,
+  * slot in uc_struct; the implementation casts to NVICState.
+  */
+ void nvic_systick_tick(void *opaque);
++/* UC-ADD: CPUID, by default the Seplos board's Cortex-M4 r0p1 clone. */
++#define NVIC_DEFAULT_CPUID 0x410FC241u
++uint32_t nvic_get_cpuid(void *opaque);
++void nvic_set_cpuid(void *opaque, uint32_t cpuid);
+ 
+ /* UC-ADD: debug tracing.  Enabled by compiling with -DUC_NVIC_TRACE.
+  * Default is a no-op so there's zero runtime cost when disabled.
+diff --git a/qemu/include/hw/stm32_dma.h b/qemu/include/hw/stm32_dma.h
+index bc7b14d4..8bdd66b6 100644
+--- a/qemu/include/hw/stm32_dma.h
++++ b/qemu/include/hw/stm32_dma.h
+@@ -90,6 +90,11 @@ void stm32_dma_mmio_write(struct uc_struct *uc, uint64_t offset,
+  * @channel: 1-based channel number
+  * @bytes: number of bytes to transfer (0 = full CNDTR)
+  */
++/* UC-ADD: bring the DMA's interrupt lines up to date: per channel, a flag
++ * (TCIF/HTIF/TEIF) set while its CCR enable is set; a level on the NVIC,
++ * channels sharing an IRQ ORed.  Call after any change to ISR or CCR. */
++void stm32_dma_update_irq(UCDMAState *dma);
++
+ void stm32_dma_trigger_transfer(UCDMAState *dma, uint32_t channel,
+                                  uint32_t bytes);
+ 
+diff --git a/qemu/target/arm/cpu.c b/qemu/target/arm/cpu.c
+index 938bc946..69de8159 100644
+--- a/qemu/target/arm/cpu.c
++++ b/qemu/target/arm/cpu.c
+@@ -824,11 +824,14 @@ void arm_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
+          */
+         uc->nvic_opaque = env->nvic;
+         uc->nvic_set_pending_fn = armv7m_nvic_set_pending;
++        uc->nvic_set_level_fn = armv7m_nvic_set_irq_level;
+         uc->nvic_get_pending_fn = armv7m_nvic_get_pending_irq_info;
+         uc->nvic_vectpending_fn = armv7m_nvic_vectpending;
+         uc->nvic_can_take_pending_fn = armv7m_nvic_can_take_pending_exception;
+         uc->nvic_raw_exec_prio_fn = armv7m_nvic_raw_execution_priority;
+         uc->nvic_systick_tick_fn = nvic_systick_tick;
++        uc->nvic_get_cpuid_fn = nvic_get_cpuid;
++        uc->nvic_set_cpuid_fn = nvic_set_cpuid;
+ 
+         /* Phase 4: register the System Control Space MMIO at the
+          * canonical Cortex-M base 0xE000E000.  4 KB region covers
+diff --git a/qemu/target/arm/cpu.h b/qemu/target/arm/cpu.h
+index 442d6ba1..c800a8de 100644
+--- a/qemu/target/arm/cpu.h
++++ b/qemu/target/arm/cpu.h
+@@ -2127,6 +2127,10 @@ bool armv7m_nvic_can_take_pending_exception(void *opaque);
+  * of architecturally banked exceptions.
+  */
+ void armv7m_nvic_set_pending(void *opaque, int irq, bool secure);
++/* UC-ADD: a peripheral's level-sensitive interrupt line (exception number
++ * exc = 16 + IRQ): pends on a rising edge and at exception return while
++ * high. */
++void armv7m_nvic_set_irq_level(void *opaque, int exc, bool level);
+ /**
+  * armv7m_nvic_set_pending_derived: mark this derived exception as pending
+  * @opaque: the NVIC
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 20fc7aad..2669e28e 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -3862,14 +3862,19 @@ static void test_arm_tim23_period_and_uif(void)
+     timx_start(uc, 0x40000000, 47, 999, 0);
+     timx_start(uc, 0x40000400, 0, 2299, 0);
+     OK(uc_emu_start(uc, 0x08000001, 0, 0, 60000));  /* 120000 cycles */
+-    TEST_CHECK(timx_n[0] == 2);
+-    TEST_CHECK(timx_n[1] == 52);
+-    TEST_MSG("TIM2 %d, TIM3 %d updates", timx_n[0], timx_n[1]);
++    /* The UG (URS clear) set UIF before UIE was enabled: the interrupt
++     * line goes high with UIE, so each timer interrupts once at the
++     * start, as on the chip (C V1.43l's TIM2 does this at boot), then
++     * at every update. */
++    TEST_CHECK(timx_n[0] == 3);
++    TEST_CHECK(timx_n[1] == 53);
++    TEST_MSG("TIM2 %d, TIM3 %d interrupts", timx_n[0], timx_n[1]);
+     /* + 10: the hook reads the clock after the handler's TB (5
+      * instructions) was counted at its start. */
+-    TEST_CHECK(timx_hits[0][0] == 48000 + 10);
+-    timx_check_period(0, 0, 48000);
+-    timx_check_period(1, 0, 2300);
++    TEST_CHECK(timx_hits[0][0] == 10);
++    TEST_CHECK(timx_hits[0][1] == 48000 + 10);
++    timx_check_period(0, 1, 48000);
++    timx_check_period(1, 1, 2300);
+     /* The handlers cleared UIF with SR = ~UIF: UIF clear, no stray upper
+      * bits.  CC1-4IF are set: CCR1-4 are 0 and match at each wrap, as
+      * output-compare channels do on the chip (no interrupt: CCxIE off). */
+@@ -3886,17 +3891,19 @@ static void test_arm_tim23_psc_arr_changes(void)
+     /* TIM2: PSC 0, ARR 999 -> 1000 cycles; ARR not preloaded. */
+     timx_start(uc, 0x40000000, 0, 999, 0);
+     OK(uc_emu_start(uc, 0x08000001, 0, 0, 1600));  /* 3 updates */
+-    TEST_CHECK(timx_n[0] == 3);
++    /* + 1: the UG's UIF, an interrupt as soon as UIE is on (as on the
++     * chip); the updates follow at index 1 on. */
++    TEST_CHECK(timx_n[0] == 4);
+     /* PSC is preloaded: 1 -> 2000 cycles, from the next update on. */
+     timx_reg(uc, 0x40000000, 0x28, 1);
+     int pc = 0;
+     OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
+     OK(uc_emu_start(uc, pc | 1, 0, 0, 3000));
+-    TEST_CHECK(timx_n[0] == 6);
+-    TEST_MSG("%d updates", timx_n[0]);
+-    if (timx_n[0] >= 6) {
+-        uint64_t d1 = timx_hits[0][3] - timx_hits[0][2];  /* old PSC */
+-        uint64_t d2 = timx_hits[0][4] - timx_hits[0][3];  /* new PSC */
++    TEST_CHECK(timx_n[0] == 7);
++    TEST_MSG("%d interrupts", timx_n[0]);
++    if (timx_n[0] >= 7) {
++        uint64_t d1 = timx_hits[0][4] - timx_hits[0][3];  /* old PSC */
++        uint64_t d2 = timx_hits[0][5] - timx_hits[0][4];  /* new PSC */
+         TEST_CHECK(d1 + 8 >= 1000 && d1 <= 1000 + 8);
+         TEST_CHECK(d2 + 8 >= 2000 && d2 <= 2000 + 8);
+         TEST_MSG("intervals %llu %llu", (unsigned long long)d1,
+@@ -3940,15 +3947,17 @@ static void test_arm_tim23_psc_arr_changes(void)
+     timx_reg(uc, 0x40000000, 0x2C, 199);
+     OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
+     OK(uc_emu_start(uc, pc | 1, 0, 0, 1000));
+-    TEST_CHECK(timx_n[0] >= 5);
+-    if (timx_n[0] >= 4) {
+-        uint64_t d = timx_hits[0][2] - timx_hits[0][1];
++    /* index 0: the UG's UIF at the start */
++    TEST_CHECK(timx_n[0] >= 6);
++    if (timx_n[0] >= 5) {
++        uint64_t d = timx_hits[0][3] - timx_hits[0][2];
+         TEST_CHECK(d + 8 >= 1000 && d <= 1000 + 8);
+         TEST_MSG("ARPE: update after the write %llu cycles",
+                  (unsigned long long)d);
+-        timx_check_period(0, 2, 200);
++        timx_check_period(0, 3, 200);
+     }
+-    /* One-pulse mode: the update clears CEN. */
++    /* One-pulse mode: the update clears CEN.  Two interrupts: the UG's
++     * UIF (URS clear) once UIE is on, and the update. */
+     timx_reg(uc, 0x40000400, 0x28, 0);
+     timx_reg(uc, 0x40000400, 0x2C, 99);
+     timx_reg(uc, 0x40000400, 0x14, 1);
+@@ -3956,11 +3965,54 @@ static void test_arm_tim23_psc_arr_changes(void)
+     timx_reg(uc, 0x40000400, 0x00, 0x09);  /* OPM | CEN */
+     OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
+     OK(uc_emu_start(uc, pc | 1, 0, 0, 1000));
+-    TEST_CHECK(timx_n[1] == 1);
++    TEST_CHECK(timx_n[1] == 2);
+     TEST_CHECK((timx_get(uc, 0x40000400, 0x00) & 1) == 0);
+     OK(uc_close(uc));
+ }
+ 
++/*
++ * A TIM3 handler (exception 45, at 0x240; timx_hook counts it as timer 1)
++ * that stores the SR it read at 0x20000104 and, with `clear`, clears every
++ * flag (SR = 0) as Embassy's time driver does; without, it leaves them
++ * set.  Replaces timx_open's handler, which clears UIF only: with an
++ * interrupt line that is a level, a CC1 interrupt would run back to back.
++ */
++#define TIM3H_SR    0x20000104u
++static void tim3_handler(uc_engine *uc, int clear)
++{
++    const uint8_t h[] = {
++        0x40, 0xF2, 0x10, 0x40,  /* MOVW R0, #0x410 */
++        0xC4, 0xF2, 0x00, 0x00,  /* MOVT R0, #0x4000 */
++        0x01, 0x68,              /* LDR R1, [R0]  SR */
++        0x40, 0xF2, 0x00, 0x12,  /* MOVW R2, #0x100 */
++        0xC2, 0xF2, 0x00, 0x02,  /* MOVT R2, #0x2000 */
++        0x51, 0x60,              /* STR R1, [R2, #4] */
++        0x00, 0x21,              /* MOVS R1, #0 */
++        0x00, 0xBF,              /* NOP, or STR R1, [R0] (SR = 0) */
++        0x70, 0x47,              /* BX LR */
++    };
++    uint8_t code[sizeof(h)];
++    uc_hook hh;
++    memcpy(code, h, sizeof(h));
++    if (clear) {
++        code[22] = 0x01;
++        code[23] = 0x60;
++    }
++    uint32_t vec = 0x241, zero = 0;
++    OK(uc_mem_write(uc, 0x240, code, sizeof(code)));
++    OK(uc_mem_write(uc, 45 * 4, &vec, 4));
++    OK(uc_mem_write(uc, TIM3H_SR, &zero, 4));
++    OK(uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *)timx_hook, (void *)1,
++                   0x240, 0x241));
++}
++
++static uint32_t ram32(uc_engine *uc, uint32_t addr)
++{
++    uint32_t v = 0;
++    OK(uc_mem_read(uc, addr, &v, 4));
++    return v;
++}
++
+ /*
+  * A guest EGR write takes effect at the write, with CR1 as it is then.
+  * TIM3 set up as Embassy's time driver does, all in one TB: ARR 0xFFFF,
+@@ -3999,6 +4051,7 @@ static void test_arm_tim_egr_at_write(void)
+     };
+     OK(uc_mem_write(uc, 0x08000000, init, sizeof(init)));
+     OK(uc_mem_write(uc, 0x08000040, ug, sizeof(ug)));
++    tim3_handler(uc, 1);
+ 
+     /* 1000 instructions: no UIF, no interrupt; CNT counts from the UG. */
+     OK(uc_emu_start(uc, 0x08000001, 0, 0, 1000));
+@@ -4014,25 +4067,28 @@ static void test_arm_tim_egr_at_write(void)
+              timx_n[1]);
+ 
+     /* Past CNT 0x8000 (32768 cycles from the UG), before the wrap: CC1's
+-     * interrupt, the first one.  The handler clears UIF only; CC1IF
+-     * stays. */
++     * interrupt, the first one; the handler read SR = CC1IF. */
+     int pc = 0;
+     OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
+     OK(uc_emu_start(uc, pc | 1, 0, 0, 16000));
+-    sr = timx_get(uc, 0x40000400, 0x10);
++    sr = ram32(uc, TIM3H_SR);
+     TEST_CHECK(timx_n[1] == 1);
+     TEST_CHECK(sr == 0x2);
+-    TEST_MSG("after CNT 0x8000: SR 0x%x, %d interrupts", sr, timx_n[1]);
++    TEST_MSG("after CNT 0x8000: the handler read SR 0x%x, %d interrupts",
++             sr, timx_n[1]);
+ 
+-    /* UG with URS clear: UIF, and CNT restarts at the write. */
++    /* UG with URS clear: UIF, which UIE turns into an interrupt at once
++     * (its handler reads UIF and clears it), and CNT restarts at the
++     * write. */
+     int r0 = 0x40000400;
+     OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
+-    OK(uc_emu_start(uc, 0x08000041, 0, 0, 20));
+-    sr = timx_get(uc, 0x40000400, 0x10);
++    OK(uc_emu_start(uc, 0x08000041, 0, 0, 30));
++    sr = ram32(uc, TIM3H_SR);
+     cnt = timx_get(uc, 0x40000400, 0x24);
+-    TEST_CHECK((sr & 1) == 1);
+-    TEST_CHECK(cnt <= 40);
+-    TEST_MSG("UG without URS: SR 0x%x, CNT %u", sr, cnt);
++    TEST_CHECK(timx_n[1] == 2);
++    TEST_CHECK(sr == 0x1);
++    TEST_CHECK(cnt <= 60);
++    TEST_MSG("UG without URS: the handler read SR 0x%x, CNT %u", sr, cnt);
+     OK(uc_close(uc));
+ }
+ 
+@@ -4058,6 +4114,7 @@ static void test_arm_wfx_event_in_tb(void)
+         code[42] = 0xFE;               /* B . */
+         code[43] = 0xE7;
+         OK(uc_mem_write(uc, 0x08000000, code, 44));
++        tim3_handler(uc, 1);
+         timx_reg(uc, 0x40000400, 0x2C, 0xFFFF);  /* ARR */
+         timx_reg(uc, 0x40000400, 0x34, 30);      /* CCR1 */
+         timx_reg(uc, 0x40000400, 0x0C, 2);       /* DIER = CC1IE */
+@@ -4072,6 +4129,61 @@ static void test_arm_wfx_event_in_tb(void)
+     }
+ }
+ 
++/*
++ * The timer's interrupt line is a level (SR & DIER) on the NVIC, as on the
++ * chip: (a) CC1IE written while CC1IF is already set pends at the write;
++ * (b) a handler that returns with its flag still set runs again; (c) one
++ * that clears it runs once.  TIM3: PSC 0, ARR 0xFFFF, CCR1 30 (2 ticks an
++ * instruction).  Before, the engine pended only when a step set a flag:
++ * (a) gave no interrupt and (b) one.
++ */
++static void test_arm_tim_level_irq(void)
++{
++    for (int part = 0; part < 3; part++) {
++        uc_engine *uc = timx_open();
++        uint8_t code[64];
++        int n = 0;
++        if (part == 0) {
++            /* 20 NOPs (CC1 matches with CC1IE clear), B to the next
++             * instruction (ends the TB: the next one sees CC1IF), then
++             * DIER = CC1IE and B . */
++            const uint8_t w[] = {
++                0xFF, 0xE7,              /* B next */
++                0x40, 0xF2, 0x0C, 0x40,  /* MOVW R0, #0x40C */
++                0xC4, 0xF2, 0x00, 0x00,  /* MOVT R0, #0x4000 */
++                0x02, 0x21,              /* MOVS R1, #2 */
++                0x01, 0x60,              /* STR R1, [R0]  DIER = CC1IE */
++                0xFE, 0xE7,              /* B . */
++            };
++            for (int i = 0; i < 20; i++) {
++                code[n++] = 0x00;
++                code[n++] = 0xBF;
++            }
++            memcpy(code + n, w, sizeof(w));
++            n += sizeof(w);
++            OK(uc_mem_write(uc, 0x08000000, code, n));
++        }
++        tim3_handler(uc, part != 1);
++        timx_reg(uc, 0x40000400, 0x2C, 0xFFFF);  /* ARR */
++        timx_reg(uc, 0x40000400, 0x34, 30);      /* CCR1 */
++        if (part != 0) {
++            timx_reg(uc, 0x40000400, 0x0C, 2);   /* DIER = CC1IE */
++        }
++        timx_reg(uc, 0x40000400, 0x00, 1);       /* CEN */
++        OK(uc_emu_start(uc, 0x08000001, 0, 0, 300));
++        uint32_t sr = ram32(uc, TIM3H_SR);
++        if (part == 1) {
++            TEST_CHECK(timx_n[1] >= 10);
++        } else {
++            TEST_CHECK(timx_n[1] == 1);
++        }
++        TEST_CHECK(sr == 0x2);
++        TEST_MSG("part %c: %d handler runs, SR 0x%x", 'a' + part, timx_n[1],
++                 sr);
++        OK(uc_close(uc));
++    }
++}
++
+ /*
+  * The host wake deadline (UC_CTL_WAKE_DEADLINE): a WFI/WFE that sleeps
+  * fast-forwards to the earliest of the timers' next event and the
+@@ -4904,6 +5016,124 @@ static void test_arm_dma_tcie_disabled_no_irq(void)
+     OK(uc_close(uc));
+ }
+ 
++/* The DMA interrupt line is a level: TCIF left by a transfer with TCIE
++ * clear raises it when TCIE is written later (the channel disabled), as
++ * on the chip; IFCR lowers it, and TCIE written again with the flag clear
++ * raises nothing.  Before, only a transfer completing with TCIE set
++ * pended the IRQ. */
++static void test_arm_dma_enable_with_flag_set(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_DMA_SETUP, 4),
++              (uint64_t)TEST_DMA1_BASE, (uint32_t)7, (uint32_t)27, (uint32_t)0));
++    uint8_t src[4] = {9, 9, 9, 9};
++    OK(uc_mem_write(uc, TEST_PERIPH_BASE + 0x100, src, 4));
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CPAR(0), TEST_PERIPH_BASE + 0x100);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CMAR(0), TEST_SRAM_BASE);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CNDTR(0), 4);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_EN | TEST_DMA_CCR_MINC);
++    TEST_CHECK((mmio_read32(uc, TEST_DMA1_BASE + DMA_ISR_OFF) & TEST_DMA_ISR_TCIF(0)) != 0);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 11)) == 0);
++    /* TCIE with TCIF set: IRQ 11 pending */
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_TCIE | TEST_DMA_CCR_MINC);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 11)) != 0);
++    /* flag and pending cleared, TCIE off and on again: nothing */
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_IFCR_OFF, TEST_DMA_ISR_GIF(0));
++    scs_write32(uc, SCS_NVIC_ICPR0_ADDR, 1u << 11);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_MINC);
++    mmio_write32(uc, TEST_DMA1_BASE + DMA_CH_CCR(0), TEST_DMA_CCR_TCIE | TEST_DMA_CCR_MINC);
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & (1u << 11)) == 0);
++    OK(uc_close(uc));
++}
++
++/* The USART interrupt line is a level: a handler that returns without
++ * reading DR (RXNE still set, RXNEIE on) runs again at once, as on the
++ * chip.  UART4 (exception 68), handler at 0x300 counting its runs at
++ * 0x20000200.  Before, it ran once: the model pended only when it
++ * re-evaluated the line (an RX push, a DR or CR1 access). */
++static void test_arm_uart_level_rxne(void)
++{
++    uc_engine *uc = nvic_entry_open();
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)TEST_UART4_BASE, (uint32_t)68));
++    const uint8_t h[] = {
++        0x40, 0xF2, 0x00, 0x22,  /* MOVW R2, #0x200 */
++        0xC2, 0xF2, 0x00, 0x02,  /* MOVT R2, #0x2000 */
++        0x13, 0x68,              /* LDR R3, [R2] */
++        0x01, 0x33,              /* ADDS R3, #1 */
++        0x13, 0x60,              /* STR R3, [R2] */
++        0x70, 0x47,              /* BX LR */
++    };
++    uint32_t vec = 0x301, zero = 0;
++    OK(uc_mem_write(uc, 0x300, h, sizeof(h)));
++    OK(uc_mem_write(uc, 68 * 4, &vec, 4));
++    OK(uc_mem_write(uc, 0x20000200, &zero, 4));
++    uint8_t fg[] = { 0xFE, 0xE7 };  /* B . */
++    OK(uc_mem_write(uc, 0x08000000, fg, sizeof(fg)));
++    /* CR1 = UE | RE | RXNEIE; IRQ 52 enabled (ISER1 bit 20) */
++    uint32_t cr1 = (1u << 13) | (1u << 2) | (1u << 5);
++    OK(uc_mem_write(uc, TEST_UART4_BASE + UART_CR1, &cr1, 4));
++    scs_write32(uc, SCS_NVIC_ISER0_ADDR + 4, 1u << 20);
++    uint8_t byte = 0x41;
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)TEST_UART4_BASE, (const uint8_t *)&byte, (uint32_t)1));
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 300));
++    uint32_t runs = 0;
++    OK(uc_mem_read(uc, 0x20000200, &runs, 4));
++    TEST_CHECK(runs >= 10);
++    TEST_MSG("%u handler runs", runs);
++    OK(uc_close(uc));
++}
++
++/* UC_CTL_NVIC_SET_LEVEL (a host model's level-sensitive line): a rising
++ * edge pends; the pending state stays latched when the line falls; while
++ * the line is high, clearing the pending state (ICPR) does not stick. */
++static void test_arm_nvic_set_level_ctl(void)
++{
++    uc_engine *uc = dma_uart_test_open();
++    uint32_t bit = 1u << 20;  /* exception 36 = IRQ 20 */
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_LEVEL, 2), (uint32_t)36,
++              (uint32_t)1));
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & bit) != 0);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_LEVEL, 2), (uint32_t)36,
++              (uint32_t)0));
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & bit) != 0);
++    scs_write32(uc, SCS_NVIC_ICPR0_ADDR, bit);  /* line low: sticks */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & bit) == 0);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_SET_LEVEL, 2), (uint32_t)36,
++              (uint32_t)1));
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & bit) != 0);
++    scs_write32(uc, SCS_NVIC_ICPR0_ADDR, bit);  /* line high: does not */
++    TEST_CHECK((scs_read32(uc, SCS_NVIC_ISPR0_ADDR) & bit) != 0);
++    OK(uc_close(uc));
++}
++
++/* CPUID (0xE000ED00): by default the Seplos board's clone, 0x410FC241
++ * (Cortex-M4 r0p1); UC_CTL_NVIC_CPUID sets it, e.g. 0x412FC231 for a
++ * genuine STM32F105 (Cortex-M3 r2p1, the value the port hardcoded). */
++static void test_arm_nvic_cpuid(void)
++{
++    uc_engine *uc = nvic_entry_open();
++    uint32_t v = 0;
++    TEST_CHECK(scs_read32(uc, SCS_CPUID_ADDR) == 0x410FC241u);
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_NVIC_CPUID, 1), &v));
++    TEST_CHECK(v == 0x410FC241u);
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_NVIC_CPUID, 1), (uint32_t)0x412FC231u));
++    TEST_CHECK(scs_read32(uc, SCS_CPUID_ADDR) == 0x412FC231u);
++    scs_write32(uc, SCS_CPUID_ADDR, 0);  /* read-only */
++    TEST_CHECK(scs_read32(uc, SCS_CPUID_ADDR) == 0x412FC231u);
++    /* a guest read: LDR R1, [R0] with R0 = 0xE000ED00 */
++    uint8_t code[] = { 0x01, 0x68, 0xFE, 0xE7 };
++    int r0 = (int)0xE000ED00u, r1 = 0;
++    OK(uc_mem_write(uc, 0x08000000, code, sizeof(code)));
++    OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 2));
++    OK(uc_reg_read(uc, UC_ARM_REG_R1, &r1));
++    TEST_CHECK((uint32_t)r1 == 0x412FC231u);
++    TEST_MSG("CPUID read by the guest: 0x%08x", (uint32_t)r1);
++    OK(uc_close(uc));
++}
++
+ /* Zero-count enable: no transfer, no TCIF, no IRQ; EN cleared. */
+ static void test_arm_dma_zero_count_enable(void)
+ {
+@@ -5111,6 +5341,11 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+              {"test_arm_tim23_psc_arr_changes", test_arm_tim23_psc_arr_changes},
+              {"test_arm_tim_egr_at_write", test_arm_tim_egr_at_write},
+              {"test_arm_wfx_event_in_tb", test_arm_wfx_event_in_tb},
++             {"test_arm_tim_level_irq", test_arm_tim_level_irq},
++             {"test_arm_dma_enable_with_flag_set", test_arm_dma_enable_with_flag_set},
++             {"test_arm_uart_level_rxne", test_arm_uart_level_rxne},
++             {"test_arm_nvic_set_level_ctl", test_arm_nvic_set_level_ctl},
++             {"test_arm_nvic_cpuid", test_arm_nvic_cpuid},
+              {"test_arm_wake_deadline", test_arm_wake_deadline},
+              {"test_arm_systick_reload", test_arm_systick_reload},
+              {"test_arm_systick_wrap",
+diff --git a/tests/unit/test_arm_uart5_c_model_tx.c b/tests/unit/test_arm_uart5_c_model_tx.c
+index 599e1498..b9541c80 100644
+--- a/tests/unit/test_arm_uart5_c_model_tx.c
++++ b/tests/unit/test_arm_uart5_c_model_tx.c
+@@ -19,9 +19,9 @@
+  *     tx_ring, then writes (1 << 21) to ISPR1 (0xE000E204) — the same MMIO
+  *     write embassy's `info.interrupt.pend()` does.
+  *     ISR re-fires.  Reads SR (TXE always 1 in our model), checks the
+- *     SW tx_ring, writes one byte to DR per dispatch, sets TXEIE so the
+- *     next byte's TXE auto-pend (from uart_update_irq on DR write) keeps
+- *     draining the ring.
++ *     SW tx_ring, writes one byte to DR per dispatch and sets TXEIE, so
++ *     the level-sensitive IRQ line (TXE + TXEIE) keeps the handler
++ *     running until the ring is empty; then it clears TXEIE.
+  *
+  * Verification:
+  *   - 20 RX bytes accumulated in SW rx_ring matching what we pushed
+@@ -256,11 +256,28 @@ static uint32_t build_isr(uint8_t *dst)
+         emit_str_imm(&p, 4, 1, 0);          /* DR = byte */
+         emit_adds_imm8(&p, 7, 1);
+         emit_str_imm(&p, 7, 5, 4);          /* tail++ */
+-
+-        /* patch beq_empty to here (after TX write OR skip) */
++        /* UC-ADD: keep TXEIE set while there is more to send ... */
++        emit_ldr_imm(&p, 4, 0, 0x0C);       /* CR1 |= TXEIE */
++        emit_movs_imm8(&p, 6, USART_CR1_TXEIE);
++        emit_orrs(&p, 4, 6);
++        emit_str_imm(&p, 4, 0, 0x0C);
++        uint16_t *b_done = p;
++        emit16(&p, 0xE000);                 /* b → patched (done) */
++
++        /* ... and clear it when the ring is empty, as embassy's
++         * BufferedUart does: TXE stays 1, so with TXEIE left set the
++         * level-sensitive line would run the handler back to back (on
++         * the chip too). */
+         int off1 = (int)((uint8_t *)p - (uint8_t *)beq_empty);
+         int imm8a = (off1 - 4) / 2;
+         *beq_empty = (uint16_t)(0xD000 | (imm8a & 0xFF));
++        emit_ldr_imm(&p, 4, 0, 0x0C);       /* CR1 &= ~TXEIE */
++        emit_movs_imm8(&p, 6, USART_CR1_TXEIE);
++        emit16(&p, (uint16_t)(0x4380 | (6 << 3) | 4));  /* bics r4, r6 */
++        emit_str_imm(&p, 4, 0, 0x0C);
++
++        int off3 = (int)((uint8_t *)p - (uint8_t *)b_done);
++        *b_done = (uint16_t)(0xE000 | (((off3 - 4) / 2) & 0x7FF));
+ 
+         /* patch beq_skip_tx to here */
+         int off2 = (int)((uint8_t *)p - (uint8_t *)beq_skip_tx);
+@@ -286,9 +303,8 @@ static uint32_t build_foreground(uint8_t *dst)
+     /* CR1 = UE | TE | RE | RXNEIE | IDLEIE | TXEIE
+      * TXEIE on means: every DR write pends UART5 IRQ via uart_update_irq.
+      * This mirrors embassy's buffered-uart TX burst (TXEIE on during burst,
+-     * cleared when tx_ring drains). Our ISR clears nothing, but since the
+-     * ISR only writes DR when tx_ring is non-empty, once the ring drains
+-     * the re-pend chain stops naturally.
++     * cleared when tx_ring drains): the ISR clears it on an empty ring,
++     * as embassy does (the first dispatch, right after this write).
+      */
+     emit_load32(&p, 0, UART5_CR1);
+     emit_load32(&p, 1, USART_CR1_UE | USART_CR1_TE | USART_CR1_RE
+@@ -432,7 +448,10 @@ static void test_arm_uart5_c_model_round_trip(void)
+     OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SET_IDLE, 1), (uint64_t)UART5_BASE));
+ 
+     /* Run enough to drain all 20 + IDLE.  Each ISR is ~30 insns + entry/exit. */
+-    r = uc_emu_start(uc, 0, 0, 0, 5000);
++    /* resume where phase 0 stopped (the foreground's B .) */
++    int pc0 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc0));
++    r = uc_emu_start(uc, (uint64_t)(pc0 | 1), 0, 0, 5000);
+     trace("phase A emu_start returned %d, isr_hits=%llu", r,
+           (unsigned long long)g_isr_entry_hits);
+ 
+diff --git a/uc.c b/uc.c
+index 590c3b71..d7823a43 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2712,29 +2712,76 @@ static inline gboolean uc_read_exit_iter(gpointer key, gpointer val,
+ }
+ 
+ /*
+- * UC-ADD: a guest write to a hardware timer's EGR (an internal
+- * UC_HOOK_MEM_WRITE, added with the timer) takes effect at the write, with
+- * CR1 as it is then.  The timer otherwise catches up only at TB starts:
+- * Embassy's time driver sets CR1.URS, writes UG and clears URS in one TB,
+- * so its UG was applied with URS clear, a UIF the chip does not set; its
+- * period counter then ran one half-period ahead of CNT and an alarm due
+- * just before a half-period boundary was lost for a whole wrap.
++ * UC-ADD: guest writes to a hardware timer's DIER, SR and EGR (an internal
++ * UC_HOOK_MEM_WRITE, added with the timer) take effect at the write, and
++ * the interrupt line (SR & DIER, uc_timer_set_level) follows at once.  The
++ * timer otherwise catches up only at TB starts, which was wrong for:
++ * - EGR: Embassy's time driver sets CR1.URS, writes UG and clears URS in
++ *   one TB, so its UG was applied with URS clear, a UIF the chip does not
++ *   set (its period count then ran one half-period ahead and an alarm due
++ *   just before a half-period boundary was lost for a whole wrap);
++ * - DIER: an interrupt enabled while its flag is set pends at once;
++ * - SR: a handler's rc_w0 clear lowers the line before its exception
++ *   return, which re-pends a line still high.
++ * The hook runs before the store, so a register's RAM gets the value
++ * written; uc_timer_process_sr puts SR's back at the next catch-up, or at
++ * the next guest read of SR (uc_timer_sr_read).
+  */
+-static void uc_timer_egr_write(uc_engine *uc, uc_mem_type type,
++static void uc_timer_reg_write(uc_engine *uc, uc_mem_type type,
+                                uint64_t address, int size, int64_t value,
+                                void *user_data)
+ {
+     UCTimer *t = (UCTimer *)user_data;
+-    uint32_t egr = (uint32_t)value & 0xFF;  /* bits 8-31: reserved */
++    volatile uint32_t *r = t->regs;
++    uint32_t off = (uint32_t)(address - t->base_addr);
++    uint32_t reg = off & ~3u;
++    uint32_t shift = (off & 3u) * 8;
++    uint32_t mask = size >= 4 ? 0xFFFFFFFFu
++                              : (((1u << (size * 8)) - 1) << shift);
++    uint32_t v = ((uint32_t)value << shift) & mask;
++    (void)type;
++
++    uc_timer_process_sr(t);  /* an SR write earlier in this TB first */
++    switch (reg) {
++    case UC_TIMER_DIER: {
++        uint32_t dier = (r[UC_TIMER_DIER / 4] & ~mask) | v;
++        uc_timer_set_level(uc, t, t->last_sr, dier);
++        break;
++    }
++    case UC_TIMER_SR:
++        /* rc_w0: a 0 clears, a 1 (and the bytes not written) leave it */
++        t->last_sr &= v | ~mask;
++        t->sr_done = true;  /* the store puts the value written in RAM */
++        uc_timer_set_level(uc, t, t->last_sr, r[UC_TIMER_DIER / 4]);
++        break;
++    case UC_TIMER_EGR:
++        if (v & 0xFF) {
++            uc_timer_egr(t, v & 0xFF, r[UC_TIMER_CR1 / 4]);
++            t->egr_done = true;  /* EGR keeps it until the next catch-up */
++            uc_timer_set_level(uc, t, t->last_sr, r[UC_TIMER_DIER / 4]);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++/* UC-ADD: a guest read of SR right after a guest write in the same TB
++ * reads the register, not the value written (internal UC_HOOK_MEM_READ,
++ * which runs before the load). */
++static void uc_timer_sr_read(uc_engine *uc, uc_mem_type type,
++                             uint64_t address, int size, int64_t value,
++                             void *user_data)
++{
++    UCTimer *t = (UCTimer *)user_data;
+     (void)uc;
+     (void)type;
++    (void)address;
+     (void)size;
+-    if (address != t->base_addr + UC_TIMER_EGR || egr == 0) {
+-        return;
++    (void)value;
++    if (t->sr_done) {
++        uc_timer_process_sr(t);
+     }
+-    uc_timer_process_sr(t);  /* an SR write earlier in this TB first */
+-    uc_timer_egr(t, egr, t->regs[UC_TIMER_CR1 / 4]);
+-    t->egr_done = true;  /* EGR keeps the value until the next catch-up */
+ }
+ 
+ UNICORN_EXPORT
+@@ -3159,12 +3206,19 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+                     t->irq_num = exc_num;
+                     t->tick_scale = tick_scale;
+                     t->active = true;
+-                    /* UC-ADD: guest EGR writes take effect at the write. */
+-                    uc_hook egr_hook;
+-                    err = uc_hook_add(uc, &egr_hook, UC_HOOK_MEM_WRITE,
+-                                      (void *)uc_timer_egr_write, t,
+-                                      base_addr + UC_TIMER_EGR,
++                    /* UC-ADD: guest writes to DIER, SR and EGR take
++                     * effect at the write; SR reads see the register. */
++                    uc_hook wr_hook, rd_hook;
++                    err = uc_hook_add(uc, &wr_hook, UC_HOOK_MEM_WRITE,
++                                      (void *)uc_timer_reg_write, t,
++                                      base_addr + UC_TIMER_DIER,
+                                       base_addr + UC_TIMER_EGR + 3);
++                    if (err == UC_ERR_OK) {
++                        err = uc_hook_add(uc, &rd_hook, UC_HOOK_MEM_READ,
++                                          (void *)uc_timer_sr_read, t,
++                                          base_addr + UC_TIMER_SR,
++                                          base_addr + UC_TIMER_SR + 3);
++                    }
+                     if (err == UC_ERR_OK) {
+                         uc->hw_timer_count++;
+                         /* UC-ADD: SysTick counts the same CPU cycles. */
+@@ -3206,6 +3260,42 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         }
+         break;
+ 
++    case UC_CTL_NVIC_CPUID:
++        /* UC-ADD: the CPUID register's value. */
++        UC_INIT(uc);
++        if (!uc->nvic_opaque || !uc->nvic_get_cpuid_fn ||
++            !uc->nvic_set_cpuid_fn) {
++            err = UC_ERR_RESOURCE;
++        } else if (rw == UC_CTL_IO_WRITE) {
++            uint32_t cpuid = va_arg(args, uint32_t);
++            uc->nvic_set_cpuid_fn(uc->nvic_opaque, cpuid);
++            err = UC_ERR_OK;
++        } else {
++            uint32_t *pcpuid = va_arg(args, uint32_t *);
++            *pcpuid = uc->nvic_get_cpuid_fn(uc->nvic_opaque);
++            err = UC_ERR_OK;
++        }
++        restore_jit_state(uc);
++        break;
++
++    case UC_CTL_NVIC_SET_LEVEL:
++        /* UC-ADD: a host peripheral model's level-sensitive IRQ line
++         * (armv7m_nvic_set_irq_level), as the engine's own models use. */
++        if (rw == UC_CTL_IO_WRITE) {
++            uint32_t exc_num = va_arg(args, uint32_t);
++            uint32_t level = va_arg(args, uint32_t);
++            if (uc->nvic_set_level_fn && uc->nvic_opaque) {
++                uc->nvic_set_level_fn(uc->nvic_opaque, (int)exc_num,
++                                      level != 0);
++                err = UC_ERR_OK;
++            } else {
++                err = UC_ERR_RESOURCE;
++            }
++        } else {
++            err = UC_ERR_ARG;
++        }
++        break;
++
+     case UC_CTL_NVIC_GET_PENDING:
+         /* UC-ADD: query highest-priority pending exception.  Returns 0
+          * in *pirq_out if nothing is pending.  Uses the non-asserting

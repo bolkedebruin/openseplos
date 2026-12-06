@@ -1,0 +1,3747 @@
+From aa6504979d2f4d7af12bdf72bec8d66c8f5122f5 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Thu, 16 Apr 2026 16:19:03 +0200
+Subject: [PATCH 26/45] Add TCG DCE investigation test suite for ARM IT-block /
+ UART MMIO
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Nine new unit tests exercising the ARM translator's interaction with
+IT blocks, exception-return entry, MMIO-backed loads/stores, and
+UC_HOOK_CODE hooks.  All nine PASS against the current fork — documenting
+that the empirically-confirmed DCE bug (elides certain instructions in
+embassy-stm32's live on_interrupt) does NOT reproduce in any isolated
+test yet.  Kept as a regression guard and as a starting point for a
+future stronger reproducer.
+
+- test_arm_it_block_post: existing baseline (unchanged)
+- test_arm_it_block_two_bmi: synthesized IT + double-bmi pattern
+- test_arm_it_block_mmio: with uc_mmio_map-backed regs
+- test_arm_it_block_hooked: with UC_HOOK_CODE over code range
+- test_arm_it_block_verbatim: real firmware bytes at real firmware PCs
+- test_arm_it_block_excret: ISR entered via NVIC pend + EXC_RETURN
+- test_arm_tcg_dce_bug: ~400-byte verbatim on_interrupt copy + ISR stubs
+- test_arm_uart5_ring_tx, test_arm_uart5_c_model_tx: C UART model coverage
+
+Root cause of the live-firmware DCE bug remains unknown.  The
+liveness_pass_1 brcond_i32 carveout (5af0347a) was initially suspected
+but proven (2026-04-16) NOT to be the cause: removing it entirely does
+not unstick the live emu.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ CMakeLists.txt                          |   9 +
+ tests/unit/test_arm_it_block_excret.c   | 546 ++++++++++++++++++++++++
+ tests/unit/test_arm_it_block_hooked.c   | 316 ++++++++++++++
+ tests/unit/test_arm_it_block_mmio.c     | 259 +++++++++++
+ tests/unit/test_arm_it_block_post.c     | 326 ++++++++++++++
+ tests/unit/test_arm_it_block_two_bmi.c  | 379 ++++++++++++++++
+ tests/unit/test_arm_it_block_verbatim.c | 228 ++++++++++
+ tests/unit/test_arm_tcg_dce_bug.c       | 513 ++++++++++++++++++++++
+ tests/unit/test_arm_uart5_c_model_tx.c  | 510 ++++++++++++++++++++++
+ tests/unit/test_arm_uart5_ring_tx.c     | 542 +++++++++++++++++++++++
+ 10 files changed, 3628 insertions(+)
+ create mode 100644 tests/unit/test_arm_it_block_excret.c
+ create mode 100644 tests/unit/test_arm_it_block_hooked.c
+ create mode 100644 tests/unit/test_arm_it_block_mmio.c
+ create mode 100644 tests/unit/test_arm_it_block_post.c
+ create mode 100644 tests/unit/test_arm_it_block_two_bmi.c
+ create mode 100644 tests/unit/test_arm_it_block_verbatim.c
+ create mode 100644 tests/unit/test_arm_tcg_dce_bug.c
+ create mode 100644 tests/unit/test_arm_uart5_c_model_tx.c
+ create mode 100644 tests/unit/test_arm_uart5_ring_tx.c
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 17debc1b..5ffe54c5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1293,6 +1293,15 @@ if(UNICORN_HAS_ARM)
+     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_arm)
+     target_link_libraries(arm-softmmu PRIVATE unicorn-common)
+     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_uart5_ring_tx)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_uart5_c_model_tx)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_it_block_post)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_it_block_two_bmi)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_it_block_mmio)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_it_block_hooked)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_it_block_excret)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_it_block_verbatim)
++    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm_tcg_dce_bug)
+ endif()
+ if(UNICORN_HAS_AARCH64)
+     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_ARM64)
+diff --git a/tests/unit/test_arm_it_block_excret.c b/tests/unit/test_arm_it_block_excret.c
+new file mode 100644
+index 00000000..d275568e
+--- /dev/null
++++ b/tests/unit/test_arm_it_block_excret.c
+@@ -0,0 +1,546 @@
++/*
++ * test_arm_it_block_excret.c
++ *
++ * Same IT-block double-bmi sequence as test_arm_it_block_two_bmi.c, but
++ * enters the sequence via Cortex-M exception-return rather than a plain
++ * branch.  Hypothesis: entering this code path through EXC_RETURN (as the
++ * live firmware does for the USART ISR) alters TB cache state /
++ * condexec_bits in a way that causes TCG to elide the two post-IT
++ * instructions at PC 0x080119E8/EA — leading to bmi.n at 0x080119EC
++ * branching on STALE flags from the IT-block's movs.w.
++ *
++ * Setup:
++ *   - Vector table at 0x0 with IRQ0 vector pointing at the ISR body.
++ *   - ISR body IS the IT-block-double-bmi sequence from the baseline test.
++ *     After it writes TX_MARK or FT_MARK, it returns via `bx lr`
++ *     (EXC_RETURN).
++ *   - Foreground: pend IRQ0 via ISPR0, then spin on a BKPT that is
++ *     reached after the ISR returns.
++ *
++ * Expected outcomes:
++ *   PASS (bug NOT triggered by exc-return): tx_mark == TX_MARK_VAL,
++ *     ft_mark == 0, r0 == 0xC0000000 at final bmi.
++ *   FAIL (bug IS triggered): tx_mark == 0, ft_mark == FT_MARK_VAL or
++ *     r0 == 0x78000000.
++ *
++ * NOTE: the baseline test uses r0 = 0x40000000 after movs.w (CR1<<25 where
++ * CR1=0x20 gives 0x40000000 — bit31=0), but the firmware observation shows
++ * r0 = 0x78000000 (CR1 shadow value different).  We preserve the baseline
++ * values so the IT exit flag state is the same.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++/* Vector table & code live in a region mapped at 0x0. */
++#define VBASE           0x00000000u
++#define VSIZE           0x1000u
++#define ISR_ADDR        0x00000200u      /* vector value = ISR_ADDR | 1 */
++#define RESET_ADDR      0x00000400u      /* reset/foreground entry */
++
++#define SRAM_BASE       0x20000000u
++#define SRAM_SIZE       0x4000u
++#define STACK_TOP       (SRAM_BASE + SRAM_SIZE)
++
++/* Peripheral-shadow block at SRAM_BASE.  Same layout as the baseline. */
++#define SR_OFFSET       0
++#define CR1_OFFSET      12
++#define TX_MARK_ADDR    (SRAM_BASE + 0x100)
++#define FT_MARK_ADDR    (SRAM_BASE + 0x104)
++#define TX_MARK_VAL     0xAABB0001u
++#define FT_MARK_VAL     0xAABB0002u
++
++/* A post-ISR "foreground completed" marker so we can tell the ISR
++ * actually returned. */
++#define POST_MARK_ADDR  (SRAM_BASE + 0x108)
++#define POST_MARK_VAL   0xAABB0003u
++
++/* NVIC */
++#define NVIC_ISER0      0xE000E100u
++#define NVIC_ISPR0      0xE000E200u
++
++/* IRQ 10 = exception 26.  Vector table offset = 26*4 = 0x68.
++ * Changed from IRQ 0 — under investigation whether IRQ 0 has special
++ * handling in this fork's NVIC. */
++#define IRQ_NUM         10
++#define EXC_NUM         (16 + IRQ_NUM)
++
++/* ---------- Thumb-2 emit helpers (trimmed copy from baseline) ---------- */
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++static void emit32(uint16_t **p, uint32_t v) {
++    emit16(p, (uint16_t)(v >> 16));
++    emit16(p, (uint16_t)(v & 0xFFFF));
++}
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++static void emit_it(uint16_t **p, unsigned cond, unsigned mask) {
++    emit16(p, (uint16_t)(0xBF00 | (cond << 4) | (mask & 0xF)));
++}
++static void emit_movs_w_lsl(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    unsigned imm3 = (imm5 >> 2) & 0x7;
++    unsigned imm2 = imm5 & 0x3;
++    uint32_t hw1 = 0xEA5F;
++    uint32_t hw2 = (imm3 << 12) | (rd << 8) | (imm2 << 6) | (0 << 4) | rm;
++    emit32(p, (hw1 << 16) | hw2);
++}
++static void emit_lsls(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    emit16(p, (uint16_t)(0x0000 | ((imm5 & 0x1F) << 6) | ((rm & 7) << 3) | (rd & 7)));
++}
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val) {
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++static void emit_str_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm) {
++    emit16(p, (uint16_t)(0x6000 | ((imm/4) << 6) | (rn << 3) | rt));
++}
++static void emit_bkpt(uint16_t **p) { emit16(p, 0xBE00); }
++static void emit_bx_lr(uint16_t **p) { emit16(p, 0x4770); }
++static void emit_b_n(uint16_t **p, int offset_halfwords) {
++    uint16_t imm11 = (uint16_t)(offset_halfwords & 0x7FF);
++    emit16(p, (uint16_t)(0xE000 | imm11));
++}
++
++#define COND_MI  4
++
++/*
++ * Build the ISR body.  Identical in shape to Variant-1 of the baseline
++ * (test_double_bmi_after_it_mi_true): setup r4/r6, lsls to set N=1, itt mi
++ * with ldr/movs.w inside, two bmi's around a ldr+lsls.  The "fall-through"
++ * path writes FT_MARK, the "TX body" path writes TX_MARK.  Instead of a
++ * BKPT at end we `bx lr` so the CPU takes the exception-return.
++ */
++static uint32_t build_isr(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    /* r4 = peripheral shadow base */
++    emit_load32(&p, 4, SRAM_BASE);
++    /* r6 = 0x40, so lsls #25 => 0x80000000 (N=1) — MI TRUE at IT */
++    emit_movs_imm8(&p, 6, 1u << 6);
++    emit_lsls(&p, 0, 6, 25);           /* lsls r0, r6, #25 -> N=1 */
++
++    /* itt mi */
++    emit_it(&p, COND_MI, 0x4);
++    emit16(&p, 0x68E0);                /* ldrmi r0, [r4, #12]  (CR1=0x20) */
++    emit_movs_w_lsl(&p, 0, 0, 25);     /* movsmi.w r0, r0, lsl #25 -> N=0 */
++
++    /* bmi.n rxne_body (placeholder — patched later) */
++    size_t idx_bmi1 = (size_t)(p - (uint16_t *)base);
++    emit16(&p, 0xD400);
++
++    /* --- Post-IT reload-from-fresh-SR (THE instructions we suspect get elided) --- */
++    emit16(&p, 0x6820);                /* ldr r0, [r4, #0]  (SR=0xC0) */
++    emit_lsls(&p, 0, 0, 24);           /* lsls r0, r0, #24 -> 0xC0000000, N=1 */
++
++    /* bmi.n tx_body (placeholder) */
++    size_t idx_bmi2 = (size_t)(p - (uint16_t *)base);
++    emit16(&p, 0xD400);
++
++    /* FALL-THROUGH path: FT_MARK_VAL -> FT_MARK_ADDR, then `bx lr`. */
++    emit_load32(&p, 1, FT_MARK_VAL);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1)); /* str r1,[r2] */
++    size_t idx_b_end_after_ft = (size_t)(p - (uint16_t *)base);
++    emit_b_n(&p, 0);  /* patched to end */
++
++    /* RXNE body (poison, must not execute): */
++    size_t idx_rxne = (size_t)(p - (uint16_t *)base);
++    emit_load32(&p, 1, 0xDEAD0001u);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_rxne = (size_t)(p - (uint16_t *)base);
++    emit_b_n(&p, 0);
++
++    /* TX body (the correct target): */
++    size_t idx_tx = (size_t)(p - (uint16_t *)base);
++    emit_load32(&p, 1, TX_MARK_VAL);
++    emit_load32(&p, 2, TX_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++
++    /* end: bx lr triggers EXC_RETURN (LR holds the magic value since the
++     * CPU entered via exception dispatch). */
++    size_t idx_end = (size_t)(p - (uint16_t *)base);
++    emit_bx_lr(&p);
++
++    /* Patch branches. */
++    {
++        uint16_t *bp = base;
++        int32_t disp;
++        disp = (int32_t)(idx_rxne - (idx_bmi1 + 2));
++        bp[idx_bmi1] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_tx - (idx_bmi2 + 2));
++        bp[idx_bmi2] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_ft + 2));
++        bp[idx_b_end_after_ft] = (uint16_t)(0xE000 | (disp & 0x7FF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_rxne + 2));
++        bp[idx_b_end_after_rxne] = (uint16_t)(0xE000 | (disp & 0x7FF));
++    }
++
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/*
++ * Foreground.  Enable IRQ0 in ISER0, pend it via ISPR0, then write a
++ * "post-ISR" marker and bkpt.  The pend takes effect at the next TB
++ * boundary, at which point the CPU dispatches to ISR_ADDR via normal
++ * exception entry.  When the ISR does `bx lr`, the CPU does EXC_RETURN
++ * back here and the post marker gets written.
++ */
++static uint32_t build_foreground(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    /* Pend IRQ: *ISPR0 = (1 << IRQ_NUM).  ISER0 is primed host-side
++     * before emu_start — mirrors the working test_arm_uart5_ring_tx
++     * pattern. */
++    emit_load32(&p, 0, NVIC_ISPR0);
++    emit_load32(&p, 1, 1u << IRQ_NUM);
++    emit_str_imm(&p, 1, 0, 0);
++
++    /* Write the POST marker eagerly (so if this path runs at all, we
++     * know the foreground reached here). */
++    emit_load32(&p, 0, POST_MARK_ADDR);
++    emit_load32(&p, 1, POST_MARK_VAL);
++    emit_str_imm(&p, 1, 0, 0);
++
++    /* Infinite self-loop: b.n . — matches the pattern used by the
++     * known-working ring_tx test.  uc_emu_start's instruction budget
++     * (large below) will run long enough for the NVIC to service the
++     * pending IRQ and dispatch the ISR.  The ISR's `bx lr` returns
++     * here, which immediately hits the b.n . again (the CPU's PC on
++     * return is the stacked PC = the insn AFTER the one that was
++     * executing when the exception was taken, which for a self-loop
++     * is the same self-loop). */
++    size_t idx_loop = (size_t)(p - (uint16_t *)base);
++    emit_b_n(&p, -2);  /* b.n . -> target = PC+4 + (-2)*2 = PC = this insn */
++    (void)idx_loop;
++
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/* File-scope PC/r0 trace buffer used by excret_trace_cb. */
++#define EXCRET_TRACE_MAX 1024
++static struct { uint32_t pc; uint32_t r0; } excret_trace_buf[EXCRET_TRACE_MAX];
++static unsigned excret_trace_cnt = 0;
++
++void excret_trace_reset(void) { excret_trace_cnt = 0; }
++
++void excret_trace_cb(uc_engine *uc, uint64_t addr, uint32_t sz, void *ud)
++{
++    (void)sz; (void)ud;
++    if (excret_trace_cnt >= EXCRET_TRACE_MAX) return;
++    uint32_t r0 = 0;
++    uc_reg_read(uc, UC_ARM_REG_R0, &r0);
++    excret_trace_buf[excret_trace_cnt].pc = (uint32_t)addr;
++    excret_trace_buf[excret_trace_cnt].r0 = r0;
++    excret_trace_cnt++;
++    /* Extra diagnostic: when we hit the str-r1-[r2] insn at 0x254, dump
++     * r1/r2 and the memory they target so we know if the marker store
++     * actually lands at TX_MARK_ADDR. */
++    if (addr == 0x254) {
++        uint32_t r1=0, r2=0, mem=0;
++        uc_reg_read(uc, UC_ARM_REG_R1, &r1);
++        uc_reg_read(uc, UC_ARM_REG_R2, &r2);
++        uc_mem_read(uc, 0x20000100, &mem, 4);
++        fprintf(stderr, "    [str@0x254 pre] r1=0x%08x r2=0x%08x *[0x20000100]=0x%08x\n",
++                r1, r2, mem);
++    }
++    if (addr == 0x256) {
++        uint32_t r1=0, r2=0, mem=0;
++        uc_reg_read(uc, UC_ARM_REG_R1, &r1);
++        uc_reg_read(uc, UC_ARM_REG_R2, &r2);
++        uc_mem_read(uc, 0x20000100, &mem, 4);
++        fprintf(stderr, "    [bx-lr@0x256 post-str] r1=0x%08x r2=0x%08x *[0x20000100]=0x%08x\n",
++                r1, r2, mem);
++    }
++}
++
++void excret_trace_dump(void)
++{
++    fprintf(stderr, "  [excret-trace] %u insns executed total:\n", excret_trace_cnt);
++    for (unsigned i = 0; i < excret_trace_cnt && i < 200; i++) {
++        fprintf(stderr, "    #%03u pc=0x%08x r0=0x%08x\n",
++                i, excret_trace_buf[i].pc, excret_trace_buf[i].r0);
++    }
++    if (excret_trace_cnt > 200)
++        fprintf(stderr, "    ... (%u more)\n", excret_trace_cnt - 200);
++}
++
++static void test_it_block_via_exception_return(void)
++{
++    uc_engine *uc;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, VBASE,     VSIZE,     UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* Peripheral shadow at SRAM_BASE:
++     *   [r4, #0]  SR  = 0xC0
++     *   [r4, #12] CR1 = 0x20
++     */
++    /* CR1 = 0x3C so if the post-IT ldr+lsls are elided, r0 at final bmi
++     * will equal 0x3C<<25 = 0x78000000 — exactly matching the live-emu
++     * signature.  If they execute, r0 = SR<<24 = 0xC0000000. */
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x0000003Cu, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++    /* Clear markers */
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR,   &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR,   &zero, 4));
++    OK(uc_mem_write(uc, POST_MARK_ADDR, &zero, 4));
++
++    /* Vector table: [0] init MSP, [1] reset, [EXC_NUM] ISR */
++    uint32_t init_sp   = STACK_TOP;
++    uint32_t reset_vec = RESET_ADDR | 1u;
++    uint32_t isr_vec   = ISR_ADDR   | 1u;
++    OK(uc_mem_write(uc, 0x00000000, &init_sp,    4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vec,  4));
++    OK(uc_mem_write(uc, EXC_NUM * 4, &isr_vec,   4));
++
++    /* Assemble ISR */
++    uint8_t isr_buf[512] = {0};
++    uint32_t isr_len = build_isr(isr_buf);
++    OK(uc_mem_write(uc, ISR_ADDR, isr_buf, isr_len));
++
++    /* Assemble foreground */
++    uint8_t fg_buf[256] = {0};
++    uint32_t fg_len = build_foreground(fg_buf);
++    OK(uc_mem_write(uc, RESET_ADDR, fg_buf, fg_len));
++
++    /* Initial CPU state */
++    int sp   = STACK_TOP;
++    int xpsr = (1 << 24);   /* T bit */
++    OK(uc_reg_write(uc, UC_ARM_REG_SP,   &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* Enable IRQ0 via host-side write to NVIC_ISER0 — mirrors the pattern
++     * used by the known-working test_arm_uart5_ring_tx.c.  Guest-side ISER
++     * writes may not take effect before the pend is serviced. */
++    {
++        uint32_t iser0 = 1u << IRQ_NUM;
++        OK(uc_mem_write(uc, NVIC_ISER0, &iser0, 4));
++    }
++
++    /* INSTRUMENTATION: log every PC executed inside the ISR, with r0.
++     * This distinguishes:
++     *  - post-IT ldr+lsls elided (those PCs missing from trace)
++     *  - ISR took unexpected branch
++     *  - ISR faulted/reset
++     *  - bmi fired but str went wrong
++     */
++    fprintf(stderr, "\n  [excret-trace] FG=0x%08x..0x%08x ISR=0x%08x..0x%08x\n",
++            RESET_ADDR, RESET_ADDR + fg_len,
++            ISR_ADDR, ISR_ADDR + isr_len);
++    extern void excret_trace_reset(void);
++    extern void excret_trace_cb(uc_engine *uc, uint64_t addr, uint32_t sz, void *ud);
++    extern void excret_trace_dump(void);
++    excret_trace_reset();
++    uc_hook trace_h;
++    /* Match-all: pass begin=1, end=0 (Unicorn "match all" convention). */
++    OK(uc_hook_add(uc, &trace_h, UC_HOOK_CODE, (void *)excret_trace_cb,
++                   NULL, 1, 0));
++
++    uc_err rerr = uc_emu_start(uc, RESET_ADDR | 1u, 0, 0, 20000);
++    (void)rerr;
++
++    excret_trace_dump();
++
++    uint32_t tx_mark = 0, ft_mark = 0, post_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR,   &tx_mark,   4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR,   &ft_mark,   4));
++    OK(uc_mem_read(uc, POST_MARK_ADDR, &post_mark, 4));
++
++    uint32_t pc = 0, r0_final = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0_final));
++
++    printf("\n  [excret] post_mark=0x%08x tx_mark=0x%08x ft_mark=0x%08x pc=0x%08x r0=0x%08x\n",
++           post_mark, tx_mark, ft_mark, pc, r0_final);
++
++    /* Sanity: ISR actually ran and returned to foreground. */
++    if (!TEST_CHECK(post_mark == POST_MARK_VAL)) {
++        TEST_MSG("foreground did not reach post-ISR code: post_mark=0x%08x "
++                 "(ISR didn't return via EXC_RETURN, or IRQ0 never dispatched). "
++                 "tx_mark=0x%08x ft_mark=0x%08x pc=0x%08x",
++                 post_mark, tx_mark, ft_mark, pc);
++    }
++
++    /* PRIMARY ASSERTIONS: the post-IT ldr+lsls must have run. */
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("FAIL: TX body never ran via exc-return path: "
++                 "tx_mark=0x%08x ft_mark=0x%08x. "
++                 "This is consistent with the two post-IT instructions "
++                 "(ldr+lsls at 0x080119E8/EA) being elided when the TB "
++                 "is entered via EXC_RETURN.",
++                 tx_mark, ft_mark);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("FAIL: FT marker written => final bmi.n branched on "
++                 "STALE flags from the IT-block movs.w (ft_mark=0x%08x). "
++                 "Exception-return entry appears to trigger the TCG elide bug.",
++                 ft_mark);
++    }
++}
++
++/*
++ * Secondary test: same as above but WITHOUT the IT block.  Just the two
++ * bmi's separated by ldr+lsls, entered via exception-return.  If this
++ * also fails, the bug is not IT-specific; if it passes while the IT
++ * variant fails, the bug is IT-specific-after-exc-return.
++ */
++static uint32_t build_isr_no_it(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    emit_load32(&p, 4, SRAM_BASE);
++
++    /* Simulate the "N was set, first bmi would have been MI-true but
++     * isn't taken" fork: set N=0 with a lsls, do bmi (not taken),
++     * ldr+lsls, bmi (should be taken). */
++
++    /* r6 = 0x20 (any value with bit6 clear so lsls #25 gives N=0) */
++    emit_movs_imm8(&p, 6, 0x20);
++    emit_lsls(&p, 0, 6, 25);           /* N = 0 (bit31 of 0x40000000 is 0) */
++
++    /* bmi.n rxne_body — NOT taken (N=0). */
++    size_t idx_bmi1 = (size_t)(p - (uint16_t *)base);
++    emit16(&p, 0xD400);
++
++    /* Post-"IT" reload-from-fresh-SR: */
++    emit16(&p, 0x6820);                /* ldr r0, [r4, #0]  (SR=0xC0) */
++    emit_lsls(&p, 0, 0, 24);           /* lsls r0, r0, #24 -> N=1 */
++
++    /* bmi.n tx_body — SHOULD be taken. */
++    size_t idx_bmi2 = (size_t)(p - (uint16_t *)base);
++    emit16(&p, 0xD400);
++
++    /* FT path */
++    emit_load32(&p, 1, FT_MARK_VAL);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_ft = (size_t)(p - (uint16_t *)base);
++    emit_b_n(&p, 0);
++
++    /* RXNE body (poison) */
++    size_t idx_rxne = (size_t)(p - (uint16_t *)base);
++    emit_load32(&p, 1, 0xDEAD0001u);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_rxne = (size_t)(p - (uint16_t *)base);
++    emit_b_n(&p, 0);
++
++    /* TX body */
++    size_t idx_tx = (size_t)(p - (uint16_t *)base);
++    emit_load32(&p, 1, TX_MARK_VAL);
++    emit_load32(&p, 2, TX_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++
++    /* end: bx lr */
++    size_t idx_end = (size_t)(p - (uint16_t *)base);
++    emit_bx_lr(&p);
++
++    {
++        uint16_t *bp = base;
++        int32_t disp;
++        disp = (int32_t)(idx_rxne - (idx_bmi1 + 2));
++        bp[idx_bmi1] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_tx - (idx_bmi2 + 2));
++        bp[idx_bmi2] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_ft + 2));
++        bp[idx_b_end_after_ft] = (uint16_t)(0xE000 | (disp & 0x7FF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_rxne + 2));
++        bp[idx_b_end_after_rxne] = (uint16_t)(0xE000 | (disp & 0x7FF));
++    }
++
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++static void test_double_bmi_without_it_via_exception_return(void)
++{
++    uc_engine *uc;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, VBASE,     VSIZE,     UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* CR1 = 0x3C so if the post-IT ldr+lsls are elided, r0 at final bmi
++     * will equal 0x3C<<25 = 0x78000000 — exactly matching the live-emu
++     * signature.  If they execute, r0 = SR<<24 = 0xC0000000. */
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x0000003Cu, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR,   &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR,   &zero, 4));
++    OK(uc_mem_write(uc, POST_MARK_ADDR, &zero, 4));
++
++    uint32_t init_sp   = STACK_TOP;
++    uint32_t reset_vec = RESET_ADDR | 1u;
++    uint32_t isr_vec   = ISR_ADDR   | 1u;
++    OK(uc_mem_write(uc, 0x00000000, &init_sp,    4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vec,  4));
++    OK(uc_mem_write(uc, EXC_NUM * 4, &isr_vec,   4));
++
++    uint8_t isr_buf[512] = {0};
++    uint32_t isr_len = build_isr_no_it(isr_buf);
++    OK(uc_mem_write(uc, ISR_ADDR, isr_buf, isr_len));
++
++    uint8_t fg_buf[256] = {0};
++    uint32_t fg_len = build_foreground(fg_buf);
++    OK(uc_mem_write(uc, RESET_ADDR, fg_buf, fg_len));
++
++    int sp   = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP,   &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* Host-side ISER prime — the new build_foreground only does ISPR. */
++    uint32_t iser0 = 1u << IRQ_NUM;
++    OK(uc_mem_write(uc, NVIC_ISER0, &iser0, 4));
++
++    (void)uc_emu_start(uc, RESET_ADDR | 1u, 0, 0, 20000);
++
++    uint32_t tx_mark = 0, ft_mark = 0, post_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR,   &tx_mark,   4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR,   &ft_mark,   4));
++    OK(uc_mem_read(uc, POST_MARK_ADDR, &post_mark, 4));
++
++    printf("\n  [excret-no-it] post_mark=0x%08x tx_mark=0x%08x ft_mark=0x%08x\n",
++           post_mark, tx_mark, ft_mark);
++
++    TEST_CHECK(post_mark == POST_MARK_VAL);
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("no-IT variant TX body missed: tx_mark=0x%08x ft_mark=0x%08x",
++                 tx_mark, ft_mark);
++    }
++    TEST_CHECK(ft_mark == 0);
++}
++
++TEST_LIST = {
++    { "test_it_block_via_exception_return",              test_it_block_via_exception_return },
++    { "test_double_bmi_without_it_via_exception_return", test_double_bmi_without_it_via_exception_return },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_it_block_hooked.c b/tests/unit/test_arm_it_block_hooked.c
+new file mode 100644
+index 00000000..5714320b
+--- /dev/null
++++ b/tests/unit/test_arm_it_block_hooked.c
+@@ -0,0 +1,316 @@
++/*
++ * test_arm_it_block_hooked.c
++ *
++ * Investigate whether installing a UC_HOOK_CODE callback over the code range
++ * changes TCG behaviour around the IT-block + double-bmi pattern used by
++ * embassy_stm32 0.6.0's UART ISR at 0x080119DC.
++ *
++ * The baseline test (test_arm_it_block_two_bmi.c) runs WITHOUT any hooks and
++ * PASSES. The live emulator installs multiple UC_HOOK_CODE hooks over various
++ * ranges and reproduces the bug: the two post-IT insns appear elided, and the
++ * final bmi.n branches on stale flags from the IT block.
++ *
++ * This test replicates the same layout as variant 1 of the baseline but
++ * installs a UC_HOOK_CODE covering the full [CODE_BASE, CODE_BASE+CODE_SIZE)
++ * range. Two sub-variants:
++ *   (1) test_hook_noop            — hook callback is a pure no-op.
++ *   (2) test_hook_counts_each_pc  — hook records a per-PC fire count; we then
++ *                                    verify both post-IT PCs fire exactly once.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++#include <stdio.h>
++
++#define CODE_BASE  0x08000000u
++#define CODE_SIZE  0x1000u
++#define SRAM_BASE  0x20000000u
++#define SRAM_SIZE  0x1000u
++#define STACK_TOP  (SRAM_BASE + SRAM_SIZE - 0x10)
++
++#define SR_OFFSET       0
++#define CR1_OFFSET      12
++#define TX_MARK_ADDR    (SRAM_BASE + 0x100)
++#define FT_MARK_ADDR    (SRAM_BASE + 0x104)
++#define TX_MARK_VAL     0xAABB0001u
++#define FT_MARK_VAL     0xAABB0002u
++
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++static void emit32(uint16_t **p, uint32_t v) {
++    emit16(p, (uint16_t)(v >> 16));
++    emit16(p, (uint16_t)(v & 0xFFFF));
++}
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++static void emit_it(uint16_t **p, unsigned cond, unsigned mask) {
++    emit16(p, (uint16_t)(0xBF00 | (cond << 4) | (mask & 0xF)));
++}
++static void emit_movs_w_lsl(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    unsigned imm3 = (imm5 >> 2) & 0x7;
++    unsigned imm2 = imm5 & 0x3;
++    uint32_t hw1 = 0xEA5F;
++    uint32_t hw2 = (imm3 << 12) | (rd << 8) | (imm2 << 6) | (0 << 4) | rm;
++    emit32(p, (hw1 << 16) | hw2);
++}
++static void emit_lsls(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    emit16(p, (uint16_t)(0x0000 | ((imm5 & 0x1F) << 6) | ((rm & 7) << 3) | (rd & 7)));
++}
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val) {
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++static void emit_bkpt(uint16_t **p) { emit16(p, 0xBE00); }
++static void emit_b_n(uint16_t **p, int offset_halfwords) {
++    uint16_t imm11 = (uint16_t)(offset_halfwords & 0x7FF);
++    emit16(p, (uint16_t)(0xE000 | imm11));
++}
++
++#define COND_MI  4
++
++/* ------------------- hook callbacks ------------------- */
++
++static void hook_noop_cb(uc_engine *uc, uint64_t address, uint32_t size, void *user_data)
++{
++    (void)uc; (void)address; (void)size; (void)user_data;
++}
++
++/* For the counting variant we record per-PC fire counts in a simple flat array
++ * keyed by (pc - CODE_BASE)/2 (halfword index). CODE_SIZE/2 = 2048 slots. */
++#define MAX_HW_SLOTS (CODE_SIZE / 2)
++static uint32_t g_pc_hits[MAX_HW_SLOTS];
++/* Also record the idx of each of the two post-IT insns so the test can look
++ * up counters after emulation — populated by the builder. */
++static size_t g_idx_post_it_ldr;   /* the ldr r0,[r4,#0] immediately after the bmi */
++static size_t g_idx_post_it_lsls;  /* the lsls r0,r0,#24 after that ldr */
++
++static void hook_count_cb(uc_engine *uc, uint64_t address, uint32_t size, void *user_data)
++{
++    (void)uc; (void)size; (void)user_data;
++    if (address >= CODE_BASE && address < CODE_BASE + CODE_SIZE) {
++        size_t idx = (size_t)((address - CODE_BASE) / 2);
++        if (idx < MAX_HW_SLOTS) {
++            g_pc_hits[idx]++;
++        }
++    }
++}
++
++/* ------------------- common builder ------------------- */
++/* Build the IT-block + double-bmi code into buf, return code_len.
++ * Also stores the halfword index of the post-IT ldr and lsls into globals so
++ * the test can look them up in g_pc_hits. */
++static uint32_t build_code(uint8_t *buf)
++{
++    uint16_t *p = (uint16_t *)buf;
++
++    emit_load32(&p, 4, SRAM_BASE);
++    emit_movs_imm8(&p, 6, 1u << 6);
++    emit_lsls(&p, 0, 6, 25);           /* N=1 entering IT */
++
++    emit_it(&p, COND_MI, 0x4);
++    emit16(&p, 0x68E0);                /* ldrmi r0,[r4,#12] */
++    emit_movs_w_lsl(&p, 0, 0, 25);     /* movsmi.w r0,r0,#25 -> N=0 */
++
++    size_t idx_bmi1 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);                /* placeholder bmi */
++
++    /* First post-IT insn: ldr r0,[r4,#0] */
++    g_idx_post_it_ldr = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0x6820);
++    /* Second post-IT insn: lsls r0,r0,#24 */
++    g_idx_post_it_lsls = (size_t)(p - (uint16_t *)buf);
++    emit_lsls(&p, 0, 0, 24);
++
++    size_t idx_bmi2 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);
++
++    emit_load32(&p, 1, FT_MARK_VAL);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_ft = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    size_t idx_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, 0xDEAD0001u);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    size_t idx_tx = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, TX_MARK_VAL);
++    emit_load32(&p, 2, TX_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++
++    size_t idx_end = (size_t)(p - (uint16_t *)buf);
++    emit_bkpt(&p);
++
++    {
++        uint16_t *bp = (uint16_t *)buf;
++        int32_t disp;
++        disp = (int32_t)(idx_rxne - (idx_bmi1 + 2));
++        bp[idx_bmi1] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_tx - (idx_bmi2 + 2));
++        bp[idx_bmi2] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_ft + 2));
++        bp[idx_b_end_after_ft] = (uint16_t)(0xE000 | (disp & 0x7FF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_rxne + 2));
++        bp[idx_b_end_after_rxne] = (uint16_t)(0xE000 | (disp & 0x7FF));
++    }
++
++    return (uint32_t)((uint8_t *)p - buf);
++}
++
++/* ------------------- sub-variant 1: no-op hook ------------------- */
++static void test_hook_noop(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x00000020u, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR, &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR, &zero, 4));
++
++    uint8_t buf[512] = {0};
++    uint32_t code_len = build_code(buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    /* Install UC_HOOK_CODE covering the whole code range. */
++    uc_hook h = 0;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)hook_noop_cb, NULL,
++                   CODE_BASE, CODE_BASE + CODE_SIZE - 1));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 200);
++    (void)r;
++
++    uint32_t tx_mark = 0, ft_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR, &tx_mark, 4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR, &ft_mark, 4));
++    uint32_t r0 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("hook_noop: TX body never ran: tx_mark=0x%08x "
++                 "(expected 0x%08x). r0=0x%08x ft_mark=0x%08x",
++                 tx_mark, TX_MARK_VAL, r0, ft_mark);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("hook_noop: FT marker written 0x%08x (bug reproduced under "
++                 "no-op UC_HOOK_CODE)", ft_mark);
++    }
++    if (!TEST_CHECK(r0 == 0xC0000000u)) {
++        TEST_MSG("hook_noop: r0=0x%08x (expected 0xC0000000). "
++                 "0x78000000 means post-IT ldr/lsls were elided, stale movs.w result kept.",
++                 r0);
++    }
++
++    uc_close(uc);
++}
++
++/* ------------------- sub-variant 2: per-PC counter ------------------- */
++static void test_hook_counts_each_pc(void)
++{
++    memset(g_pc_hits, 0, sizeof(g_pc_hits));
++
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x00000020u, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR, &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR, &zero, 4));
++
++    uint8_t buf[512] = {0};
++    uint32_t code_len = build_code(buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    uc_hook h = 0;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)hook_count_cb, NULL,
++                   CODE_BASE, CODE_BASE + CODE_SIZE - 1));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 200);
++    (void)r;
++
++    uint32_t tx_mark = 0, ft_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR, &tx_mark, 4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR, &ft_mark, 4));
++    uint32_t r0 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++
++    uint32_t ldr_hits  = g_pc_hits[g_idx_post_it_ldr];
++    uint32_t lsls_hits = g_pc_hits[g_idx_post_it_lsls];
++
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("hook_count: TX body never ran: tx_mark=0x%08x r0=0x%08x",
++                 tx_mark, r0);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("hook_count: FT marker written 0x%08x (bug reproduced under "
++                 "counting UC_HOOK_CODE)", ft_mark);
++    }
++    if (!TEST_CHECK(r0 == 0xC0000000u)) {
++        TEST_MSG("hook_count: r0=0x%08x (expected 0xC0000000)", r0);
++    }
++
++    if (!TEST_CHECK(ldr_hits == 1)) {
++        TEST_MSG("hook_count: post-IT ldr r0,[r4,#0] at pc=0x%08x fired %u "
++                 "times (expected 1) — if 0, TCG elided it despite hook",
++                 (unsigned)(CODE_BASE + 2u * g_idx_post_it_ldr), ldr_hits);
++    }
++    if (!TEST_CHECK(lsls_hits == 1)) {
++        TEST_MSG("hook_count: post-IT lsls r0,r0,#24 at pc=0x%08x fired %u "
++                 "times (expected 1) — if 0, TCG elided it despite hook",
++                 (unsigned)(CODE_BASE + 2u * g_idx_post_it_lsls), lsls_hits);
++    }
++
++    /* Always print a summary for diagnostic purposes. */
++    printf("[hook_count] post-IT ldr  pc=0x%08x hits=%u\n",
++           (unsigned)(CODE_BASE + 2u * g_idx_post_it_ldr), ldr_hits);
++    printf("[hook_count] post-IT lsls pc=0x%08x hits=%u\n",
++           (unsigned)(CODE_BASE + 2u * g_idx_post_it_lsls), lsls_hits);
++    printf("[hook_count] tx_mark=0x%08x ft_mark=0x%08x r0=0x%08x\n",
++           tx_mark, ft_mark, r0);
++
++    uc_close(uc);
++}
++
++TEST_LIST = {
++    { "test_hook_noop",            test_hook_noop },
++    { "test_hook_counts_each_pc",  test_hook_counts_each_pc },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_it_block_mmio.c b/tests/unit/test_arm_it_block_mmio.c
+new file mode 100644
+index 00000000..9f0b6fd6
+--- /dev/null
++++ b/tests/unit/test_arm_it_block_mmio.c
+@@ -0,0 +1,259 @@
++/*
++ * test_arm_it_block_mmio.c
++ *
++ * Near-copy of test_arm_it_block_two_bmi.c, but the [r4, #…] reads go
++ * through an MMIO callback (uc_mmio_map) instead of plain RAM.  This
++ * isolates the hypothesis that MMIO-backed load codegen causes the
++ * post-IT instructions to be elided.
++ *
++ * Baseline (RAM-backed) PASSES.  If this MMIO-backed variant FAILS,
++ * the bug is reproduced in isolation and the culprit is the MMIO
++ * load path, not the IT block / codegen in general.
++ *
++ * Sequence (identical to two_bmi variant 1):
++ *     lsls  r0, r6, #25   ; set N=1 (MI true)
++ *     itt   mi
++ *     ldrmi r0, [r4, #12] ; CR1 read (MMIO)
++ *     movsmi.w r0, r0, lsl #25 ; N=0 after
++ *     bmi.n rxne_body     ; NOT taken
++ *     ldr   r0, [r4, #0]  ; fresh SR read (MMIO) — suspect skipped
++ *     lsls  r0, r0, #24   ; TXE -> N=1 — suspect skipped
++ *     bmi.n tx_body       ; SHOULD be taken iff prior two ran
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++#define CODE_BASE   0x08000000u
++#define CODE_SIZE   0x1000u
++#define SRAM_BASE   0x20000000u
++#define SRAM_SIZE   0x1000u
++#define STACK_TOP   (SRAM_BASE + SRAM_SIZE - 0x10)
++
++/* MMIO region mirrors UART5 at the real STM32 UART5 base so this matches
++ * the firmware-shape scenario as closely as possible. */
++#define MMIO_BASE   0x40005000u
++#define MMIO_SIZE   0x400u
++
++/* "Register" offsets matching the real UART model used by the firmware. */
++#define SR_OFFSET       0
++#define CR1_OFFSET      12
++
++/* Marker slots live in RAM, not MMIO. */
++#define TX_MARK_ADDR    (SRAM_BASE + 0x100)
++#define FT_MARK_ADDR    (SRAM_BASE + 0x104)
++#define TX_MARK_VAL     0xAABB0001u
++#define FT_MARK_VAL     0xAABB0002u
++
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++static void emit32(uint16_t **p, uint32_t v) {
++    emit16(p, (uint16_t)(v >> 16));
++    emit16(p, (uint16_t)(v & 0xFFFF));
++}
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++static void emit_it(uint16_t **p, unsigned cond, unsigned mask) {
++    emit16(p, (uint16_t)(0xBF00 | (cond << 4) | (mask & 0xF)));
++}
++static void emit_movs_w_lsl(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    unsigned imm3 = (imm5 >> 2) & 0x7;
++    unsigned imm2 = imm5 & 0x3;
++    uint32_t hw1 = 0xEA5F;
++    uint32_t hw2 = (imm3 << 12) | (rd << 8) | (imm2 << 6) | (0 << 4) | rm;
++    emit32(p, (hw1 << 16) | hw2);
++}
++static void emit_lsls(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    emit16(p, (uint16_t)(0x0000 | ((imm5 & 0x1F) << 6) | ((rm & 7) << 3) | (rd & 7)));
++}
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val) {
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++static void emit_bkpt(uint16_t **p) { emit16(p, 0xBE00); }
++static void emit_b_n(uint16_t **p, int offset_halfwords) {
++    uint16_t imm11 = (uint16_t)(offset_halfwords & 0x7FF);
++    emit16(p, (uint16_t)(0xE000 | imm11));
++}
++
++#define COND_MI  4
++
++/* ---------- MMIO callbacks (mirror stm32_uart.c shape) ----------
++ *
++ * read_cb: offset 0 (SR)   -> 0xC0  (TXE=1, RXNE=0)
++ *          offset 12 (CR1) -> 0x20  (bit 5 set; arbitrary, chosen so
++ *                                    CR1 << 25 = 0x40000000 -> N=0)
++ *          other            -> 0
++ *
++ * write_cb: no-op (we never write in this test, but a cb must be
++ *           present for completeness matching the real uart model).
++ */
++static uint64_t g_read_count = 0;
++static uint64_t g_last_offset = (uint64_t)-1;
++
++static uint64_t mmio_read_cb(uc_engine *uc, uint64_t offset,
++                             unsigned size, void *user_data)
++{
++    (void)uc; (void)size; (void)user_data;
++    g_read_count++;
++    g_last_offset = offset;
++    switch (offset) {
++    case SR_OFFSET:  return 0xC0u;
++    case CR1_OFFSET: return 0x20u;
++    default:         return 0;
++    }
++}
++
++static void mmio_write_cb(uc_engine *uc, uint64_t offset,
++                          unsigned size, uint64_t value, void *user_data)
++{
++    (void)uc; (void)offset; (void)size; (void)value; (void)user_data;
++}
++
++static void test_double_bmi_after_it_mmio(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* Back [r4, #…] with MMIO instead of RAM. */
++    OK(uc_mmio_map(uc, MMIO_BASE, MMIO_SIZE,
++                   mmio_read_cb,  NULL,
++                   mmio_write_cb, NULL));
++
++    /* Clear marker slots in RAM. */
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR, &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR, &zero, 4));
++
++    uint8_t buf[512] = {0};
++    uint16_t *p = (uint16_t *)buf;
++
++    /* r4 = MMIO_BASE (peripheral base; [r4,#0]=SR via cb, [r4,#12]=CR1 via cb) */
++    emit_load32(&p, 4, MMIO_BASE);
++    emit_movs_imm8(&p, 6, 1u << 6);   /* r6 = 0x40 */
++    emit_lsls(&p, 0, 6, 25);          /* r0 = 0x80000000, N=1 (MI TRUE) */
++
++    emit_it(&p, COND_MI, 0x4);        /* itt mi */
++    emit16(&p, 0x68E0);               /* ldrmi r0, [r4, #12]  -> MMIO read CR1 */
++    emit_movs_w_lsl(&p, 0, 0, 25);    /* movsmi.w r0, r0, lsl #25 ; N=0 */
++
++    size_t idx_bmi1 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);               /* bmi.n rxne_body (placeholder) */
++
++    emit16(&p, 0x6820);               /* ldr r0, [r4, #0]   -> MMIO read SR */
++    emit_lsls(&p, 0, 0, 24);          /* lsls r0, r0, #24 ; N=1 if SR TXE set */
++
++    size_t idx_bmi2 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);               /* bmi.n tx_body (placeholder) */
++
++    /* Fall-through path */
++    emit_load32(&p, 1, FT_MARK_VAL);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));   /* str r1,[r2] */
++    size_t idx_b_end_after_ft = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    /* RXNE body (poison) */
++    size_t idx_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, 0xDEAD0001u);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    /* TX body */
++    size_t idx_tx = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, TX_MARK_VAL);
++    emit_load32(&p, 2, TX_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++
++    size_t idx_end = (size_t)(p - (uint16_t *)buf);
++    emit_bkpt(&p);
++
++    /* Patch branches */
++    {
++        uint16_t *bp = (uint16_t *)buf;
++        int32_t disp;
++        disp = (int32_t)(idx_rxne - (idx_bmi1 + 2));
++        bp[idx_bmi1] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_tx - (idx_bmi2 + 2));
++        bp[idx_bmi2] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_ft + 2));
++        bp[idx_b_end_after_ft] = (uint16_t)(0xE000 | (disp & 0x7FF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_rxne + 2));
++        bp[idx_b_end_after_rxne] = (uint16_t)(0xE000 | (disp & 0x7FF));
++    }
++
++    uint32_t code_len = (uint32_t)((uint8_t *)p - buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    g_read_count = 0;
++    g_last_offset = (uint64_t)-1;
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 200);
++    (void)r;
++
++    uint32_t tx_mark = 0, ft_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR, &tx_mark, 4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR, &ft_mark, 4));
++
++    uint32_t r0 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++
++    fprintf(stderr,
++            "[mmio] tx_mark=0x%08x ft_mark=0x%08x r0=0x%08x "
++            "mmio_reads=%llu last_off=0x%llx\n",
++            tx_mark, ft_mark, r0,
++            (unsigned long long)g_read_count,
++            (unsigned long long)g_last_offset);
++
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("MMIO-backed TX body never ran: tx_mark=0x%08x "
++                 "(expected 0x%08x). Post-IT ldr+lsls likely elided. "
++                 "r0=0x%08x (0x78000000 -> ldr[r4,#0] was skipped; "
++                 "0xC0000000 -> both executed correctly). "
++                 "ft_mark=0x%08x, mmio_reads=%llu",
++                 tx_mark, TX_MARK_VAL, r0, ft_mark,
++                 (unsigned long long)g_read_count);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("MMIO variant fell through: ft_mark=0x%08x "
++                 "(bug reproduced with MMIO backing)", ft_mark);
++    }
++    if (!TEST_CHECK(r0 == 0xC0000000u)) {
++        TEST_MSG("r0 mismatch: got 0x%08x, expected 0xC0000000 "
++                 "(0x78000000 = CR1<<25 from IT-block movs.w => "
++                 "fresh SR read skipped)", r0);
++    }
++
++    uc_close(uc);
++}
++
++TEST_LIST = {
++    { "test_double_bmi_after_it_mmio", test_double_bmi_after_it_mmio },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_it_block_post.c b/tests/unit/test_arm_it_block_post.c
+new file mode 100644
+index 00000000..3e1d8415
+--- /dev/null
++++ b/tests/unit/test_arm_it_block_post.c
+@@ -0,0 +1,326 @@
++/*
++ * test_arm_it_block_post.c
++ *
++ * Reproducer for a bug observed at PC 0x080119E8 in real firmware:
++ * the instruction immediately following a Thumb-2 IT block (whose flag
++ * state ends up making the predicated condition FALSE) was never
++ * executed, even though it is outside the IT block and must be
++ * unconditional.
++ *
++ * The simplest reproducer is:
++ *
++ *     movs   r2, #1          ; N=0, Z=0 -> MI is FALSE
++ *     itt    mi              ; predicate next two insns on MI
++ *     ldrmi  r0, [r4, #12]   ; SKIPPED (MI false)
++ *     movsmi.w r0, r0, lsl #25 ; SKIPPED (MI false)
++ *     mov    r2, #0x42       ; UNCONDITIONAL (outside IT)
++ *
++ * The bug causes the final `mov r2, #0x42` to be skipped.
++ *
++ * The exact firmware shape uses MI-true on entry:
++ *
++ *     movs    r0, #0x80000000 ; N=1 -> MI TRUE
++ *     itt     mi
++ *     movsmi  r0, #1          ; MI true -> N=0
++ *     movsmi.w r0, r0, lsl #25 ; MI still true per IT semantics
++ *     mov     r2, #0x42       ; unconditional -- but skipped under bug
++ *
++ * Both variants are included.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++#define CODE_BASE  0x08000000u
++#define CODE_SIZE  0x1000u
++#define SRAM_BASE  0x20000000u
++#define SRAM_SIZE  0x1000u
++#define STACK_TOP  (SRAM_BASE + SRAM_SIZE - 0x10)
++
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++static void emit32(uint16_t **p, uint32_t v) {
++    /* Thumb-2: first halfword is high 16 bits, then low 16 bits */
++    emit16(p, (uint16_t)(v >> 16));
++    emit16(p, (uint16_t)(v & 0xFFFF));
++}
++
++/* movs rd, #imm8 (T1, 16-bit) */
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++/* mov rd, #imm8 (T1 movs, 16-bit) — same as movs */
++/* mov.w rd, #imm (T2, 32-bit, no flags set): we use movs for simplicity */
++
++/* IT{x{y{z}}} cond — 16-bit: 0xBF | (cond<<4) | mask */
++static void emit_it(uint16_t **p, unsigned cond, unsigned mask) {
++    emit16(p, (uint16_t)(0xBF00 | (cond << 4) | (mask & 0xF)));
++}
++
++/* movs.w rd, rm, lsl #imm5 (T3, 32-bit, flag-setting)
++ * Encoding: 1110101 0010 S 1111 0 imm3 Rd imm2 type Rm
++ *           S=1 (flag-setting), type=00 (LSL)
++ * For rd=r0, rm=r0, imm=25 (firmware used 25): ea5f 6040
++ */
++static void emit_movs_w_lsl(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    unsigned imm3 = (imm5 >> 2) & 0x7;
++    unsigned imm2 = imm5 & 0x3;
++    uint32_t hw1 = 0xEA5F; /* 1110 1010 0101 1111 : mov{s}.w with S=1, Rn=15 */
++    uint32_t hw2 = (imm3 << 12) | (rd << 8) | (imm2 << 6) | (0 << 4) | rm;
++    emit32(p, (hw1 << 16) | hw2);
++}
++
++/* movs rd, rm (T2, 16-bit): 0x0000 | (rm << 3) | rd (lsls imm=0)
++ * Actually lsls rd, rm, #0 — sets flags based on rm.
++ */
++static void emit_movs_reg(uint16_t **p, unsigned rd, unsigned rm) {
++    emit16(p, (uint16_t)(0x0000 | (0 << 6) | (rm << 3) | rd));
++}
++
++/* movw rd, #imm16 (T3, 32-bit) */
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val) {
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++
++static void emit_bkpt(uint16_t **p) { emit16(p, 0xBE00); }
++static void emit_nop(uint16_t **p)  { emit16(p, 0xBF00); }
++
++/* Condition codes */
++#define COND_MI  4
++#define COND_PL  5
++
++/*
++ * Variant A: MI is FALSE at IT entry -> both predicated insns skipped
++ * Checks that the post-IT mov still executes.
++ */
++static void test_it_mi_false_post_executes(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    uint8_t buf[256] = {0};
++    uint16_t *p = (uint16_t *)buf;
++
++    /* Set up: r2 = 0, r0 = 1 (positive, so N=0 -> MI FALSE) */
++    emit_movs_imm8(&p, 2, 0);          /* movs r2, #0 */
++    emit_movs_imm8(&p, 0, 1);          /* movs r0, #1 (sets flags: N=0) */
++    /* ITT MI: firstcond=4 (MI), "TT" -> mask encoding for "TT"
++     * mask field: bit3 = firstcond[0] for T in slot 2 -> 0
++     * then bit2 = 1 (terminator for 2-insn block)
++     * so mask = 0b0100 = 4
++     */
++    emit_it(&p, COND_MI, 0x4);         /* itt mi */
++    emit_movs_imm8(&p, 0, 0x11);       /* movsmi r0, #0x11 (skipped) */
++    emit_movs_w_lsl(&p, 0, 0, 25);     /* movsmi.w r0, r0, lsl #25 (skipped) */
++    /* Post-IT: unconditional */
++    emit_movs_imm8(&p, 2, 0x42);       /* mov r2, #0x42 */
++    emit_bkpt(&p);
++
++    uint32_t code_len = (uint32_t)((uint8_t *)p - buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 100);
++    (void)r;
++
++    uint32_t r0 = 0, r2 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
++
++    /* MI was false, so predicated movs were skipped: r0 stays = 1 */
++    TEST_CHECK(r0 == 1);
++    /* Post-IT mov MUST have executed. */
++    if (!TEST_CHECK(r2 == 0x42)) {
++        TEST_MSG("post-IT unconditional mov was skipped; r2=0x%08x "
++                 "(IT-block state leaked past end)", r2);
++    }
++    uc_close(uc);
++}
++
++/*
++ * Variant B: MI is TRUE at IT entry, movs.w updates flags so that MI would
++ * become false AFTER it; verifies the post-IT mov runs unconditionally.
++ * This is the exact shape of the firmware bug at 0x080119E8.
++ */
++static void test_it_mi_true_then_flags_flip_post_executes(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    uint8_t buf[256] = {0};
++    uint16_t *p = (uint16_t *)buf;
++
++    /* r2 = 0 FIRST (this sets Z=1, N=0).
++     * Then r0 = 0x80000000, then movs r0,r0 to set N=1 (MI TRUE)
++     * — must be the LAST flag-setting insn before IT. */
++    emit_movs_imm8(&p, 2, 0);          /* r2 = 0 (sets N=0,Z=1 but ok) */
++    emit_load32(&p, 0, 0x80000000u);   /* movw/movt r0, 0x80000000 (no flags) */
++    emit_movs_reg(&p, 0, 0);           /* movs r0, r0  -> sets N=1 (MI true) */
++    emit_it(&p, COND_MI, 0x4);         /* itt mi */
++    emit_movs_imm8(&p, 0, 1);          /* movsmi r0, #1 (executed; sets N=0) */
++    emit_movs_w_lsl(&p, 0, 0, 25);     /* movsmi.w r0, r0, lsl #25 (executed;
++                                          result = 1<<25 = 0x02000000; N=0) */
++    /* Post-IT — MUST run regardless of current N flag */
++    emit_movs_imm8(&p, 2, 0x42);       /* mov r2, #0x42 */
++    emit_bkpt(&p);
++
++    uint32_t code_len = (uint32_t)((uint8_t *)p - buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 100);
++    (void)r;
++
++    uint32_t r0 = 0, r2 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
++
++    /* Both predicated insns ran; r0 = 1 << 25 */
++    if (!TEST_CHECK(r0 == (1u << 25))) {
++        TEST_MSG("IT-predicated movs.w did not execute as expected; r0=0x%08x", r0);
++    }
++    /* Post-IT unconditional mov MUST have executed even though final N=0 */
++    if (!TEST_CHECK(r2 == 0x42)) {
++        TEST_MSG("post-IT unconditional mov was skipped; r2=0x%08x "
++                 "(flags set by movs.w inside IT leaked into next insn's predication)",
++                 r2);
++    }
++    uc_close(uc);
++}
++
++/*
++ * Variant C: Exact firmware shape at 0x080119DE:
++ *   itt mi                     ; bf44
++ *   ldrmi   r0, [r4, #12]      ; 68e0   (predicated load, MI true)
++ *   movsmi.w r0, r0, lsl #25   ; ea5f 6040 (predicated, MI true,
++ *                                             result sets N=0)
++ *   bmi.n   <skipped>          ; d4xx   (self-predicated, outside IT)
++ *   ldr     r0, [r4, #0]       ; 6820   (UNCONDITIONAL — reported
++ *                                        skipped in live firmware)
++ *
++ * The flag-setting movs.w inside IT produces a non-negative result,
++ * so after the block MI is FALSE. The post-IT `bmi` therefore does
++ * not take the branch, and the next instruction is an unconditional
++ * ldr that must run.
++ *
++ * This mirrors the exact bytes in firmware so we exercise any
++ * size-detection / IT-slot-count decoder bug.
++ */
++static void test_it_then_bmi_then_unconditional_ldr(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* Arrange r4 -> SRAM so [r4,#0] and [r4,#12] are readable. */
++    uint32_t data[8] = { 0xDEADBEEFu, 0, 0, 0x80000000u /* offset 12 */,
++                         0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, data, sizeof(data)));
++
++    uint8_t buf[256] = {0};
++    uint16_t *p = (uint16_t *)buf;
++
++    /* r4 = SRAM_BASE; r2 = 0 */
++    emit_movs_imm8(&p, 2, 0);                /* r2 = 0 */
++    emit_load32(&p, 4, SRAM_BASE);           /* r4 = SRAM_BASE (no flags) */
++    /* Set N=1 so MI is TRUE entering the IT block. We use a register
++     * value whose high bit is 1 and a flag-setting move. */
++    emit_load32(&p, 1, 0x80000000u);
++    emit_movs_reg(&p, 1, 1);                 /* movs r1, r1 -> N=1 */
++
++    /* itt mi */
++    emit_it(&p, COND_MI, 0x4);
++    /* ldrmi r0, [r4, #12] — T1 16-bit: 0x6800 | (imm/4)<<6 | rn<<3 | rt
++     * imm/4 = 3, rn=4, rt=0 -> 0x68e0 */
++    emit16(&p, 0x68E0);
++    /* movsmi.w r0, r0, lsl #25 — 0xEA5F 0x6040 */
++    emit_movs_w_lsl(&p, 0, 0, 25);
++
++    /* bmi.n <forward to end+4> — this won't be taken (MI false now)
++     * We point it at `emit_bkpt` a few words ahead so IF it were taken
++     * we'd BKPT early and r2 would stay 0. */
++    /* Reserve space: assume forward branch offset of +4 (skip the
++     * next ldr + mov r2,#0x42). Actually encode branch target at the
++     * trap insn. Use imm8: bmi.n target where target = pc+4+imm8*2.
++     * We'll place a BKPT as the branch target. */
++    /* For simplicity, branch forward by 6 bytes (3 halfwords) from
++     * the insn after bmi: that skips ldr(2) + mov(2) and lands on a
++     * BKPT. Our format: 0xD4 imm8. If PC at bmi = X, target = X+4+imm8*2.
++     * imm8 = (target - (X+4)) / 2. We want target = after the final
++     * mov r2,#0x42 (3 halfwords = 6 bytes) -> imm8 = 6/2 = 3? Actually:
++     * target - X - 4 = 6  -> imm8 = 3. That lands on the BKPT, which
++     * is fine (branch not taken anyway). */
++    emit16(&p, (uint16_t)(0xD400 | 3));      /* bmi.n +6 */
++
++    /* Unconditional ldr r0, [r4, #0] — 16-bit T1: imm/4=0, rn=4, rt=0 -> 0x6820 */
++    emit16(&p, 0x6820);
++    /* mov r2, #0x42 — unconditional */
++    emit_movs_imm8(&p, 2, 0x42);
++    emit_bkpt(&p);
++
++    uint32_t code_len = (uint32_t)((uint8_t *)p - buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 100);
++    (void)r;
++
++    uint32_t r0 = 0, r2 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
++
++    /* After IT: r0 = 0x80000000 (loaded), then lsl#25 -> 0 (N=0, MI false).
++     * Then bmi not taken. Then unconditional ldr r0, [r4, #0] -> 0xDEADBEEF.
++     * Then mov r2, #0x42. */
++    if (!TEST_CHECK(r0 == 0xDEADBEEFu)) {
++        TEST_MSG("post-IT unconditional ldr skipped; r0=0x%08x "
++                 "(this is the firmware 0x080119E8 bug)", r0);
++    }
++    if (!TEST_CHECK(r2 == 0x42)) {
++        TEST_MSG("post-IT unconditional mov skipped; r2=0x%08x", r2);
++    }
++    uc_close(uc);
++}
++
++TEST_LIST = {
++    { "test_it_mi_false_post_executes",               test_it_mi_false_post_executes },
++    { "test_it_mi_true_then_flags_flip_post_executes", test_it_mi_true_then_flags_flip_post_executes },
++    { "test_it_then_bmi_then_unconditional_ldr",       test_it_then_bmi_then_unconditional_ldr },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_it_block_two_bmi.c b/tests/unit/test_arm_it_block_two_bmi.c
+new file mode 100644
+index 00000000..42604e1f
+--- /dev/null
++++ b/tests/unit/test_arm_it_block_two_bmi.c
+@@ -0,0 +1,379 @@
++/*
++ * test_arm_it_block_two_bmi.c
++ *
++ * Focused reproducer for the suspected TCG "skipped instruction after IT
++ * block" bug observed in embassy_stm32 0.6.0's UART ISR at PC 0x080119DC:
++ *
++ *     0x080119DC   lsls  r0, r6, #25        ; test RXNEIE -> sets N
++ *     0x080119E0   itt   mi                  ; MI-true entry
++ *     0x080119E2   ldrmi r0, [r4, #12]      ; itt slot 1 (CR1 read)
++ *     0x080119E4   movsmi.w r0, r0, lsl #25 ; itt slot 2 (S-suffix -> flags)
++ *     0x080119E6   bmi.n <RXNE body>        ; NOT taken (RXNE=0)
++ *     0x080119E8   ldr   r0, [r4, #0]      ; fresh SR read       <-- skipped?
++ *     0x080119EA   lsls  r0, r0, #24       ; TXE -> N            <-- skipped?
++ *     0x080119EC   bmi.n <TX body>         ; SHOULD be taken (TXE=1)
++ *
++ * The existing test_arm_it_block_post.c variant C proves the simple
++ * it/ldr/movs.w/bmi/ldr sequence executes correctly. This test adds
++ * the DOUBLE-BMI pattern plus distinctive marker stores on each target
++ * so we can observe directly whether the final bmi.n branched on the
++ * fresh SR byte (correct) or on stale flags set by the IT-block movs.w
++ * (bug).
++ *
++ * The observable distinguishing quantity:
++ *   - If the two post-IT instructions execute, the final bmi.n WILL be
++ *     taken (TXE bit set in the fresh SR), so we write the TX_MARKER.
++ *   - If they are elided, the bmi.n branches on the N flag left by
++ *     movs.w r0,r0,lsl #25 which is 0 (the loaded CR1 value has bit 7
++ *     clear by construction), so bmi.n is NOT taken and we write
++ *     FALLTHROUGH_MARKER instead.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++#define CODE_BASE  0x08000000u
++#define CODE_SIZE  0x1000u
++#define SRAM_BASE  0x20000000u
++#define SRAM_SIZE  0x1000u
++#define STACK_TOP  (SRAM_BASE + SRAM_SIZE - 0x10)
++
++/* SRAM layout (pretend this is the UART regs block at r4):
++ *   [r4, #0]  = SR = 0x000000C0 (TXE=1<<7, RXNE=0)  -> lsls #24 -> bit31=1 (N=1)
++ *   [r4, #12] = CR1 shadow = 0x00000020 (RXNEIE bit in USART is bit 5, but we
++ *               DO NOT need to mirror that; we just need the value shifted
++ *               left by 25 to produce N=0). 0x20<<25 = 0x4_0000_0000 truncated
++ *               = 0x40000000 — bit31=0, so N=0. Good.
++ * Marker addresses:
++ *   SRAM_BASE + 0x100 = TX_MARKER slot  -> value 0xAABB0001 if TX body hit
++ *   SRAM_BASE + 0x104 = FALLTHROUGH slot -> value 0xAABB0002 if bmi fallthrough
++ */
++#define SR_OFFSET       0
++#define CR1_OFFSET      12
++#define TX_MARK_ADDR    (SRAM_BASE + 0x100)
++#define FT_MARK_ADDR    (SRAM_BASE + 0x104)
++#define TX_MARK_VAL     0xAABB0001u
++#define FT_MARK_VAL     0xAABB0002u
++
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++static void emit32(uint16_t **p, uint32_t v) {
++    emit16(p, (uint16_t)(v >> 16));
++    emit16(p, (uint16_t)(v & 0xFFFF));
++}
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++static void emit_it(uint16_t **p, unsigned cond, unsigned mask) {
++    emit16(p, (uint16_t)(0xBF00 | (cond << 4) | (mask & 0xF)));
++}
++/* movs.w rd, rm, lsl #imm5 (T3): Rn=15 with S=1 */
++static void emit_movs_w_lsl(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    unsigned imm3 = (imm5 >> 2) & 0x7;
++    unsigned imm2 = imm5 & 0x3;
++    uint32_t hw1 = 0xEA5F;
++    uint32_t hw2 = (imm3 << 12) | (rd << 8) | (imm2 << 6) | (0 << 4) | rm;
++    emit32(p, (hw1 << 16) | hw2);
++}
++/* lsls rd, rm, #imm5 (T1 16-bit, flag-setting) — 000 00 imm5 Rm Rd */
++static void emit_lsls(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    emit16(p, (uint16_t)(0x0000 | ((imm5 & 0x1F) << 6) | ((rm & 7) << 3) | (rd & 7)));
++}
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val) {
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++static void emit_bkpt(uint16_t **p) { emit16(p, 0xBE00); }
++static void emit_nop(uint16_t **p)  { emit16(p, 0xBF00); }
++/* b.n imm11 unconditional (T2 16-bit): 11100 imm11 ; target = PC+4+imm11*2 */
++static void emit_b_n(uint16_t **p, int offset_halfwords) {
++    uint16_t imm11 = (uint16_t)(offset_halfwords & 0x7FF);
++    emit16(p, (uint16_t)(0xE000 | imm11));
++}
++
++#define COND_MI  4
++
++/*
++ * Variant 1: RAW firmware-shape reproduction.
++ *
++ * Code layout (offsets within the buffer, pre-header setup omitted):
++ *    [setup: r4 = SRAM_BASE, r6 = 1<<6 so lsls#25 gives bit31=1 (N=1)]
++ *    lsls   r0, r6, #25    ; N=1 (MI TRUE)
++ *    itt    mi
++ *    ldrmi  r0, [r4, #12]  ; r0 = CR1 = 0x20
++ *    movsmi.w r0, r0, lsl #25  ; r0 = 0x40000000; flags: N=0 (MI false now)
++ *    bmi.n  rxne_body      ; NOT taken
++ *    ldr    r0, [r4, #0]   ; r0 = SR = 0xC0
++ *    lsls   r0, r0, #24    ; r0 = 0xC0000000; N=1
++ *    bmi.n  tx_body        ; SHOULD be taken
++ *    ; fall-through path (bug):
++ *    [emit marker FT_MARK_VAL -> FT_MARK_ADDR]
++ *    b.n    end
++ *    rxne_body:
++ *    [emit marker 0xDEAD0000 to FT_MARK_ADDR] ; must not reach
++ *    b.n    end
++ *    tx_body:
++ *    [emit marker TX_MARK_VAL -> TX_MARK_ADDR]
++ *    end:
++ *    bkpt
++ */
++static void test_double_bmi_after_it_mi_true(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* r4-base peripheral shadow:
++     *   offset 0:  SR = 0xC0  (TXE=1, RXNE=0)
++     *   offset 12: CR1 = 0x20 (any value with bit7 CLEAR so <<25 -> N=0)
++     */
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x00000020u, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++    /* Clear marker slots */
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR, &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR, &zero, 4));
++
++    uint8_t buf[512] = {0};
++    uint16_t *p = (uint16_t *)buf;
++
++    /* Setup */
++    emit_load32(&p, 4, SRAM_BASE);     /* r4 = SRAM_BASE (regs base) */
++    emit_movs_imm8(&p, 6, 1u << 6);    /* r6 = 0x40; lsls#25 -> bit31=1 (N=1) */
++    /* Pre-condition: N=1 for MI TRUE at IT */
++    emit_lsls(&p, 0, 6, 25);           /* lsls r0, r6, #25 -> 0x80000000, N=1 */
++
++    /* itt mi */
++    emit_it(&p, COND_MI, 0x4);
++    /* ldrmi r0, [r4, #12] -> 0x68E0 (T1: imm/4=3, rn=4, rt=0) */
++    emit16(&p, 0x68E0);
++    /* movsmi.w r0, r0, lsl #25 */
++    emit_movs_w_lsl(&p, 0, 0, 25);
++
++    /* bmi.n rxne_body. We'll patch this after we know the offset.
++     * For now reserve space and remember the index. */
++    size_t idx_bmi1 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400); /* placeholder */
++
++    /* ldr r0, [r4, #0] -> 0x6820 */
++    emit16(&p, 0x6820);
++    /* lsls r0, r0, #24 */
++    emit_lsls(&p, 0, 0, 24);
++
++    /* bmi.n tx_body (placeholder) */
++    size_t idx_bmi2 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);
++
++    /* FALL-THROUGH path: store FT_MARK_VAL to FT_MARK_ADDR, jump to end */
++    emit_load32(&p, 1, FT_MARK_VAL);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1)); /* str r1, [r2] */
++    size_t idx_b_end_after_ft = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);  /* patched to end */
++
++    /* RXNE body: write a poison marker (should NEVER execute in this test) */
++    size_t idx_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, 0xDEAD0001u);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    /* TX body: write TX_MARK_VAL */
++    size_t idx_tx = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, TX_MARK_VAL);
++    emit_load32(&p, 2, TX_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1)); /* str r1, [r2] */
++
++    /* end: bkpt (well, we just use the end of code) */
++    size_t idx_end = (size_t)(p - (uint16_t *)buf);
++    emit_bkpt(&p);
++
++    /* Patch branches. bmi.n imm8: target = PC(bmi)+4 + imm8*2 */
++    {
++        uint16_t *bp = (uint16_t *)buf;
++        /* bmi1 -> rxne body */
++        int32_t disp = (int32_t)(idx_rxne - (idx_bmi1 + 2));
++        bp[idx_bmi1] = (uint16_t)(0xD400 | (disp & 0xFF));
++        /* bmi2 -> tx body */
++        disp = (int32_t)(idx_tx - (idx_bmi2 + 2));
++        bp[idx_bmi2] = (uint16_t)(0xD400 | (disp & 0xFF));
++        /* b.n after ft -> end */
++        disp = (int32_t)(idx_end - (idx_b_end_after_ft + 2));
++        bp[idx_b_end_after_ft] = (uint16_t)(0xE000 | (disp & 0x7FF));
++        /* b.n after rxne -> end */
++        disp = (int32_t)(idx_end - (idx_b_end_after_rxne + 2));
++        bp[idx_b_end_after_rxne] = (uint16_t)(0xE000 | (disp & 0x7FF));
++    }
++
++    uint32_t code_len = (uint32_t)((uint8_t *)p - buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 200);
++    (void)r;
++
++    uint32_t tx_mark = 0, ft_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR, &tx_mark, 4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR, &ft_mark, 4));
++
++    uint32_t r0 = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++
++    /* CORRECT behaviour: ldr+lsls executed, bmi.n TAKEN -> TX marker set, FT untouched. */
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("TX body never ran: tx_mark=0x%08x (expected 0x%08x). "
++                 "Either the post-IT ldr+lsls were elided (stale flags from movs.w "
++                 "leaked into bmi.n) or the fresh SR read failed. r0=0x%08x, "
++                 "ft_mark=0x%08x", tx_mark, TX_MARK_VAL, r0, ft_mark);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("Fall-through marker unexpectedly written: ft_mark=0x%08x "
++                 "(IT-block skip bug reproduced: bmi.n branched on stale movs.w flags)",
++                 ft_mark);
++    }
++    /* Final r0 should be SR<<24 = 0xC0000000 (from the lsls outside IT). */
++    if (!TEST_CHECK(r0 == 0xC0000000u)) {
++        TEST_MSG("r0 mismatch: got 0x%08x, expected 0xC0000000 "
++                 "(r0 = SR<<24 after the post-IT lsls)", r0);
++    }
++
++    uc_close(uc);
++}
++
++/*
++ * Variant 2: Same as Variant 1, but the ENTRY flag-state is produced by
++ * the *exact* insn type used by firmware — `lsls` of a register where the
++ * bit that becomes N is derived from r6 — AND the IT block is followed by
++ * a re-read that uses the SAME register that the IT movs.w wrote.
++ *
++ * This is what the original firmware does: r0 is clobbered inside IT, then
++ * re-loaded from [r4,#0], then shifted. If the TCG elides by register
++ * liveness confusion ("r0 isn't used since it was just written"), this
++ * variant will show it.
++ */
++static void test_double_bmi_after_it_same_reg_clobber(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* Identical peripheral layout */
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x00000020u, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++    uint32_t zero = 0;
++    OK(uc_mem_write(uc, TX_MARK_ADDR, &zero, 4));
++    OK(uc_mem_write(uc, FT_MARK_ADDR, &zero, 4));
++
++    uint8_t buf[512] = {0};
++    uint16_t *p = (uint16_t *)buf;
++
++    emit_load32(&p, 4, SRAM_BASE);
++    /* r6 bit 6 set (RXNEIE logical position) so lsls#25 -> N=1 */
++    emit_movs_imm8(&p, 6, 1u << 6);
++    emit_lsls(&p, 0, 6, 25);           /* N=1 entering IT */
++
++    emit_it(&p, COND_MI, 0x4);
++    emit16(&p, 0x68E0);                /* ldrmi r0, [r4, #12] */
++    emit_movs_w_lsl(&p, 0, 0, 25);     /* movsmi.w r0, r0, lsl #25 -> N=0 */
++
++    /* bmi (not taken) */
++    size_t idx_bmi1 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);
++
++    /* Same as v1: post-IT ldr+lsls */
++    emit16(&p, 0x6820);
++    emit_lsls(&p, 0, 0, 24);
++
++    size_t idx_bmi2 = (size_t)(p - (uint16_t *)buf);
++    emit16(&p, 0xD400);
++
++    /* FT path */
++    emit_load32(&p, 1, FT_MARK_VAL);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_ft = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    size_t idx_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, 0xDEAD0001u);
++    emit_load32(&p, 2, FT_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    size_t idx_b_end_after_rxne = (size_t)(p - (uint16_t *)buf);
++    emit_b_n(&p, 0);
++
++    size_t idx_tx = (size_t)(p - (uint16_t *)buf);
++    emit_load32(&p, 1, TX_MARK_VAL);
++    emit_load32(&p, 2, TX_MARK_ADDR);
++    emit16(&p, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++
++    size_t idx_end = (size_t)(p - (uint16_t *)buf);
++    emit_bkpt(&p);
++
++    {
++        uint16_t *bp = (uint16_t *)buf;
++        int32_t disp;
++        disp = (int32_t)(idx_rxne - (idx_bmi1 + 2));
++        bp[idx_bmi1] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_tx - (idx_bmi2 + 2));
++        bp[idx_bmi2] = (uint16_t)(0xD400 | (disp & 0xFF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_ft + 2));
++        bp[idx_b_end_after_ft] = (uint16_t)(0xE000 | (disp & 0x7FF));
++        disp = (int32_t)(idx_end - (idx_b_end_after_rxne + 2));
++        bp[idx_b_end_after_rxne] = (uint16_t)(0xE000 | (disp & 0x7FF));
++    }
++
++    uint32_t code_len = (uint32_t)((uint8_t *)p - buf);
++    OK(uc_mem_write(uc, CODE_BASE, buf, code_len));
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, CODE_BASE | 1u, CODE_BASE + code_len, 0, 200);
++    (void)r;
++
++    uint32_t tx_mark = 0, ft_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR, &tx_mark, 4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR, &ft_mark, 4));
++
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("variant2 TX body never ran: tx_mark=0x%08x ft_mark=0x%08x",
++                 tx_mark, ft_mark);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("variant2 FT marker written: ft_mark=0x%08x (bug reproduced)", ft_mark);
++    }
++
++    uc_close(uc);
++}
++
++TEST_LIST = {
++    { "test_double_bmi_after_it_mi_true",           test_double_bmi_after_it_mi_true },
++    { "test_double_bmi_after_it_same_reg_clobber",  test_double_bmi_after_it_same_reg_clobber },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_it_block_verbatim.c b/tests/unit/test_arm_it_block_verbatim.c
+new file mode 100644
+index 00000000..a85d4a74
+--- /dev/null
++++ b/tests/unit/test_arm_it_block_verbatim.c
+@@ -0,0 +1,228 @@
++/*
++ * test_arm_it_block_verbatim.c
++ *
++ * Verbatim-bytes reproducer for the suspected TCG "skipped instruction after
++ * IT block" bug observed in embassy_stm32 at PC 0x080119DC.  Unlike
++ * test_arm_it_block_two_bmi.c (which hand-synthesises the instruction
++ * encodings), this test copies the EXACT firmware bytes from the Rust
++ * release ELF at 0x080119DC..0x080119EE into the emulator at the EXACT
++ * original PC, to rule out any encoding-transcription error.
++ *
++ * Firmware bytes (from arm-none-eabi-objdump on the OpenSeplos ELF):
++ *   080119dc: 70 06                 lsls    r0, r6, #25
++ *   080119de: 44 bf                 itt     mi
++ *   080119e0: e0 68                 ldrmi   r0, [r4, #12]
++ *   080119e2: 5f ea 40 60           movsmi.w r0, r0, lsl #25
++ *   080119e6: 09 d4                 bmi.n   0x080119fc
++ *   080119e8: 20 68                 ldr     r0, [r4, #0]
++ *   080119ea: 00 06                 lsls    r0, r0, #24
++ *   080119ec: 1c d4                 bmi.n   0x08011a28
++ *
++ * The two `bmi.n` targets (0x080119fc and 0x08011a28) are overwritten with
++ * marker-store stubs + bkpt so we can observe which path was taken.  The
++ * preamble at 0x080119d0 (12 bytes) sets up r4 and r6 and falls through
++ * into the firmware at 0x080119dc.  The fall-through path from the final
++ * bmi.n lands at 0x080119ee where we place another marker stub.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++#define CODE_BASE  0x08011000u
++#define CODE_SIZE  0x1000u            /* covers 0x08011000..0x08011FFF */
++#define SRAM_BASE  0x20000000u
++#define SRAM_SIZE  0x1000u
++#define STACK_TOP  (SRAM_BASE + SRAM_SIZE - 0x10)
++
++#define SR_OFFSET       0
++#define CR1_OFFSET      12
++#define TX_MARK_ADDR    (SRAM_BASE + 0x100)
++#define FT_MARK_ADDR    (SRAM_BASE + 0x104)
++#define POISON_MARK_ADDR (SRAM_BASE + 0x108)
++#define TX_MARK_VAL     0xAABB0001u
++#define FT_MARK_VAL     0xAABB0002u
++#define POISON_MARK_VAL 0xDEAD0003u
++
++#define ENTRY_PC   0x080119D0u        /* preamble entry (12 bytes) */
++#define FW_PC      0x080119DCu        /* first firmware instruction */
++#define BMI_RXNE_TGT 0x080119FCu      /* poison stub lives here */
++#define BMI_TX_TGT   0x08011A28u      /* TX marker stub lives here */
++#define FT_STUB_PC 0x080119EEu        /* fall-through stub lives here */
++
++/* The exact 18 firmware bytes from 0x080119DC..0x080119ED inclusive. */
++static const uint8_t FW_BYTES[] = {
++    0x70, 0x06,             /* 080119dc  lsls   r0, r6, #25             */
++    0x44, 0xbf,             /* 080119de  itt    mi                       */
++    0xe0, 0x68,             /* 080119e0  ldrmi  r0, [r4, #12]           */
++    0x5f, 0xea, 0x40, 0x60, /* 080119e2  movsmi.w r0, r0, lsl #25       */
++    0x09, 0xd4,             /* 080119e6  bmi.n  0x080119fc              */
++    0x20, 0x68,             /* 080119e8  ldr    r0, [r4, #0]            */
++    0x00, 0x06,             /* 080119ea  lsls   r0, r0, #24             */
++    0x1c, 0xd4,             /* 080119ec  bmi.n  0x08011a28              */
++};
++
++static void write_u16(uc_engine *uc, uint32_t addr, uint16_t v) {
++    OK(uc_mem_write(uc, addr, &v, 2));
++}
++static void write_u32(uc_engine *uc, uint32_t addr, uint32_t v) {
++    OK(uc_mem_write(uc, addr, &v, 4));
++}
++
++/* Emit movw rd,#imm16 (T3). */
++static void emit_movw_at(uc_engine *uc, uint32_t addr, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    write_u16(uc, addr,     (uint16_t)(0xF240 | (i << 10) | imm4));
++    write_u16(uc, addr + 2, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++/* Emit movt rd,#imm16 (T1). */
++static void emit_movt_at(uc_engine *uc, uint32_t addr, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    write_u16(uc, addr,     (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    write_u16(uc, addr + 2, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++/* Emit movs rd,#imm8 (T1 16-bit). */
++static void emit_movs_imm8_at(uc_engine *uc, uint32_t addr, unsigned rd, unsigned imm8) {
++    write_u16(uc, addr, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++/* Emit a marker-store stub at `addr`:
++ *   movw r1, #(val & 0xFFFF)
++ *   movt r1, #(val >> 16)
++ *   movw r2, #(dst & 0xFFFF)
++ *   movt r2, #(dst >> 16)
++ *   str  r1, [r2, #0]
++ *   bkpt #0
++ * Total: 4+4+4+4+2+2 = 20 bytes.
++ */
++static void emit_marker_stub_at(uc_engine *uc, uint32_t addr, uint32_t val, uint32_t dst) {
++    emit_movw_at(uc, addr,      1, (uint16_t)(val & 0xFFFF));
++    emit_movt_at(uc, addr +  4, 1, (uint16_t)(val >> 16));
++    emit_movw_at(uc, addr +  8, 2, (uint16_t)(dst & 0xFFFF));
++    emit_movt_at(uc, addr + 12, 2, (uint16_t)(dst >> 16));
++    /* str r1, [r2, #0] (T1 16-bit): 0110 0 imm5 Rn Rt ; imm5=0, Rn=2, Rt=1 */
++    write_u16(uc, addr + 16, (uint16_t)(0x6000 | (0 << 6) | (2 << 3) | 1));
++    write_u16(uc, addr + 18, 0xBE00); /* bkpt #0 */
++}
++
++static void test_verbatim_firmware_bytes(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* Peripheral shadow at r4:
++     *   offset  0: SR  = 0x000000C0  (TXE=1<<7, RXNE=0)
++     *   offset 12: CR1 = 0x00000020  (bit7 clear -> lsls#25 makes N=0)
++     */
++    uint32_t regs[8] = { 0x000000C0u, 0, 0, 0x00000020u, 0, 0, 0, 0 };
++    OK(uc_mem_write(uc, SRAM_BASE, regs, sizeof(regs)));
++
++    /* Clear marker slots. */
++    write_u32(uc, TX_MARK_ADDR,     0);
++    write_u32(uc, FT_MARK_ADDR,     0);
++    write_u32(uc, POISON_MARK_ADDR, 0);
++
++    /* Fill the whole code region with bkpt (0xBE00) so any stray execution
++     * traps loudly instead of flowing into uninitialised zeros. */
++    {
++        uint8_t bkpt_fill[CODE_SIZE];
++        for (size_t i = 0; i + 1 < sizeof(bkpt_fill); i += 2) {
++            bkpt_fill[i]     = 0x00;
++            bkpt_fill[i + 1] = 0xBE;
++        }
++        OK(uc_mem_write(uc, CODE_BASE, bkpt_fill, sizeof(bkpt_fill)));
++    }
++
++    /* --- Preamble at 0x080119D0 (12 bytes) ---
++     *   movw r4, #(SRAM_BASE & 0xFFFF)        ; 4 bytes  @ 0x080119D0
++     *   movt r4, #(SRAM_BASE >> 16)           ; 4 bytes  @ 0x080119D4
++     *   movs r6, #0x40                        ; 2 bytes  @ 0x080119D8
++     *   nop                                   ; 2 bytes  @ 0x080119DA
++     *   ; falls through to firmware at 0x080119DC
++     */
++    emit_movw_at(uc, 0x080119D0u, 4, (uint16_t)(SRAM_BASE & 0xFFFF));
++    emit_movt_at(uc, 0x080119D4u, 4, (uint16_t)(SRAM_BASE >> 16));
++    emit_movs_imm8_at(uc, 0x080119D8u, 6, 0x40);
++    write_u16(uc, 0x080119DAu, 0xBF00); /* nop */
++
++    /* --- Firmware bytes copied verbatim at 0x080119DC --- */
++    OK(uc_mem_write(uc, FW_PC, FW_BYTES, sizeof(FW_BYTES)));
++
++    /* --- Fall-through stub at 0x080119EE (writes FT_MARK_VAL) --- */
++    emit_marker_stub_at(uc, FT_STUB_PC, FT_MARK_VAL, FT_MARK_ADDR);
++
++    /* --- RXNE-target poison stub at 0x080119FC --- */
++    emit_marker_stub_at(uc, BMI_RXNE_TGT, POISON_MARK_VAL, POISON_MARK_ADDR);
++
++    /* --- TX-target stub at 0x08011A28 (writes TX_MARK_VAL) --- */
++    emit_marker_stub_at(uc, BMI_TX_TGT, TX_MARK_VAL, TX_MARK_ADDR);
++
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24); /* Thumb bit */
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* Enter at the preamble (Thumb bit set). Timeout 1s, 4096 insn cap. */
++    uc_err r = uc_emu_start(uc, ENTRY_PC | 1u, 0, 1000000, 4096);
++    (void)r;
++
++    uint32_t tx_mark = 0, ft_mark = 0, poison_mark = 0;
++    OK(uc_mem_read(uc, TX_MARK_ADDR,     &tx_mark,     4));
++    OK(uc_mem_read(uc, FT_MARK_ADDR,     &ft_mark,     4));
++    OK(uc_mem_read(uc, POISON_MARK_ADDR, &poison_mark, 4));
++
++    uint32_t r0 = 0, pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
++
++    /* Expected CORRECT behaviour:
++     *   - The post-IT `ldr r0,[r4,#0]` executes -> r0 = 0x000000C0
++     *   - `lsls r0, r0, #24`                  -> r0 = 0xC0000000, N=1
++     *   - `bmi.n 0x08011a28` taken            -> TX stub runs
++     *     -> tx_mark == 0xAABB0001
++     *     -> ft_mark == 0
++     *     -> poison_mark == 0
++     *     -> r0 final = TX_MARK_VAL (clobbered by stub's movw/movt r1 dance,
++     *        but actually r0 is left as 0xC0000000 — stub uses r1/r2)
++     *
++     * Expected BUG behaviour (TCG elides post-IT ldr+lsls):
++     *   - r0 stays at 0x78000000 (= 0x203C << 25 from the movs.w in the IT;
++     *     0x203C = 0x20 reg << 11?  Actually it's 0x20 << 25 = 0x40000000
++     *     truncated, N=0).  Or: some stale value.
++     *   - bmi.n branches on stale N=0 -> NOT taken
++     *   - falls through to FT stub at 0x080119EE
++     *     -> ft_mark == 0xAABB0002
++     *     -> tx_mark == 0
++     */
++
++    TEST_MSG("verbatim: r0=0x%08x pc=0x%08x tx=0x%08x ft=0x%08x poison=0x%08x err=%s",
++             r0, pc, tx_mark, ft_mark, poison_mark, uc_strerror(r));
++
++    if (!TEST_CHECK(tx_mark == TX_MARK_VAL)) {
++        TEST_MSG("VERBATIM TX body not hit: tx=0x%08x (want 0x%08x) "
++                 "ft=0x%08x poison=0x%08x r0=0x%08x",
++                 tx_mark, TX_MARK_VAL, ft_mark, poison_mark, r0);
++    }
++    if (!TEST_CHECK(ft_mark == 0)) {
++        TEST_MSG("VERBATIM FT stub hit -> TCG elision BUG REPRODUCED from "
++                 "firmware bytes alone. ft=0x%08x r0=0x%08x", ft_mark, r0);
++    }
++    if (!TEST_CHECK(poison_mark == 0)) {
++        TEST_MSG("VERBATIM poison stub hit -> first bmi.n was taken "
++                 "unexpectedly. poison=0x%08x", poison_mark);
++    }
++
++    uc_close(uc);
++}
++
++TEST_LIST = {
++    { "test_verbatim_firmware_bytes", test_verbatim_firmware_bytes },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_tcg_dce_bug.c b/tests/unit/test_arm_tcg_dce_bug.c
+new file mode 100644
+index 00000000..ce4b09b2
+--- /dev/null
++++ b/tests/unit/test_arm_tcg_dce_bug.c
+@@ -0,0 +1,513 @@
++/*
++ * test_arm_tcg_dce_bug.c
++ *
++ * Reproducer for the TCG dead-code elimination bug observed in
++ * embassy_stm32::usart::buffered::on_interrupt on thumbv7m with Unicorn's
++ * fork.  In live firmware the TCG DCE pass elides post-IT-block MMIO
++ * loads (`ldr r0, [r4, #0]` of USART_SR) and MMIO stores (`strb r0, [r4,
++ * #4]` = DR write), leaving the CPU using stale APSR.N from the
++ * previous `movs.w r0, r0, lsl #25` inside the IT block, and producing
++ * an empty TX FIFO even when bytes are available in the ring.
++ *
++ * The five isolated `test_arm_it_block_*` tests all PASS — they copy
++ * the 18 ambiguous bytes at 0x080119DC..0x080119ED but not the
++ * surrounding function.  The bug requires the FULL function + realistic
++ * entry via NVIC dispatch to trigger; this test reproduces that
++ * configuration by:
++ *
++ *   1. Copying the full on_interrupt function verbatim at its original
++ *      address range 0x0801190E..0x08011A9C (~400 bytes).
++ *   2. Providing minimal `bl`-target stubs that return consistent
++ *      values so execution actually reaches the TX path at 0x08011A1E
++ *      (where the live elision was observed).
++ *   3. Mapping UART5 MMIO via UC_CTL_UART_SETUP and pending IRQ 53
++ *      so execution reaches on_interrupt via the NVIC dispatcher.
++ *   4. Placing a marker-byte into the ring buffer so push_slice/
++ *      pop_slice stubs can report r1=1 and the function is compelled
++ *      to execute `strb r0, [r4, #4]` (TDR write).
++ *   5. Asserting the UART5 TX FIFO captured that byte.
++ *
++ * On the bug-affected fork, the TDR write gets elided and the FIFO is
++ * empty.  After a fix, the byte appears.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++/* -- memory map -- */
++#define CODE_BASE   0x08010000u
++#define CODE_SIZE   0x00004000u          /* 0x08010000 .. 0x08013FFF — covers
++                                          * on_interrupt AND the bl target
++                                          * stub addresses at 0x08013xxx */
++#define SRAM_BASE   0x20000000u
++#define SRAM_SIZE   0x00008000u          /* 32 KB */
++#define STACK_TOP   (SRAM_BASE + SRAM_SIZE - 0x10)
++
++/* -- USART5 register base (r4) -- */
++#define UART5_BASE  0x40005000u
++#define UART5_SR    (UART5_BASE + 0x00)  /* r4 + 0 */
++#define UART5_DR    (UART5_BASE + 0x04)  /* r4 + 4 */
++#define UART5_CR1   (UART5_BASE + 0x0C)  /* r4 + 12 */
++#define UART5_IRQ   53
++#define UART5_EXC   (16 + UART5_IRQ)     /* 69 */
++
++/* -- state-struct layout (r1 / sl) -- */
++/* We fake the BufferedUartState fields the ISR touches:
++ *   offset  0..47 : ring-buffer + waker (opaque to this test)
++ *   offset 48     : some u32 that push_slice writes through r1
++ *   offset 52     : byte written with #1
++ *   offset 40+16  : AtomicWaker (bl stubs return)
++ * We only need plausible values; stubs ignore these.
++ */
++#define STATE_BASE  0x20001000u
++#define INFO_BASE   0x20002000u          /* r0 / r4 */
++
++/* -- trampoline / reset vector -- */
++#define RESET_PC    0x08010400u
++#define ISR_VEC_PC  0x08010800u
++
++/* -- code vectors -- */
++#define VECT_BASE   0x08010000u
++/* Vector table resides at start of CODE region; VTOR set to CODE_BASE. */
++
++/* -- post-bmi markers -- */
++/* We observe whether the TDR strb at 0x08011A6C actually wrote to MMIO
++ * by pop'ing the UART5 TX FIFO after the ISR returns.  We also place a
++ * hook at 0x08011A24 (first insn of TX path, just after bpl.n) to see
++ * whether control reached the TX branch at all. */
++#define TX_PATH_PC  0x08011A24u
++#define TX_TDR_PC   0x08011A6Cu  /* strb r0, [r4, #4] — the MMIO store under test */
++
++/* -- bl target addresses observed in on_interrupt disassembly -- */
++#define BL_ACQ_HDR_REL   0x08013e0cu  /* defmt acquire_header_and_release */
++#define BL_PUSH_SLICE    0x08013bdau  /* Writer::push_slice  — returns r1 = count */
++#define BL_PUSH_DONE     0x08013c24u  /* Writer::push_done */
++#define BL_RB_AVAIL      0x08013b70u  /* RingBuffer::available — returns r0 */
++#define BL_WAKE          0x08013c92u  /* AtomicWaker::wake */
++#define BL_IS_HALF_FULL  0x08013af4u  /* RingBuffer::is_half_full — returns r0 */
++#define BL_POP_SLICE     0x08013ba2u  /* Reader::pop_slice    — returns r1 = count */
++#define BL_POP_DONE      0x08013b84u  /* Reader::pop_done */
++
++/* Marker slots in SRAM (outside STATE/INFO ranges) */
++#define MARK_BASE         0x20003000u
++#define MARK_TX_PATH      (MARK_BASE + 0x00)
++#define MARK_TDR_STORE    (MARK_BASE + 0x04)
++#define MARK_TX_PATH_VAL  0xCAFE0001u
++#define MARK_TDR_VAL      0xCAFE0002u
++
++/* ---------- verbatim firmware bytes (0x0801190E..0x08011A9B) ---------- */
++/* Exact 398 bytes extracted from the Rust release ELF.  Indexed as
++ * FW_BYTES[i] corresponds to address 0x0801190E + i. */
++static const uint8_t FW_BYTES[] = {
++    /* 0x0801190e */ 0xf0, 0xb5,               /* push {r4,r5,r6,r7,lr} */
++    /* 0x08011910 */ 0x03, 0xaf,               /* add r7, sp, #12 */
++    /* 0x08011912 */ 0x2d, 0xe9, 0x00, 0x07,   /* stmdb sp!,{r8,r9,sl} */
++    /* 0x08011916 */ 0x82, 0xb0,               /* sub sp, #8 */
++    /* 0x08011918 */ 0x06, 0x68,               /* ldr r6, [r0] */
++    /* 0x0801191a */ 0x04, 0x46,               /* mov r4, r0 */
++    /* 0x0801191c */ 0x8a, 0x46,               /* mov sl, r1 */
++    /* 0x0801191e */ 0x06, 0xf0, 0x18, 0x00,   /* and.w r0, r6, #24 */
++    /* 0x08011922 */ 0xc6, 0xf3, 0x40, 0x15,   /* ubfx r5, r6, #5, #1 */
++    /* 0x08011926 */ 0x15, 0xeb, 0x00, 0x09,   /* adds.w r9, r5, r0 */
++    /* 0x0801192a */ 0x00, 0xf0, 0xa7, 0x80,   /* beq.w 0x8011a7c */
++    /* 0x0801192e */ 0x94, 0xf8, 0x04, 0x80,   /* ldrb.w r8, [r4, #4] */
++    /* 0x08011932 */ 0xf0, 0x07,               /* lsls r0, r6, #31 */
++    /* 0x08011934 */ 0x08, 0xd0,               /* beq.n 0x8011948 */
++    /* 0x08011936 */ 0x40, 0xf2, 0x40, 0x00,   /* movw r0, #64 */
++    /* 0x0801193a */ 0xc0, 0xf2, 0x00, 0x00,   /* movt r0, #0 */
++    /* 0x0801193e */ 0xad, 0xf8, 0x04, 0x00,   /* strh.w r0, [sp, #4] */
++    /* 0x08011942 */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x08011944 */ 0x02, 0xf0, 0x62, 0xfa,   /* bl 0x8013e0c acq_hdr_rel */
++    /* 0x08011948 */ 0xb0, 0x07,               /* lsls r0, r6, #30 */
++    /* 0x0801194a */ 0x05, 0xd4,               /* bmi.n 0x8011958 */
++    /* 0x0801194c */ 0x70, 0x07,               /* lsls r0, r6, #29 */
++    /* 0x0801194e */ 0x0e, 0xd4,               /* bmi.n 0x801196e */
++    /* 0x08011950 */ 0x30, 0x07,               /* lsls r0, r6, #28 */
++    /* 0x08011952 */ 0x17, 0xd4,               /* bmi.n 0x8011984 */
++    /* 0x08011954 */ 0x05, 0xbb,               /* cbnz r5, 0x8011998 */
++    /* 0x08011956 */ 0x3c, 0xe0,               /* b.n 0x80119d2 */
++    /* 0x08011958 */ 0x40, 0xf2, 0x3d, 0x00,   /* movw r0, #61 */
++    /* 0x0801195c */ 0xc0, 0xf2, 0x00, 0x00,   /* movt r0, #0 */
++    /* 0x08011960 */ 0xad, 0xf8, 0x04, 0x00,   /* strh.w r0, [sp, #4] */
++    /* 0x08011964 */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x08011966 */ 0x02, 0xf0, 0x51, 0xfa,   /* bl 0x8013e0c */
++    /* 0x0801196a */ 0x70, 0x07,               /* lsls r0, r6, #29 */
++    /* 0x0801196c */ 0xf0, 0xd5,               /* bpl.n 0x8011950 */
++    /* 0x0801196e */ 0x40, 0xf2, 0x3e, 0x00,   /* movw r0, #62 */
++    /* 0x08011972 */ 0xc0, 0xf2, 0x00, 0x00,   /* movt r0, #0 */
++    /* 0x08011976 */ 0xad, 0xf8, 0x04, 0x00,   /* strh.w r0, [sp, #4] */
++    /* 0x0801197a */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x0801197c */ 0x02, 0xf0, 0x46, 0xfa,   /* bl 0x8013e0c */
++    /* 0x08011980 */ 0x30, 0x07,               /* lsls r0, r6, #28 */
++    /* 0x08011982 */ 0xe7, 0xd5,               /* bpl.n 0x8011954 */
++    /* 0x08011984 */ 0x40, 0xf2, 0x3f, 0x00,   /* movw r0, #63 */
++    /* 0x08011988 */ 0xc0, 0xf2, 0x00, 0x00,   /* movt r0, #0 */
++    /* 0x0801198c */ 0xad, 0xf8, 0x04, 0x00,   /* strh.w r0, [sp, #4] */
++    /* 0x08011990 */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x08011992 */ 0x02, 0xf0, 0x3b, 0xfa,   /* bl 0x8013e0c */
++    /* 0x08011996 */ 0xe5, 0xb1,               /* cbz r5, 0x80119d2 */
++    /* 0x08011998 */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x0801199a */ 0xcd, 0xf8, 0x04, 0xa0,   /* str.w sl, [sp, #4] */
++    /* 0x0801199e */ 0x02, 0xf0, 0x1c, 0xf9,   /* bl 0x8013bda push_slice */
++    /* 0x080119a2 */ 0xb9, 0xf1, 0x00, 0x0f,   /* cmp.w r9, #0 */
++    /* 0x080119a6 */ 0x18, 0xbf,               /* it ne */
++    /* 0x080119a8 */ 0x00, 0x29,               /* cmpne r1, #0 */
++    /* 0x080119aa */ 0x05, 0xd0,               /* beq.n 0x80119b8 */
++    /* 0x080119ac */ 0x80, 0xf8, 0x00, 0x80,   /* strb.w r8, [r0] */
++    /* 0x080119b0 */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x080119b2 */ 0x01, 0x21,               /* movs r1, #1 */
++    /* 0x080119b4 */ 0x02, 0xf0, 0x36, 0xf9,   /* bl 0x8013c24 push_done */
++    /* 0x080119b8 */ 0xda, 0xf8, 0x30, 0x50,   /* ldr.w r5, [sl, #48] */
++    /* 0x080119bc */ 0x50, 0x46,               /* mov r0, sl */
++    /* 0x080119be */ 0x00, 0x2d,               /* cmp r5, #0 */
++    /* 0x080119c0 */ 0x60, 0xd0,               /* beq.n 0x8011a84 */
++    /* 0x080119c2 */ 0x02, 0xf0, 0xd5, 0xf8,   /* bl 0x8013b70 available */
++    /* 0x080119c6 */ 0xa8, 0x42,               /* cmp r0, r5 */
++    /* 0x080119c8 */ 0x03, 0xd3,               /* bcc.n 0x80119d2 */
++    /* 0x080119ca */ 0x0a, 0xf1, 0x20, 0x00,   /* add.w r0, sl, #32 */
++    /* 0x080119ce */ 0x02, 0xf0, 0x60, 0xf9,   /* bl 0x8013c92 wake */
++    /* 0x080119d2 */ 0xf0, 0x06,               /* lsls r0, r6, #27 */
++    /* 0x080119d4 */ 0x44, 0xbf,               /* itt mi */
++    /* 0x080119d6 */ 0x0a, 0xf1, 0x20, 0x00,   /* addmi.w r0, sl, #32 */
++    /* 0x080119da */ 0x02, 0xf0, 0x5a, 0xf9,   /* blmi 0x8013c92 */
++    /* 0x080119de */ 0x70, 0x06,               /* lsls r0, r6, #25 */
++    /* 0x080119e0 */ 0x44, 0xbf,               /* itt mi */
++    /* 0x080119e2 */ 0xe0, 0x68,               /* ldrmi r0, [r4, #12] */
++    /* 0x080119e4 */ 0x5f, 0xea, 0x40, 0x60,   /* movsmi.w r0, r0, lsl #25 */
++    /* 0x080119e8 */ 0x12, 0xd5,               /* bpl.n 0x8011a10 */
++    /* 0x080119ea */ 0x20, 0x68,               /* ldr r0, [r4, #0]  — BUG: this SR read may be DCE'd */
++    /* 0x080119ec */ 0x20, 0xf0, 0x40, 0x00,   /* bic.w r0, r0, #64 */
++    /* 0x080119f0 */ 0x20, 0x60,               /* str r0, [r4, #0] */
++    /* 0x080119f2 */ 0xe0, 0x68,               /* ldr r0, [r4, #12] */
++    /* 0x080119f4 */ 0x40, 0xf0, 0x04, 0x00,   /* orr.w r0, r0, #4 */
++    /* 0x080119f8 */ 0x20, 0xf0, 0x40, 0x00,   /* bic.w r0, r0, #64 */
++    /* 0x080119fc */ 0xe0, 0x60,               /* str r0, [r4, #12] */
++    /* 0x080119fe */ 0x01, 0x20,               /* movs r0, #1 */
++    /* 0x08011a00 */ 0xbf, 0xf3, 0x5f, 0x8f,   /* dmb sy */
++    /* 0x08011a04 */ 0x8a, 0xf8, 0x34, 0x00,   /* strb.w r0, [sl, #52] */
++    /* 0x08011a08 */ 0x0a, 0xf1, 0x28, 0x00,   /* add.w r0, sl, #40 */
++    /* 0x08011a0c */ 0x02, 0xf0, 0x41, 0xf9,   /* bl 0x8013c92 wake */
++    /* 0x08011a10 */ 0x40, 0xf6, 0x58, 0x75,   /* movw r5, #0xf58 */
++    /* 0x08011a14 */ 0x4f, 0xf0, 0xa5, 0x30,   /* mov.w r0, #0xa5a5a5a5 */
++    /* 0x08011a18 */ 0xc2, 0xf2, 0x00, 0x05,   /* movt r5, #0x2000 */
++    /* 0x08011a1c */ 0x28, 0x60,               /* str r0, [r5] */
++    /* 0x08011a1e */ 0x20, 0x68,               /* ldr r0, [r4, #0]  — BUG HOTSPOT: SR reload */
++    /* 0x08011a20 */ 0x00, 0x06,               /* lsls r0, r0, #24  — BUG HOTSPOT: TXE test */
++    /* 0x08011a22 */ 0x27, 0xd5,               /* bpl.n 0x8011a74   — falls through to TX if N=1 */
++    /* 0x08011a24 */ 0x0a, 0xf1, 0x10, 0x00,   /* add.w r0, sl, #16 */
++    /* 0x08011a28 */ 0x01, 0x90,               /* str r0, [sp, #4] */
++    /* 0x08011a2a */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x08011a2c */ 0x02, 0xf0, 0xb9, 0xf8,   /* bl 0x8013ba2 pop_slice */
++    /* 0x08011a30 */ 0xe2, 0x68,               /* ldr r2, [r4, #12] */
++    /* 0x08011a32 */ 0x61, 0xb3,               /* cbz r1, 0x8011a8e */
++    /* 0x08011a34 */ 0x42, 0xf0, 0x80, 0x02,   /* orr.w r2, r2, #128 */
++    /* 0x08011a38 */ 0xe2, 0x60,               /* str r2, [r4, #12] */
++    /* 0x08011a3a */ 0x01, 0x29,               /* cmp r1, #1 */
++    /* 0x08011a3c */ 0x02, 0xbf,               /* ittt eq */
++    /* 0x08011a3e */ 0xe1, 0x68,               /* ldreq r1, [r4, #12] */
++    /* 0x08011a40 */ 0x41, 0xf0, 0x40, 0x01,   /* orreq.w r1, r1, #64 */
++    /* 0x08011a44 */ 0xe1, 0x60,               /* streq r1, [r4, #12] */
++    /* 0x08011a46 */ 0x9a, 0xf8, 0x36, 0x20,   /* ldrb.w r2, [sl, #54] */
++    /* 0x08011a4a */ 0xe1, 0x68,               /* ldr r1, [r4, #12] */
++    /* 0x08011a4c */ 0x63, 0x69,               /* ldr r3, [r4, #20] */
++    /* 0x08011a4e */ 0x1b, 0x07,               /* lsls r3, r3, #28 */
++    /* 0x08011a50 */ 0x07, 0xd5,               /* bpl.n 0x8011a62 */
++    /* 0x08011a52 */ 0x0c, 0x23,               /* movs r3, #12 */
++    /* 0x08011a54 */ 0x21, 0xf0, 0x0c, 0x01,   /* bic.w r1, r1, #12 */
++    /* 0x08011a58 */ 0x00, 0x2a,               /* cmp r2, #0 */
++    /* 0x08011a5a */ 0x08, 0xbf,               /* it eq */
++    /* 0x08011a5c */ 0x08, 0x23,               /* moveq r3, #8 */
++    /* 0x08011a5e */ 0x19, 0x44,               /* add r1, r3 */
++    /* 0x08011a60 */ 0xe1, 0x60,               /* str r1, [r4, #12] */
++    /* 0x08011a62 */ 0x4f, 0xf0, 0x5a, 0x31,   /* mov.w r1, #0x5a5a5a5a */
++    /* 0x08011a66 */ 0x69, 0x60,               /* str r1, [r5, #4] */
++    /* 0x08011a68 */ 0x01, 0x21,               /* movs r1, #1 */
++    /* 0x08011a6a */ 0x00, 0x78,               /* ldrb r0, [r0, #0] */
++    /* 0x08011a6c */ 0x20, 0x71,               /* strb r0, [r4, #4]  — THE ELIDED MMIO STORE */
++    /* 0x08011a6e */ 0x01, 0xa8,               /* add r0, sp, #4 */
++    /* 0x08011a70 */ 0x02, 0xf0, 0x88, 0xf8,   /* bl 0x8013b84 pop_done */
++    /* 0x08011a74 */ 0x02, 0xb0,               /* add sp, #8 */
++    /* 0x08011a76 */ 0xbd, 0xe8, 0x00, 0x07,   /* ldmia.w sp!, {r8,r9,sl} */
++    /* 0x08011a7a */ 0xf0, 0xbd,               /* pop {r4,r5,r6,r7,pc} */
++    /* 0x08011a7c */ 0xf0, 0x07,               /* lsls r0, r6, #31 */
++    /* 0x08011a7e */ 0x7f, 0xf4, 0x5a, 0xaf,   /* bne.w 0x8011936 */
++    /* 0x08011a82 */ 0x61, 0xe7,               /* b.n 0x8011948 */
++    /* 0x08011a84 */ 0x02, 0xf0, 0x36, 0xf8,   /* bl 0x8013af4 is_half_full */
++    /* 0x08011a88 */ 0x00, 0x28,               /* cmp r0, #0 */
++    /* 0x08011a8a */ 0x9e, 0xd1,               /* bne.n 0x80119ca */
++    /* 0x08011a8c */ 0xa1, 0xe7,               /* b.n 0x80119d2 */
++    /* 0x08011a8e */ 0x22, 0xf0, 0x80, 0x00,   /* bic.w r0, r2, #128 */
++    /* 0x08011a92 */ 0xe0, 0x60,               /* str r0, [r4, #12] */
++    /* 0x08011a94 */ 0x02, 0xb0,               /* add sp, #8 */
++    /* 0x08011a96 */ 0xbd, 0xe8, 0x00, 0x07,   /* ldmia.w sp!, {r8,r9,sl} */
++    /* 0x08011a9a */ 0xf0, 0xbd,               /* pop {r4,r5,r6,r7,pc} */
++};
++
++#define FW_BASE 0x0801190Eu
++#define FW_LEN  (sizeof(FW_BYTES))        /* 398 bytes */
++
++/* ---------- Thumb emitter helpers (copied from verbatim) ---------- */
++static void emit_u16(uc_engine *uc, uint32_t addr, uint16_t v)
++{
++    OK(uc_mem_write(uc, addr, &v, 2));
++}
++static void emit_u32(uc_engine *uc, uint32_t addr, uint32_t v)
++{
++    OK(uc_mem_write(uc, addr, &v, 4));
++}
++static void emit_movw_at(uc_engine *uc, uint32_t addr, unsigned rd, uint16_t imm16)
++{
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit_u16(uc, addr,     (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit_u16(uc, addr + 2, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt_at(uc_engine *uc, uint32_t addr, unsigned rd, uint16_t imm16)
++{
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit_u16(uc, addr,     (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit_u16(uc, addr + 2, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++
++/* Stub that sets r0 = val and returns */
++static void emit_stub_r0(uc_engine *uc, uint32_t addr, uint32_t r0_val)
++{
++    emit_movw_at(uc, addr,     0, (uint16_t)(r0_val & 0xFFFF));
++    emit_movt_at(uc, addr + 4, 0, (uint16_t)(r0_val >> 16));
++    emit_u16   (uc, addr + 8, 0x4770);  /* bx lr */
++}
++/* Bare bx lr */
++static void emit_bx_lr(uc_engine *uc, uint32_t addr)
++{
++    emit_u16(uc, addr, 0x4770);
++}
++
++/* ---------- observation hooks ---------- */
++static uint32_t g_tx_path_hits = 0;
++static uint32_t g_tdr_hits     = 0;
++static void tx_path_hook(uc_engine *uc, uint64_t addr, uint32_t size, void *ud)
++{
++    (void)uc; (void)addr; (void)size; (void)ud;
++    g_tx_path_hits++;
++}
++static void tdr_hook(uc_engine *uc, uint64_t addr, uint32_t size, void *ud)
++{
++    (void)uc; (void)addr; (void)size; (void)ud;
++    g_tdr_hits++;
++}
++
++static uint64_t g_last_pc = 0;
++static void any_code_hook(uc_engine *uc, uint64_t addr, uint32_t size, void *ud)
++{
++    (void)uc; (void)size; (void)ud;
++    g_last_pc = addr;
++}
++
++/* ---------- the test ---------- */
++static void test_arm_tcg_dce_on_interrupt(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, CODE_BASE, CODE_SIZE, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));
++
++    /* UART5 MMIO — registered via ctl.  Must not be pre-mapped. */
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)UART5_BASE, (uint32_t)UART5_EXC));
++
++    /* Fill whole code region with bkpt so stray execution traps. */
++    {
++        static uint8_t bkpt_fill[CODE_SIZE];
++        for (size_t i = 0; i + 1 < sizeof(bkpt_fill); i += 2) {
++            bkpt_fill[i]     = 0x00;
++            bkpt_fill[i + 1] = 0xBE;
++        }
++        OK(uc_mem_write(uc, CODE_BASE, bkpt_fill, sizeof(bkpt_fill)));
++    }
++
++    /* Copy full on_interrupt verbatim. */
++    OK(uc_mem_write(uc, FW_BASE, FW_BYTES, FW_LEN));
++
++    /* Install `bl` target stubs.
++     * push_slice / pop_slice: return r1=1 so we enter the TX/RX branches.
++     * The write_byte on RX side needs r0 to be a valid byte-pointer into
++     * SRAM; we set it up below.  available/is_half_full: return r0=0.
++     * Others: plain bx lr. */
++    emit_bx_lr  (uc, BL_ACQ_HDR_REL);
++    /* push_slice returns (r0 = ptr, r1 = count).  For the RX path we need
++     * r0 to point to a writable byte in SRAM; set r0 = MARK_BASE + 0x100
++     * and r1 = 1.  We do that by hand: movw r0,lo; movt r0,hi; movw r1,1; bx lr */
++    {
++        uint32_t addr = BL_PUSH_SLICE & ~1u;
++        uint32_t ptr  = MARK_BASE + 0x100;
++        emit_movw_at(uc, addr,      0, (uint16_t)(ptr & 0xFFFF));
++        emit_movt_at(uc, addr +  4, 0, (uint16_t)(ptr >> 16));
++        emit_movw_at(uc, addr +  8, 1, 1);
++        emit_u16    (uc, addr + 12, 0x4770);  /* bx lr */
++    }
++    emit_bx_lr  (uc, BL_PUSH_DONE);
++    emit_stub_r0(uc, BL_RB_AVAIL, 0);
++    emit_bx_lr  (uc, BL_WAKE);
++    emit_stub_r0(uc, BL_IS_HALF_FULL, 0);
++
++    /* pop_slice: return (r0 = byte_ptr, r1 = count=1).  We want the TX path
++     * at 0x08011A6C to do `ldrb r0, [r0]; strb r0, [r4, #4]`, so r0 must
++     * point at a byte in SRAM containing our test marker (0x5A). */
++    {
++        uint32_t addr = BL_POP_SLICE & ~1u;
++        uint32_t ptr  = MARK_BASE + 0x200;
++        emit_movw_at(uc, addr,      0, (uint16_t)(ptr & 0xFFFF));
++        emit_movt_at(uc, addr +  4, 0, (uint16_t)(ptr >> 16));
++        emit_movw_at(uc, addr +  8, 1, 1);
++        emit_u16    (uc, addr + 12, 0x4770);  /* bx lr */
++    }
++    emit_bx_lr  (uc, BL_POP_DONE);
++
++    /* Also seed the byte at MARK_BASE+0x200 with 0x5A (our TX marker). */
++    {
++        uint8_t b = 0x5A;
++        OK(uc_mem_write(uc, MARK_BASE + 0x200, &b, 1));
++    }
++
++    /* r0 / r4 point to the USART5 peripheral base (MMIO).  The entry
++     * reads SR via `ldr r6, [r0]` — this is the MMIO load at the very
++     * start of the function.  The C UART model keeps TXE=1 and IDLE set
++     * when FIFO is empty.
++     *
++     * Later reads of r4+0 (at 0x080119EA and 0x08011A1E) also hit MMIO
++     * — those are the reads the DCE bug was observed to elide.
++     *
++     * CR1 is at r4+12 = USART5_BASE+0xC.  The C model's CR1 default is
++     * 0 after UART_SETUP, which would make the IT-block condition at
++     * 0x080119DE (lsls#25 of CR1 bit 6) produce N=0 and skip the
++     * interesting code path.  We poke CR1 = 0x20C (TE|RE|TXEIE) via the
++     * MMIO interface by writing to 0x40005000 + 0xC.  Since the UART
++     * model accepts CR1 writes, this works. */
++    {
++        /* CR1 needs bit 6 (TCIE) or bit 7 (TXEIE) set so the post-IT
++         * lsls#25 check at 0x080119DE produces N=1, entering the `itt mi`
++         * block at 0x080119E0.  Set TXEIE=1 (bit7) + TCIE=1 (bit6). */
++        uint32_t cr1 = 0x000000C0;
++        OK(uc_mem_write(uc, UART5_CR1, &cr1, 4));
++    }
++
++    /* Push one byte into the UART5 RX FIFO so SR.RXNE becomes set.
++     * Without RXNE (or IDLE/ORE), the entry `and/ubfx/adds -> beq` at
++     * 0x0801192a takes the early-exit branch and the interesting TX
++     * path is never reached. */
++    {
++        uint8_t rx_byte = 0x42;
++        OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++                  (uint64_t)UART5_BASE,
++                  (const uint8_t *)&rx_byte,
++                  (uint32_t)1));
++    }
++
++    /* State struct (r1 / sl): offset 48 = waker thing; we set 1 so the
++     * `cmp r5, #0` at 0x080119BE falls through to `bl available`.
++     * Actually on the TX-reach path we want to eventually drop through
++     * to the lsls#25 IT block at 0x080119DE, so the exact value of
++     * [sl, #48] doesn't matter much as long as we don't take the
++     * beq.n to 0x8011a84.  Setting it to 0 makes us take that branch,
++     * which calls is_half_full (stub returns 0) and then `bne` is false
++     * -> b.n 0x80119d2 -> continues.  Good.
++     *
++     * Zero the rest. */
++    {
++        uint8_t zeros[0x200] = {0};
++        OK(uc_mem_write(uc, STATE_BASE, zeros, sizeof(zeros)));
++    }
++    /* Set [sl, #52] (the "tx kicked" flag) to 0. */
++    /* Already zeroed. */
++
++    /* Zero markers */
++    emit_u32(uc, MARK_TX_PATH,   0);
++    emit_u32(uc, MARK_TDR_STORE, 0);
++
++    /* Install code hooks on the TX path and TDR store addresses. */
++    uc_hook h_tx_path, h_tdr, h_any;
++    g_tx_path_hits = 0;
++    g_tdr_hits = 0;
++    OK(uc_hook_add(uc, &h_tx_path, UC_HOOK_CODE, (void *)tx_path_hook, NULL,
++                   TX_PATH_PC, TX_PATH_PC + 1));
++    OK(uc_hook_add(uc, &h_tdr, UC_HOOK_CODE, (void *)tdr_hook, NULL,
++                   TX_TDR_PC, TX_TDR_PC + 1));
++    OK(uc_hook_add(uc, &h_any, UC_HOOK_CODE, (void *)any_code_hook, NULL,
++                   1, 0));  /* match-all */
++
++    /* Direct-call entry:
++     *   r0 = UART5_BASE (the RegisterBlock pointer — `ldr r6,[r0]` reads
++     *        SR via MMIO, and r4 = r0 is the register-base for later
++     *        ldr/str that are the DCE hotspots).
++     *   r1 = STATE_BASE (the BufferedUartState pointer; sl = r1).
++     * lr = a return sentinel, then start emulation at FW_BASE | 1. */
++    uint32_t r0 = UART5_BASE;
++    uint32_t r1 = STATE_BASE;
++    uint32_t sp = STACK_TOP;
++    uint32_t lr = 0x08010001u;  /* Thumb bit; return target with bkpt */
++    uint32_t xpsr = (1u << 24); /* T bit */
++
++    /* Place a bkpt at 0x08010000 (the LR target) so when on_interrupt
++     * returns we stop there. */
++    emit_u16(uc, 0x08010000u, 0xBE00);  /* bkpt */
++
++    OK(uc_reg_write(uc, UC_ARM_REG_R0,   &r0));
++    OK(uc_reg_write(uc, UC_ARM_REG_R1,   &r1));
++    OK(uc_reg_write(uc, UC_ARM_REG_SP,   &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_LR,   &lr));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    uc_err r = uc_emu_start(uc, FW_BASE | 1u, 0, 1000000, 50000);
++    (void)r;
++
++    uint32_t final_pc = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_PC, &final_pc));
++
++    /* Pop whatever is in UART5 TX FIFO. */
++    uint8_t tx_fifo[16] = {0};
++    uint32_t got = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UART_TX_POP, 4),
++              (uint64_t)UART5_BASE,
++              (uint8_t *)tx_fifo,
++              (uint32_t)sizeof(tx_fifo),
++              &got));
++
++    TEST_MSG("TCG DCE test: err=%s pc=0x%08x last_pc=0x%08llx "
++             "tx_path_hits=%u tdr_hits=%u tx_fifo_len=%u tx[0]=0x%02x",
++             uc_strerror(r), final_pc, (unsigned long long)g_last_pc,
++             g_tx_path_hits, g_tdr_hits, got,
++             got > 0 ? tx_fifo[0] : 0);
++
++    /* Expected CORRECT behaviour: the TX path is reached, the TDR store
++     * executes, the byte 0x5A appears in the UART5 TX FIFO. */
++    if (!TEST_CHECK(g_tx_path_hits >= 1)) {
++        TEST_MSG("TX PATH NOT REACHED: post-IT `ldr r0,[r4,#0]; lsls#24; "
++                 "bpl.n` at 0x08011A1E elided or wrong flags — bug "
++                 "reproduced at the branch level.");
++    }
++    if (!TEST_CHECK(g_tdr_hits >= 1)) {
++        TEST_MSG("TDR STORE NOT EXECUTED: `strb r0,[r4,#4]` at 0x08011A6C "
++                 "was bypassed or elided.");
++    }
++    if (!TEST_CHECK(got >= 1)) {
++        TEST_MSG("UART5 TX FIFO EMPTY — TCG DCE ELISION BUG REPRODUCED: "
++                 "expected 0x5A from pop_slice stub, got nothing.");
++    }
++    if (got >= 1) {
++        TEST_CHECK(tx_fifo[0] == 0x5A);
++    }
++
++    uc_close(uc);
++}
++
++TEST_LIST = {
++    { "test_arm_tcg_dce_on_interrupt", test_arm_tcg_dce_on_interrupt },
++    { NULL, NULL }
++};
+diff --git a/tests/unit/test_arm_uart5_c_model_tx.c b/tests/unit/test_arm_uart5_c_model_tx.c
+new file mode 100644
+index 00000000..599e1498
+--- /dev/null
++++ b/tests/unit/test_arm_uart5_c_model_tx.c
+@@ -0,0 +1,510 @@
++/*
++ * test_arm_uart5_c_model_tx.c
++ *
++ * Reproduce embassy-stm32 BufferedUart<UART5>'s exact half-duplex pattern
++ * inside the fork's C UART model, with no Rust/embassy involved.  This is
++ * the test that pinned why the LCD round-trip stalled in the live emulator.
++ *
++ * Pattern (mirrors embassy):
++ *   Phase A — RX:
++ *     Host pushes 20 bytes via ctl_uart_rx_push(UART5_BASE, …).
++ *     C UART model's uart_update_irq pends UART5 NVIC IRQ if RXNEIE.
++ *     ISR runs once per byte: reads SR, reads DR (pops one byte from the
++ *     model's RX FIFO), copies into a SW rx_ring.  Each DR read also calls
++ *     uart_update_irq → if more bytes in FIFO, pends again → next dispatch.
++ *     Host then calls ctl_uart_set_idle → IDLE flag set + IRQ pended via
++ *     IDLEIE → ISR sees IDLE, marks "request received" in scratch.
++ *   Phase B — TX:
++ *     Host (acting as the post-rx task) pushes 20 response bytes into a SW
++ *     tx_ring, then writes (1 << 21) to ISPR1 (0xE000E204) — the same MMIO
++ *     write embassy's `info.interrupt.pend()` does.
++ *     ISR re-fires.  Reads SR (TXE always 1 in our model), checks the
++ *     SW tx_ring, writes one byte to DR per dispatch, sets TXEIE so the
++ *     next byte's TXE auto-pend (from uart_update_irq on DR write) keeps
++ *     draining the ring.
++ *
++ * Verification:
++ *   - 20 RX bytes accumulated in SW rx_ring matching what we pushed
++ *   - 20 TX bytes drained from C UART tx_fifo matching what we put in
++ *     SW tx_ring
++ *
++ * Failure modes this test should catch:
++ *   - uart_update_irq not pending RXNE between byte reads → only 1 byte
++ *     drained from the FIFO
++ *   - uart_update_irq not pending TXE after a DR write → only 1 byte
++ *     transmitted
++ *   - ISPR MMIO write from foreground not dispatching the ISR after a
++ *     prior cycle has completed (the original "embassy stall" symptom)
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++/* ---------- platform constants ---------- */
++#define SRAM_BASE       0x20000000u
++#define SRAM_SIZE       0x4000u
++#define UART5_BASE      0x40005000u
++#define UART5_SR        (UART5_BASE + 0x00)
++#define UART5_DR        (UART5_BASE + 0x04)
++#define UART5_CR1       (UART5_BASE + 0x0C)
++#define UART5_IRQ       53
++#define UART5_EXC       (16 + UART5_IRQ)
++
++#define USART_CR1_RE     (1u << 2)
++#define USART_CR1_TE     (1u << 3)
++#define USART_CR1_IDLEIE (1u << 4)
++#define USART_CR1_RXNEIE (1u << 5)
++#define USART_CR1_TCIE   (1u << 6)
++#define USART_CR1_TXEIE  (1u << 7)
++#define USART_CR1_UE     (1u << 13)
++
++#define USART_SR_IDLE    (1u << 4)
++#define USART_SR_RXNE    (1u << 5)
++#define USART_SR_TC      (1u << 6)
++#define USART_SR_TXE     (1u << 7)
++
++#define NVIC_ISER1       0xE000E104u
++#define NVIC_ISPR1       0xE000E204u
++
++/* SRAM layout — kept clear of stack which lives at SRAM top. */
++#define RX_RING_BASE    0x20001000u  /* { head, tail, buf[256] } */
++#define TX_RING_BASE    0x20001200u
++#define SCRATCH_BASE    0x20001400u
++#define SCRATCH_ISR_HITS    (SCRATCH_BASE + 0x00)
++#define SCRATCH_IDLE_SEEN   (SCRATCH_BASE + 0x04)
++#define SCRATCH_LAST_SR     (SCRATCH_BASE + 0x08)
++
++#define ISR_ADDR        0x00000200u
++#define RESET_ADDR      0x00000600u  /* foreground entry */
++#define TX_KICK_ADDR    0x00000800u  /* second foreground: STR ISPR1 then spin */
++#define STACK_TOP       0x20003800u  /* well clear of rings/scratch */
++
++/* ---------- Thumb-2 emitter helpers ---------- */
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16) {
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val) {
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++static void emit_ldr_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm) {
++    emit16(p, (uint16_t)(0x6800 | ((imm/4) << 6) | (rn << 3) | rt));
++}
++static void emit_str_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm) {
++    emit16(p, (uint16_t)(0x6000 | ((imm/4) << 6) | (rn << 3) | rt));
++}
++static void emit_ldrb_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm) {
++    emit16(p, (uint16_t)(0x7800 | (imm << 6) | (rn << 3) | rt));
++}
++static void emit_strb_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm) {
++    emit16(p, (uint16_t)(0x7000 | (imm << 6) | (rn << 3) | rt));
++}
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++static void emit_adds_imm8(uint16_t **p, unsigned rd, unsigned imm8) {
++    emit16(p, (uint16_t)(0x3000 | (rd << 8) | imm8));
++}
++static void emit_adds_rrr(uint16_t **p, unsigned rd, unsigned rn, unsigned rm) {
++    emit16(p, (uint16_t)(0x1800 | (rm << 6) | (rn << 3) | rd));
++}
++static void emit_ands(uint16_t **p, unsigned rd, unsigned rm) {
++    emit16(p, (uint16_t)(0x4000 | (rm << 3) | rd));
++}
++static void emit_orrs(uint16_t **p, unsigned rd, unsigned rm) {
++    emit16(p, (uint16_t)(0x4300 | (rm << 3) | rd));
++}
++static void emit_lsls_imm(uint16_t **p, unsigned rd, unsigned rm, unsigned imm5) {
++    emit16(p, (uint16_t)(0x0000 | (imm5 << 6) | (rm << 3) | rd));
++}
++static void emit_cmp_rr(uint16_t **p, unsigned rn, unsigned rm) {
++    emit16(p, (uint16_t)(0x4280 | (rm << 3) | rn));
++}
++static void emit_b(uint16_t **p, int byte_offset) {
++    int imm11 = (byte_offset - 4) / 2;
++    emit16(p, (uint16_t)(0xE000 | (imm11 & 0x7FF)));
++}
++static void emit_push_r4_r7_lr(uint16_t **p) { emit16(p, 0xB5F0); }
++static void emit_pop_r4_r7_pc(uint16_t **p)  { emit16(p, 0xBDF0); }
++static void emit_nop(uint16_t **p)   { emit16(p, 0xBF00); }
++
++/* ---------- ISR ----------
++ *
++ * On entry: HW saved r0-r3, r12, lr, pc, xpsr.  We push r4-r7,lr.
++ *
++ * Layout:
++ *   r0 = UART5_SR ptr
++ *   r1 = UART5_DR ptr
++ *   r2 = scratch base
++ *   r3 = SR value (cached)
++ *
++ * Read SR.  Bump isr_hits++.  Stash SR for trace.
++ *
++ * if SR & RXNE:
++ *   read DR (pops a byte from C UART rx_fifo)
++ *   append into rx_ring (head++, head wraps at 0xFF index but we trust
++ *   we never overflow 256 in this test)
++ *
++ * if SR & IDLE:
++ *   set scratch.idle_seen = 1
++ *
++ * if SR & TXE AND tx_ring not empty:
++ *   read next byte from tx_ring, write to UART5_DR
++ *   tx_ring.tail++
++ *
++ * Pop r4-r7, pc.
++ */
++static uint32_t build_isr(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    emit_push_r4_r7_lr(&p);
++
++    emit_load32(&p, 0, UART5_SR);
++    emit_load32(&p, 1, UART5_DR);
++    emit_load32(&p, 2, SCRATCH_BASE);
++
++    /* r3 = SR */
++    emit_ldr_imm(&p, 3, 0, 0);
++    /* scratch.last_sr = r3 */
++    emit_str_imm(&p, 3, 2, 8);
++    /* isr_hits++ */
++    emit_ldr_imm(&p, 4, 2, 0);
++    emit_adds_imm8(&p, 4, 1);
++    emit_str_imm(&p, 4, 2, 0);
++
++    /* if (SR & RXNE) read DR + push to rx_ring */
++    {
++        emit_movs_imm8(&p, 4, USART_SR_RXNE);
++        emit_ands(&p, 4, 3);                /* r4 = SR & RXNE */
++        uint16_t *cmp_zero_skip_rx = p;
++        emit16(&p, 0x2C00);                 /* cmp r4, #0 */
++        uint16_t *beq_skip_rx = p;
++        emit16(&p, 0xD000);                 /* beq <patched below> */
++        (void)cmp_zero_skip_rx;
++
++        /* read DR (pops byte) */
++        emit_ldr_imm(&p, 4, 1, 0);          /* r4 = DR */
++
++        /* rx_ring base in r5 */
++        emit_load32(&p, 5, RX_RING_BASE);
++        emit_ldr_imm(&p, 6, 5, 0);          /* r6 = head */
++        /* idx = head & 0xFF */
++        emit_movs_imm8(&p, 7, 0xFF);
++        emit_ands(&p, 7, 6);                /* r7 = idx */
++        emit_adds_rrr(&p, 7, 5, 7);         /* r7 = base + idx */
++        emit_strb_imm(&p, 4, 7, 8);         /* buf[idx] = byte (offset 8 past head/tail) */
++        emit_adds_imm8(&p, 6, 1);
++        emit_str_imm(&p, 6, 5, 0);          /* head++ */
++
++        /* patch beq to here */
++        int off = (int)((uint8_t *)p - (uint8_t *)beq_skip_rx);
++        int imm8 = (off - 4) / 2;
++        *beq_skip_rx = (uint16_t)(0xD000 | (imm8 & 0xFF));
++    }
++
++    /* if (SR & IDLE) scratch.idle_seen = 1 */
++    {
++        emit_movs_imm8(&p, 4, USART_SR_IDLE);
++        emit_ands(&p, 4, 3);
++        uint16_t *beq_skip_idle = p;
++        emit16(&p, 0xD000);                 /* beq → patched */
++
++        emit_movs_imm8(&p, 4, 1);
++        emit_str_imm(&p, 4, 2, 4);          /* scratch.idle_seen = 1 */
++
++        int off = (int)((uint8_t *)p - (uint8_t *)beq_skip_idle);
++        int imm8 = (off - 4) / 2;
++        *beq_skip_idle = (uint16_t)(0xD000 | (imm8 & 0xFF));
++    }
++
++    /* if (SR & TXE) and tx_ring not empty: write next byte to DR */
++    {
++        emit_movs_imm8(&p, 4, USART_SR_TXE);
++        emit_ands(&p, 4, 3);
++        uint16_t *beq_skip_tx = p;
++        emit16(&p, 0xD000);                 /* beq → patched */
++
++        emit_load32(&p, 5, TX_RING_BASE);
++        emit_ldr_imm(&p, 6, 5, 0);          /* head */
++        emit_ldr_imm(&p, 7, 5, 4);          /* tail */
++        emit_cmp_rr(&p, 6, 7);              /* head == tail? */
++        uint16_t *beq_empty = p;
++        emit16(&p, 0xD000);                 /* beq → patched (skip TX) */
++
++        /* not empty: read byte at tail, write DR, tail++ */
++        emit_movs_imm8(&p, 4, 0xFF);
++        emit_ands(&p, 4, 7);                /* r4 = tail & 0xFF */
++        emit_adds_rrr(&p, 4, 5, 4);         /* r4 = base + idx */
++        emit_ldrb_imm(&p, 4, 4, 8);         /* r4 = buf[idx] */
++        emit_str_imm(&p, 4, 1, 0);          /* DR = byte */
++        emit_adds_imm8(&p, 7, 1);
++        emit_str_imm(&p, 7, 5, 4);          /* tail++ */
++
++        /* patch beq_empty to here (after TX write OR skip) */
++        int off1 = (int)((uint8_t *)p - (uint8_t *)beq_empty);
++        int imm8a = (off1 - 4) / 2;
++        *beq_empty = (uint16_t)(0xD000 | (imm8a & 0xFF));
++
++        /* patch beq_skip_tx to here */
++        int off2 = (int)((uint8_t *)p - (uint8_t *)beq_skip_tx);
++        int imm8b = (off2 - 4) / 2;
++        *beq_skip_tx = (uint16_t)(0xD000 | (imm8b & 0xFF));
++    }
++
++    emit_pop_r4_r7_pc(&p);
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/* ---------- Foreground —
++ *   Sets up CR1 (UE | TE | RE | RXNEIE | IDLEIE), enables NVIC IRQ.
++ *   Then spins on B . forever.  All RX/TX progress is driven by the host
++ *   (test harness) via ctl_uart_rx_push/set_idle and direct ISPR1 writes
++ *   simulated via uc_mem_write.
++ */
++static uint32_t build_foreground(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    /* CR1 = UE | TE | RE | RXNEIE | IDLEIE | TXEIE
++     * TXEIE on means: every DR write pends UART5 IRQ via uart_update_irq.
++     * This mirrors embassy's buffered-uart TX burst (TXEIE on during burst,
++     * cleared when tx_ring drains). Our ISR clears nothing, but since the
++     * ISR only writes DR when tx_ring is non-empty, once the ring drains
++     * the re-pend chain stops naturally.
++     */
++    emit_load32(&p, 0, UART5_CR1);
++    emit_load32(&p, 1, USART_CR1_UE | USART_CR1_TE | USART_CR1_RE
++                       | USART_CR1_RXNEIE | USART_CR1_IDLEIE | USART_CR1_TXEIE);
++    emit_str_imm(&p, 1, 0, 0);
++
++    /* NVIC ISER1 |= (1<<21) → enable IRQ 53 */
++    emit_load32(&p, 0, NVIC_ISER1);
++    emit_load32(&p, 1, 1u << 21);
++    emit_str_imm(&p, 1, 0, 0);
++
++    /* spin: B . */
++    emit_b(&p, 0);
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/* ---------- Second foreground entry: CPU-driven pend via STR ISPR1 ----------
++ *
++ * Mirrors embassy's `info.interrupt.pend()` which JITs into a STR to
++ * 0xE000E204 with (1 << 21).  If this path fails while the ctl_nvic
++ * path works, the bug is in the NVIC MMIO dispatcher or JIT-to-MMIO
++ * glue (the original hypothesis).
++ */
++static uint32_t build_tx_kick(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    emit_load32(&p, 0, NVIC_ISPR1);
++    emit_load32(&p, 1, 1u << 21);
++    emit_str_imm(&p, 1, 0, 0);
++
++    emit_b(&p, 0);  /* spin */
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/* ---------- host hooks ---------- */
++static uint64_t g_isr_entry_hits = 0;
++static void isr_entry_hook(uc_engine *uc, uint64_t addr, uint32_t size, void *ud)
++{ (void)uc; (void)addr; (void)size; (void)ud; g_isr_entry_hits++; }
++
++static FILE *g_trace = NULL;
++static void open_trace(void) { if (!g_trace) g_trace = fopen("/tmp/test_arm_uart5_c_model_tx.log", "w"); }
++static void trace(const char *fmt, ...) {
++    open_trace();
++    if (!g_trace) return;
++    va_list ap; va_start(ap, fmt);
++    vfprintf(g_trace, fmt, ap);
++    va_end(ap);
++    fputc('\n', g_trace);
++    fflush(g_trace);
++}
++
++/* Helper: read a u32 from emulator memory. */
++static uint32_t mem_u32(uc_engine *uc, uint64_t addr) {
++    uint32_t v; uc_mem_read(uc, addr, &v, 4); return v;
++}
++
++/* ---------- the test ---------- */
++static const uint8_t REQ[20] = {
++    0x7E,0x32,0x30,0x31,0x32,0x34,0x36,0x34,0x46,0x30,
++    0x30,0x30,0x30,0x30,0x30,0x46,0x44,0x33,0x37,0x0D
++};
++static const uint8_t RESP[20] = {
++    0x7E,0x32,0x30,0x31,0x32,0x34,0x36,0x30,0x30,0x30,
++    0x30,0x30,0x30,0x30,0x30,0x46,0x44,0x35,0x31,0x0D
++};
++
++static void test_arm_uart5_c_model_round_trip(void)
++{
++    uc_engine *uc;
++    uc_hook h_isr;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x1000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, SRAM_BASE,  SRAM_SIZE, UC_PROT_ALL));
++
++    /* Register UART5 in the C model. */
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)UART5_BASE, (uint32_t)UART5_EXC));
++
++    /* Vector table: SP, reset, UART5 ISR */
++    uint32_t init_sp   = STACK_TOP;
++    uint32_t reset_vec = RESET_ADDR | 1u;
++    uint32_t isr_vec   = ISR_ADDR | 1u;
++    OK(uc_mem_write(uc, 0x00000000, &init_sp,   4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vec, 4));
++    OK(uc_mem_write(uc, UART5_EXC * 4, &isr_vec, 4));
++
++    /* Code */
++    uint8_t isr_buf[512] = {0};
++    uint32_t isr_len = build_isr(isr_buf);
++    OK(uc_mem_write(uc, ISR_ADDR, isr_buf, isr_len));
++    uint8_t fg_buf[256] = {0};
++    uint32_t fg_len = build_foreground(fg_buf);
++    OK(uc_mem_write(uc, RESET_ADDR, fg_buf, fg_len));
++    uint8_t kick_buf[64] = {0};
++    uint32_t kick_len = build_tx_kick(kick_buf);
++    OK(uc_mem_write(uc, TX_KICK_ADDR, kick_buf, kick_len));
++    (void)kick_len;
++
++    /* Zero rings + scratch */
++    uint8_t zeros[0x600] = {0};
++    OK(uc_mem_write(uc, RX_RING_BASE, zeros, 0x600));
++
++    /* Initial CPU state */
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24); /* T bit */
++    OK(uc_reg_write(uc, UC_ARM_REG_SP,   &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* Hook ISR entry to count dispatches */
++    g_isr_entry_hits = 0;
++    OK(uc_hook_add(uc, &h_isr, UC_HOOK_CODE, (void *)isr_entry_hook, NULL,
++                   ISR_ADDR, ISR_ADDR + 1));
++
++    /* Step 1: run foreground until it hits its `B .` infinite loop —
++     * we run a small instruction count to let CR1 + NVIC ISER setup
++     * complete, then break out.  uc_emu_start with count=200 leaves
++     * the CPU parked at the B . self-loop. */
++    uc_err r = uc_emu_start(uc, RESET_ADDR | 1u, 0, 0, 200);
++    /* Tolerate "hit instruction count" exit. */
++    if (r != UC_ERR_OK) {
++        trace("emu_start phase 0 returned %d (expected non-OK on count exhaust)", r);
++    }
++
++    /* Verify CR1 was set */
++    uint32_t cr1 = mem_u32(uc, UART5_CR1);
++    trace("after init: CR1=0x%08x", cr1);
++    if (!TEST_CHECK((cr1 & USART_CR1_UE) && (cr1 & USART_CR1_RXNEIE)
++                    && (cr1 & USART_CR1_IDLEIE))) {
++        TEST_MSG("CR1=0x%08x missing UE/RXNEIE/IDLEIE", cr1);
++    }
++
++    /* ----- Phase A: push 20 RX bytes + IDLE ----- */
++    g_isr_entry_hits = 0;
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_RX_PUSH, 3),
++              (uint64_t)UART5_BASE, (const uint8_t *)REQ, (uint32_t)sizeof(REQ)));
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SET_IDLE, 1), (uint64_t)UART5_BASE));
++
++    /* Run enough to drain all 20 + IDLE.  Each ISR is ~30 insns + entry/exit. */
++    r = uc_emu_start(uc, 0, 0, 0, 5000);
++    trace("phase A emu_start returned %d, isr_hits=%llu", r,
++          (unsigned long long)g_isr_entry_hits);
++
++    uint32_t rx_head = mem_u32(uc, RX_RING_BASE + 0);
++    uint32_t idle_seen = mem_u32(uc, SCRATCH_IDLE_SEEN);
++    uint32_t last_sr   = mem_u32(uc, SCRATCH_LAST_SR);
++    trace("phase A done: rx_head=%u idle_seen=%u last_sr=0x%08x",
++          rx_head, idle_seen, last_sr);
++
++    /* All 20 bytes must have been received, and IDLE must have fired. */
++    if (!TEST_CHECK(rx_head == 20)) {
++        TEST_MSG("expected rx_head=20, got %u (uart_update_irq RXNE re-pend broken?)", rx_head);
++    }
++    if (!TEST_CHECK(idle_seen == 1)) {
++        TEST_MSG("expected idle_seen=1 (set_idle should pend via IDLEIE)");
++    }
++    /* Verify the bytes match. */
++    uint8_t got[32] = {0};
++    OK(uc_mem_read(uc, RX_RING_BASE + 8, got, 20));
++    int rx_match = (memcmp(got, REQ, 20) == 0);
++    if (!TEST_CHECK(rx_match)) {
++        TEST_MSG("RX byte sequence mismatch");
++        for (int i = 0; i < 20; i++)
++            trace("  rx[%d] got=0x%02x want=0x%02x", i, got[i], REQ[i]);
++    }
++
++    /* ----- Phase B: stage TX response in SW ring + pend via ISPR1 ----- */
++    /* Write the 20-byte response into TX_RING.buf */
++    OK(uc_mem_write(uc, TX_RING_BASE + 8, RESP, 20));
++    /* Set head=20, tail=0 */
++    uint32_t head_init = 20, tail_init = 0;
++    OK(uc_mem_write(uc, TX_RING_BASE + 0, &head_init, 4));
++    OK(uc_mem_write(uc, TX_RING_BASE + 4, &tail_init, 4));
++
++    /* Now execute a CPU STR to ISPR1 — this is the exact instruction
++     * embassy's `info.interrupt.pend()` JITs to.  We jump the foreground
++     * to the tx_kick snippet which does:
++     *   r0 = 0xE000E204 (ISPR1)
++     *   r1 = 1 << 21
++     *   str r1, [r0, #0]
++     *   b .
++     *
++     * If this path fires the ISR, NVIC MMIO from CPU-exec is fine and
++     * the live-emu stall is elsewhere (embassy setup, JIT cache, etc).
++     * If it fails while the ctl_nvic path succeeded, the NVIC MMIO
++     * dispatcher has a bug. */
++    g_isr_entry_hits = 0;
++    r = uc_emu_start(uc, TX_KICK_ADDR | 1u, 0, 0, 5000);
++    trace("phase B emu_start returned %d, isr_hits=%llu", r,
++          (unsigned long long)g_isr_entry_hits);
++
++    /* Verify all 20 TX bytes appeared in the C UART tx_fifo. */
++    uint8_t tx_got[40] = {0};
++    uint32_t tx_n = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UART_TX_POP, 4),
++              (uint64_t)UART5_BASE,
++              (uint8_t *)tx_got, (uint32_t)sizeof(tx_got),
++              &tx_n));
++
++    trace("phase B tx_fifo drained: %u bytes", tx_n);
++    if (!TEST_CHECK(tx_n == 20)) {
++        TEST_MSG("expected 20 TX bytes, got %u (uart_update_irq TXE re-pend broken?)", tx_n);
++    }
++    int tx_match = (memcmp(tx_got, RESP, 20) == 0);
++    if (!TEST_CHECK(tx_match)) {
++        TEST_MSG("TX byte sequence mismatch");
++    }
++
++    OK(uc_close(uc));
++}
++
++TEST_LIST = {
++    {"test_arm_uart5_c_model_round_trip", test_arm_uart5_c_model_round_trip},
++    {NULL, NULL}
++};
+diff --git a/tests/unit/test_arm_uart5_ring_tx.c b/tests/unit/test_arm_uart5_ring_tx.c
+new file mode 100644
+index 00000000..05c08cc7
+--- /dev/null
++++ b/tests/unit/test_arm_uart5_ring_tx.c
+@@ -0,0 +1,542 @@
++/*
++ * test_arm_uart5_ring_tx.c
++ *
++ * Standalone reproduction of the embassy BufferedUart<UART5>::write_all bug
++ * observed on stm32f107vc under the fork's NVIC port.  No Rust, no embassy —
++ * just a pair of hand-assembled Thumb-2 blobs driving a Ring { head, tail, buf }
++ * producer/consumer across the foreground/ISR boundary.
++ *
++ * Variants:
++ *   A  "single-shot"  : push 20 bytes, pend once, verify 20 bytes come out
++ *                       of UART5 TX FIFO in order.
++ *   B  "drip"         : push 1 byte + pend, 20 times.  Disambiguates a
++ *                       memory-ordering bug (A fails, B passes) from an
++ *                       embassy-specific issue (both pass).
++ *   C  "pend only"    : pend with empty ring; ISR must fire exactly once,
++ *                       observe empty ring, and return.  Verifies raw NVIC
++ *                       dispatch on external IRQ 53.
++ */
++
++#include "unicorn_test.h"
++#include <string.h>
++
++/* ---------- platform constants ---------- */
++
++#define SRAM_BASE       0x20000000u
++#define SRAM_SIZE       0x4000u           /* 16 KB: vectors + ISR + code + data + stack */
++#define FLASH_BASE      0x20000000u       /* we put everything in SRAM for simplicity */
++
++#define VECTOR_TABLE    0x20000000u       /* VTOR default = 0 won't work; use 0 and map ram there */
++/* Actually: keep VTOR=0 and map a separate small region at 0 for vectors.  */
++
++#define UART5_BASE      0x40005000u
++#define UART5_DR        (UART5_BASE + 0x04)
++#define UART5_IRQ       53
++#define UART5_EXC       (16 + UART5_IRQ)  /* 69 */
++
++#define NVIC_ISER1      0xE000E104u
++#define NVIC_ISPR1      0xE000E204u
++
++/* Ring + scratch live at these fixed SRAM addresses: */
++#define RING_BASE       0x20001000u       /* head (+0), tail (+4), buf[256] (+8) */
++#define SCRATCH_BASE    0x20001200u
++#define SCRATCH_ISR_CNT (SCRATCH_BASE + 0x00)
++#define SCRATCH_SNAP_H  (SCRATCH_BASE + 0x04)
++#define SCRATCH_SNAP_T  (SCRATCH_BASE + 0x08)
++
++/* Cortex-M vector table needs entries up to UART5 exception 69 (offset 0x114).
++ * Keep vectors in [0x0, 0x200); ISR at 0x200; foreground at 0x400. */
++#define ISR_ADDR        0x00000200u       /* Thumb, vector value = 0x201 */
++#define RESET_ADDR      0x00000400u       /* foreground entry, vector value = 0x401 */
++#define STACK_TOP       0x20004000u       /* top of SRAM, grows down (stays clear of ring) */
++
++/* ---------- Thumb-2 emitter helpers ---------- */
++
++static void emit16(uint16_t **p, uint16_t v) { *(*p)++ = v; }
++
++/* MOVW Rd, #imm16  (32-bit Thumb-2) */
++static void emit_movw(uint16_t **p, unsigned rd, uint16_t imm16)
++{
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF240 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++/* MOVT Rd, #imm16 */
++static void emit_movt(uint16_t **p, unsigned rd, uint16_t imm16)
++{
++    uint32_t i    = (imm16 >> 11) & 1;
++    uint32_t imm4 = (imm16 >> 12) & 0xF;
++    uint32_t imm3 = (imm16 >> 8)  & 0x7;
++    uint32_t imm8 =  imm16        & 0xFF;
++    emit16(p, (uint16_t)(0xF2C0 | (i << 10) | imm4));
++    emit16(p, (uint16_t)((imm3 << 12) | (rd << 8) | imm8));
++}
++static void emit_load32(uint16_t **p, unsigned rd, uint32_t val)
++{
++    emit_movw(p, rd, (uint16_t)(val & 0xFFFF));
++    emit_movt(p, rd, (uint16_t)((val >> 16) & 0xFFFF));
++}
++
++/* LDR Rt, [Rn, #imm]  (imm must be word-aligned, 0..124, Rt/Rn low) */
++static void emit_ldr_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm)
++{
++    emit16(p, (uint16_t)(0x6800 | ((imm/4) << 6) | (rn << 3) | rt));
++}
++/* STR Rt, [Rn, #imm] */
++static void emit_str_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm)
++{
++    emit16(p, (uint16_t)(0x6000 | ((imm/4) << 6) | (rn << 3) | rt));
++}
++/* LDRB Rt, [Rn, #imm] */
++static void emit_ldrb_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm)
++{
++    emit16(p, (uint16_t)(0x7800 | (imm << 6) | (rn << 3) | rt));
++}
++/* STRB Rt, [Rn, #imm] */
++static void emit_strb_imm(uint16_t **p, unsigned rt, unsigned rn, unsigned imm)
++{
++    emit16(p, (uint16_t)(0x7000 | (imm << 6) | (rn << 3) | rt));
++}
++/* MOVS Rd, #imm8 */
++static void emit_movs_imm8(uint16_t **p, unsigned rd, unsigned imm8)
++{
++    emit16(p, (uint16_t)(0x2000 | (rd << 8) | imm8));
++}
++/* ADDS Rd, #imm8 */
++static void emit_adds_imm8(uint16_t **p, unsigned rd, unsigned imm8)
++{
++    emit16(p, (uint16_t)(0x3000 | (rd << 8) | imm8));
++}
++/* ADDS Rd, Rn, Rm  (low regs) */
++static void emit_adds_rrr(uint16_t **p, unsigned rd, unsigned rn, unsigned rm)
++{
++    emit16(p, (uint16_t)(0x1800 | (rm << 6) | (rn << 3) | rd));
++}
++/* ANDS Rd, Rm  (low regs; Rd = Rd & Rm) */
++static void emit_ands(uint16_t **p, unsigned rd, unsigned rm)
++{
++    emit16(p, (uint16_t)(0x4000 | (rm << 3) | rd));
++}
++/* CMP Rn, Rm  (low regs) */
++static void emit_cmp_rr(uint16_t **p, unsigned rn, unsigned rm)
++{
++    emit16(p, (uint16_t)(0x4280 | (rm << 3) | rn));
++}
++/* BEQ pcrel (imm must be even, -256..254 bytes from PC+4) */
++static void emit_beq(uint16_t **p, int byte_offset)
++{
++    /* Thumb-1 cond branch: imm8 = (target_addr - (PC+4)) / 2 */
++    int imm8 = (byte_offset - 4) / 2;
++    emit16(p, (uint16_t)(0xD000 | (imm8 & 0xFF)));
++}
++/* Unconditional B to pcrel offset from current PC */
++static void emit_b(uint16_t **p, int byte_offset)
++{
++    int imm11 = (byte_offset - 4) / 2;
++    emit16(p, (uint16_t)(0xE000 | (imm11 & 0x7FF)));
++}
++/* BX LR */
++static void emit_bx_lr(uint16_t **p) { emit16(p, 0x4770); }
++/* NOP */
++static void emit_nop(uint16_t **p)   { emit16(p, 0xBF00); }
++/* PUSH {r4, r5, r6, r7, lr} — preserve callee-saved regs across an ISR. */
++static void emit_push_r4_r7_lr(uint16_t **p) { emit16(p, 0xB5F0); }
++/* POP  {r4, r5, r6, r7, pc} — restore + return (Cortex-M EXC_RETURN). */
++static void emit_pop_r4_r7_pc(uint16_t **p)  { emit16(p, 0xBDF0); }
++
++/* ---------- ISR & foreground assemblers ---------- */
++
++/*
++ * ISR layout (mirrors embassy's on_interrupt + pop_slice pattern:
++ * drain the entire contiguous readable slice of the SW ring in one go):
++ *
++ *   r0 <- RING_BASE
++ *   r1 <- UART5_DR
++ *   r2 <- SCRATCH_BASE
++ *   r3  = head   = [r0, #0]          (snapshot once at entry)
++ *   r4  = tail   = [r0, #4]
++ *   [r2,#4] = head_at_entry
++ *   [r2,#8] = tail_at_entry
++ *   isr_cnt++ at [r2,#0]
++ * loop:
++ *   cmp r3, r4 ; beq done
++ *   r6 = tail & 0xFF
++ *   r6 = r0 + r6
++ *   r7 = LDRB [r6, #8]
++ *   STRB r7, [r1, #0]
++ *   tail++ ; STR [r0, #4]
++ *   b loop
++ * done:
++ *   BX LR
++ */
++static uint32_t build_isr(uint8_t *dst)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    /* Cortex-M auto-saves r0-r3,r12,lr,pc,xpsr on exception entry, but
++     * we use r4-r7 below — those are callee-saved and must be preserved
++     * manually.  Without this push/pop the foreground's r4/r5 (loaded
++     * once with the byte-to-push value and the (1<<21) pend mask) get
++     * corrupted on ISR return, which would make subsequent ISPR writes
++     * land at the wrong bit and look like an NVIC coalescing bug. */
++    emit_push_r4_r7_lr(&p);
++
++    emit_load32(&p, 0, RING_BASE);
++    emit_load32(&p, 1, UART5_DR);
++    emit_load32(&p, 2, SCRATCH_BASE);
++
++    emit_ldr_imm(&p, 3, 0, 0);           /* r3 = head */
++    emit_ldr_imm(&p, 4, 0, 4);           /* r4 = tail */
++
++    emit_str_imm(&p, 3, 2, 4);           /* snap_head = head */
++    emit_str_imm(&p, 4, 2, 8);           /* snap_tail = tail */
++
++    emit_ldr_imm(&p, 5, 2, 0);
++    emit_adds_imm8(&p, 5, 1);
++    emit_str_imm(&p, 5, 2, 0);           /* isr_cnt++ */
++
++    /* loop: */
++    uint16_t *loop_top = p;
++    emit_cmp_rr(&p, 3, 4);               /* cmp head, tail */
++    uint16_t *beq_slot = p;
++    emit_beq(&p, 0);                     /* patched below to 'done' */
++
++    /* drain one byte */
++    emit_movs_imm8(&p, 6, 0xFF);
++    emit_ands(&p, 6, 4);
++    emit_adds_rrr(&p, 6, 0, 6);
++    emit_ldrb_imm(&p, 7, 6, 8);
++    emit_strb_imm(&p, 7, 1, 0);
++    emit_adds_imm8(&p, 4, 1);
++    emit_str_imm(&p, 4, 0, 4);
++
++    /* b loop */
++    int b_bytes = (int)((uint8_t *)loop_top - (uint8_t *)p);
++    int imm11 = (b_bytes - 4) / 2;
++    emit16(&p, (uint16_t)(0xE000 | (imm11 & 0x7FF)));
++
++    /* done: patch BEQ to here */
++    int off_bytes = (int)((uint8_t *)p - (uint8_t *)beq_slot);
++    int imm8 = (off_bytes - 4) / 2;
++    *beq_slot = (uint16_t)(0xD000 | (imm8 & 0xFF));
++
++    /* Restore r4-r7 and return.  POP {…, pc} loads EXC_RETURN from the
++     * stacked LR slot and triggers exception exit on Cortex-M. */
++    emit_pop_r4_r7_pc(&p);
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/*
++ * Foreground builder.  "mode" selects:
++ *   'A' — push 20 bytes (values 0xA0..0xB3), one ISPR pend, then infinite B .
++ *   'B' — 20 iterations of { push 1 byte, pend, 8 NOPs }, values 0xA0..0xB3
++ *   'C' — pend once (ring stays empty, head=tail=0), then infinite B .
++ */
++static uint32_t build_foreground(uint8_t *dst, char mode)
++{
++    uint16_t *p = (uint16_t *)dst;
++    uint16_t *base = p;
++
++    /* r0 = RING_BASE, r1 = ISPR1, r2 = scratch NOT NEEDED */
++    emit_load32(&p, 0, RING_BASE);
++    emit_load32(&p, 1, NVIC_ISPR1);
++
++    /* r3 scratch for head, r4 for "byte to push" */
++
++    if (mode == 'C') {
++        /* Just pend once with head=tail=0. */
++        emit_load32(&p, 5, 1u << 21);     /* IRQ 53 bit in ISPR1 */
++        emit_str_imm(&p, 5, 1, 0);        /* *ISPR1 = (1<<21) */
++        /* done — spin */
++        emit_b(&p, 0);                    /* B .  (infinite) */
++        return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++    }
++
++    if (mode == 'A') {
++        /* Push 20 bytes: for i in 0..20 { buf[head&0xFF] = 0xA0+i; head++ } */
++        for (int i = 0; i < 20; i++) {
++            /* head = [r0, #0] */
++            emit_ldr_imm(&p, 3, 0, 0);
++            /* r6 = head & 0xFF */
++            emit_movs_imm8(&p, 6, 0xFF);
++            emit_ands(&p, 6, 3);
++            /* r6 = r0 + r6 */
++            emit_adds_rrr(&p, 6, 0, 6);
++            /* byte value -> r4 */
++            emit_movs_imm8(&p, 4, 0xA0 + i);
++            /* [r6 + 8] = r4 (STRB) */
++            emit_strb_imm(&p, 4, 6, 8);
++            /* head++ */
++            emit_adds_imm8(&p, 3, 1);
++            emit_str_imm(&p, 3, 0, 0);
++        }
++        /* Single pend: *ISPR1 = (1<<21) */
++        emit_load32(&p, 5, 1u << 21);
++        emit_str_imm(&p, 5, 1, 0);
++        /* spin */
++        emit_b(&p, 0);
++        return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++    }
++
++    /* mode == 'B': drip — push 1, pend, NOPs, repeat 20 times. */
++    /* Preload r5 = 1<<21 for repeated pend writes. */
++    emit_load32(&p, 5, 1u << 21);
++    for (int i = 0; i < 20; i++) {
++        /* push one byte */
++        emit_ldr_imm(&p, 3, 0, 0);       /* head */
++        emit_movs_imm8(&p, 6, 0xFF);
++        emit_ands(&p, 6, 3);
++        emit_adds_rrr(&p, 6, 0, 6);
++        emit_movs_imm8(&p, 4, 0xA0 + i);
++        emit_strb_imm(&p, 4, 6, 8);
++        emit_adds_imm8(&p, 3, 1);
++        emit_str_imm(&p, 3, 0, 0);
++        /* pend */
++        emit_str_imm(&p, 5, 1, 0);
++        /* Give the ISR room to run between TBs.  The pend takes effect at
++         * a TB boundary; NOPs provide those boundaries. */
++        for (int n = 0; n < 16; n++) emit_nop(&p);
++    }
++    emit_b(&p, 0);
++    return (uint32_t)((uint8_t *)p - (uint8_t *)base);
++}
++
++/* ---------- host-side hooks ---------- */
++
++static uint64_t g_isr_entry_hits = 0;
++static void isr_entry_hook(uc_engine *uc, uint64_t addr, uint32_t size, void *ud)
++{
++    (void)uc; (void)addr; (void)size; (void)ud;
++    g_isr_entry_hits++;
++}
++
++static int g_trace_enabled = 0;
++static uint64_t g_last_pc = 0;
++static void all_code_hook(uc_engine *uc, uint64_t addr, uint32_t size, void *ud)
++{
++    (void)uc; (void)size; (void)ud;
++    g_last_pc = addr;
++    if (g_trace_enabled) {
++        printf("    [pc=0x%08llx]\n", (unsigned long long)addr);
++    }
++}
++
++/* ---------- per-variant driver ---------- */
++
++struct variant_result {
++    uint64_t isr_hits;
++    uint32_t final_head;
++    uint32_t final_tail;
++    uint32_t snap_head;   /* ring state observed at last ISR entry */
++    uint32_t snap_tail;
++    uint32_t tx_fifo_len;
++    uint8_t  tx_bytes[32];
++};
++
++static void run_variant(char mode, struct variant_result *out)
++{
++    uc_engine *uc;
++    uc_hook h;
++
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    /* Mem map: a small region at 0x0 for vectors + ISR + foreground,
++     * a SRAM region at 0x20000000, and the peripheral page for UART5. */
++    OK(uc_mem_map(uc, 0x00000000, 0x1000, UC_PROT_ALL));       /* vectors+code */
++    OK(uc_mem_map(uc, SRAM_BASE, SRAM_SIZE, UC_PROT_ALL));     /* data+stack */
++    /* UART5 MMIO is registered by UC_CTL_UART_SETUP below (must not be pre-mapped). */
++
++    /* Register UART5 C model on IRQ 53 (exception 69). */
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UART_SETUP, 2),
++              (uint64_t)UART5_BASE, (uint32_t)UART5_EXC));
++
++    /* Vector table at 0x0:
++     *   [0] = initial MSP
++     *   [1] = reset vector (Thumb)
++     *   [UART5_EXC] = ISR entry (Thumb) */
++    uint32_t init_sp    = STACK_TOP;
++    uint32_t reset_vec  = RESET_ADDR | 1u;
++    uint32_t uart5_vec  = ISR_ADDR   | 1u;
++    OK(uc_mem_write(uc, 0x00000000, &init_sp,   4));
++    OK(uc_mem_write(uc, 0x00000004, &reset_vec, 4));
++    OK(uc_mem_write(uc, UART5_EXC * 4, &uart5_vec, 4));
++
++    /* Assemble ISR at ISR_ADDR. */
++    uint8_t isr_buf[256] = {0};
++    uint32_t isr_len = build_isr(isr_buf);
++    OK(uc_mem_write(uc, ISR_ADDR, isr_buf, isr_len));
++
++    /* Assemble foreground at RESET_ADDR. */
++    uint8_t fg_buf[2048] = {0};
++    uint32_t fg_len = build_foreground(fg_buf, mode);
++    OK(uc_mem_write(uc, RESET_ADDR, fg_buf, fg_len));
++
++    /* Zero ring + scratch. */
++    uint8_t zeros[0x400] = {0};
++    OK(uc_mem_write(uc, RING_BASE,    zeros, 0x300));  /* covers ring+scratch */
++
++    /* Enable IRQ 53 in NVIC_ISER1 (IRQ53 = bit 21 in ISER1). */
++    uint32_t iser1 = (1u << 21);
++    OK(uc_mem_write(uc, 0xE000E104, &iser1, 4));
++
++    /* Hook ISR entry address to count dispatches. */
++    g_isr_entry_hits = 0;
++    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)isr_entry_hook, NULL,
++                   ISR_ADDR, ISR_ADDR + 1));
++    uc_hook h_all;
++    g_last_pc = 0;
++    OK(uc_hook_add(uc, &h_all, UC_HOOK_CODE, (void *)all_code_hook, NULL,
++                   1, 0));  /* (1, 0) = match-all */
++
++    /* Initial CPU state. */
++    int sp = STACK_TOP;
++    int xpsr = (1 << 24);  /* T bit */
++    OK(uc_reg_write(uc, UC_ARM_REG_SP,   &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &xpsr));
++
++    /* Run for a bounded number of instructions.  20000 is plenty for
++     * both variants and keeps the test fast. */
++    uc_err estart = uc_emu_start(uc, RESET_ADDR | 1u, 0, 0, 20000);
++    if (estart != UC_ERR_OK) {
++        int pc_at_err = 0, sp_at_err = 0, xpsr_at_err = 0;
++        uc_reg_read(uc, UC_ARM_REG_PC,   &pc_at_err);
++        uc_reg_read(uc, UC_ARM_REG_SP,   &sp_at_err);
++        uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_at_err);
++        printf("    emu_start stopped: %s pc=0x%08x sp=0x%08x xpsr=0x%08x last_hooked_pc=0x%08llx\n",
++               uc_strerror(estart), pc_at_err, sp_at_err, xpsr_at_err,
++               (unsigned long long)g_last_pc);
++    }
++    OK(estart);
++
++    /* Collect observations. */
++    out->isr_hits = g_isr_entry_hits;
++    OK(uc_mem_read(uc, RING_BASE,       &out->final_head, 4));
++    OK(uc_mem_read(uc, RING_BASE + 4,   &out->final_tail, 4));
++    OK(uc_mem_read(uc, SCRATCH_SNAP_H,  &out->snap_head,  4));
++    OK(uc_mem_read(uc, SCRATCH_SNAP_T,  &out->snap_tail,  4));
++
++    /* Pop all the TX FIFO bytes the C UART model captured. */
++    uint32_t got = 0;
++    OK(uc_ctl(uc, UC_CTL_READ(UC_CTL_UART_TX_POP, 4),
++              (uint64_t)UART5_BASE,
++              (uint8_t *)out->tx_bytes,
++              (uint32_t)sizeof(out->tx_bytes),
++              &got));
++    out->tx_fifo_len = got;
++
++    OK(uc_close(uc));
++}
++
++/* ---------- TEST_LIST entries ---------- */
++
++static const uint8_t EXPECTED_BYTES_20[20] = {
++    0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,
++    0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,0xB0,0xB1,0xB2,0xB3
++};
++
++static void print_result(const char *name, const struct variant_result *r)
++{
++    printf("\n  [%s] isr_hits=%llu final_head=%u final_tail=%u "
++           "last_snap(head=%u,tail=%u) tx_fifo_len=%u bytes=[",
++           name,
++           (unsigned long long)r->isr_hits,
++           r->final_head, r->final_tail,
++           r->snap_head, r->snap_tail,
++           r->tx_fifo_len);
++    for (uint32_t i = 0; i < r->tx_fifo_len && i < 32; i++) {
++        printf("%s%02X", i ? " " : "", r->tx_bytes[i]);
++    }
++    printf("]\n");
++}
++
++static void test_uart5_ring_tx_variant_A_single_shot(void)
++{
++    struct variant_result r = {0};
++    run_variant('A', &r);
++    print_result("A/single-shot", &r);
++
++    /* A passes if 20 bytes came out in order. */
++    if (!TEST_CHECK(r.tx_fifo_len == 20)) {
++        TEST_MSG("expected 20 TX bytes, got %u", r.tx_fifo_len);
++    }
++    int seq_ok = (r.tx_fifo_len == 20);
++    for (uint32_t i = 0; i < r.tx_fifo_len && i < 20; i++) {
++        if (r.tx_bytes[i] != EXPECTED_BYTES_20[i]) {
++            seq_ok = 0;
++            break;
++        }
++    }
++    if (!TEST_CHECK(seq_ok)) {
++        TEST_MSG("TX byte sequence mismatch (see trace above)");
++    }
++    TEST_CHECK(r.final_head == 20);
++    TEST_CHECK(r.final_tail == 20);
++    /* ISR is allowed to fire more than once — tail-chaining on the
++     * same pend still drains correctly.  What matters is that it
++     * ran at least once AND the drain completed. */
++    TEST_CHECK(r.isr_hits >= 1);
++}
++
++static void test_uart5_ring_tx_variant_B_drip(void)
++{
++    struct variant_result r = {0};
++    run_variant('B', &r);
++    print_result("B/drip", &r);
++
++    if (!TEST_CHECK(r.tx_fifo_len == 20)) {
++        TEST_MSG("expected 20 TX bytes, got %u", r.tx_fifo_len);
++    }
++    int seq_ok = (r.tx_fifo_len == 20);
++    for (uint32_t i = 0; i < r.tx_fifo_len && i < 20; i++) {
++        if (r.tx_bytes[i] != EXPECTED_BYTES_20[i]) {
++            seq_ok = 0;
++            break;
++        }
++    }
++    if (!TEST_CHECK(seq_ok)) {
++        TEST_MSG("TX byte sequence mismatch");
++    }
++    TEST_CHECK(r.final_head == 20);
++    TEST_CHECK(r.final_tail == 20);
++    /* HW correctly coalesces ISPR writes that arrive while the IRQ is
++     * already pending or active — that's per the ARM ARM (the NVIC
++     * pending state is a single bit per IRQ, not a counter).  What
++     * matters is that the full byte sequence is drained: as long as
++     * we get at least 2 dispatches (one inside each TB), every byte
++     * is delivered.  The variant-B drip pattern must produce >= 1
++     * dispatch and full data transfer; both are checked above. */
++    TEST_CHECK(r.isr_hits >= 1);
++}
++
++static void test_uart5_ring_tx_variant_C_pend_only(void)
++{
++    struct variant_result r = {0};
++    run_variant('C', &r);
++    print_result("C/pend-only", &r);
++
++    /* ISR must fire exactly once. */
++    if (!TEST_CHECK(r.isr_hits == 1)) {
++        TEST_MSG("expected ISR to run exactly once, ran %llu",
++                 (unsigned long long)r.isr_hits);
++    }
++    /* Ring stayed empty. */
++    TEST_CHECK(r.final_head == 0);
++    TEST_CHECK(r.final_tail == 0);
++    /* Snapshot confirms ISR saw head==tail==0. */
++    TEST_CHECK(r.snap_head == 0);
++    TEST_CHECK(r.snap_tail == 0);
++    /* Nothing ended up in the UART TX FIFO. */
++    TEST_CHECK(r.tx_fifo_len == 0);
++}
++
++TEST_LIST = {
++    {"test_uart5_ring_tx_variant_C_pend_only",    test_uart5_ring_tx_variant_C_pend_only},
++    {"test_uart5_ring_tx_variant_A_single_shot",  test_uart5_ring_tx_variant_A_single_shot},
++    {"test_uart5_ring_tx_variant_B_drip",         test_uart5_ring_tx_variant_B_drip},
++    {NULL, NULL}
++};

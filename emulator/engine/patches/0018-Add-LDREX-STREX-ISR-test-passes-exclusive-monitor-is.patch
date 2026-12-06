@@ -1,0 +1,140 @@
+From 06277a3b8b4d3b4090b20e6703b6e4ba8545d3a4 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Sat, 11 Apr 2026 07:28:45 +0200
+Subject: [PATCH 18/45] =?UTF-8?q?Add=20LDREX/STREX=20ISR=20test=20(passes?=
+ =?UTF-8?q?=20=E2=80=94=20exclusive=20monitor=20is=20correct)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+test_arm_ldrex_strex_in_wfe_isr: verifies LDREX/STREX atomic CAS
+works correctly inside an ISR dispatched after WFE fast-forward,
+even when LDREX and STREX are split across TBs via BL.
+
+The test PASSES — the exclusive monitor is NOT corrupted.  The real
+firmware's Timer::after issue is NOT caused by LDREX/STREX failure.
+
+Diagnostic evidence from the normal emulator run shows:
+- Batch 10: exc=46 (TIM4 ISR dispatches correctly)
+- Batch 500: exc=0, PC at Executor::poll LDREX (ISR returns normally)
+- Batch 1000: exc=0, PC at STREX (CAS succeeds)
+- But marker stays 0xAA — Timer::after doesn't resolve
+
+The TIM4 ISR fires and returns correctly. The executor polls.
+But Embassy's calc_now() may return wrong timestamps, preventing
+the 1ms alarm from matching.  Next: monitor Embassy's period
+counter and CCR2 alarm state.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ tests/unit/test_arm.c | 90 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index 0cf46028..3548765f 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -1971,6 +1971,94 @@ static void test_arm_hw_timer_wfe_psc71(void)
+     OK(uc_close(uc));
+ }
+ 
++// Test: LDREX/STREX inside an ISR dispatched after WFE fast-forward.
++// This reproduces the exact Embassy scenario: WFE fires timer, ISR
++// dispatches, ISR does atomic CAS via LDREX/STREX. If the exclusive
++// monitor is corrupted during ISR dispatch, STREX fails forever.
++static void test_arm_ldrex_strex_in_wfe_isr(void)
++{
++    uc_engine *uc;
++    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
++    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M3));
++
++    OK(uc_mem_map(uc, 0x00000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x08000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x20000000, 0x2000, UC_PROT_ALL));
++    OK(uc_mem_map(uc, 0x40000000, 0x1000, UC_PROT_ALL));
++
++    // Timer: fires NMI via WFE fast-forward
++    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TIMER_SETUP, 3),
++              (uint64_t)0x40000800, (uint32_t)2, (uint32_t)1));
++    uint32_t val;
++    val = 0;       OK(uc_mem_write(uc, 0x40000828, &val, 4));  // PSC=0
++    val = 0xFFFF;  OK(uc_mem_write(uc, 0x4000082C, &val, 4));  // ARR
++    val = 100;     OK(uc_mem_write(uc, 0x40000834, &val, 4));  // CCR1=100
++    val = 0x02;    OK(uc_mem_write(uc, 0x4000080C, &val, 4));  // DIER=CC1IE
++    val = 1;       OK(uc_mem_write(uc, 0x40000800, &val, 4));  // CR1=CEN
++
++    // Vectors
++    uint32_t sp = 0x20002000, reset = 0x08000001, nmi = 0x00000101;
++    OK(uc_mem_write(uc, 0x00, &sp, 4));
++    OK(uc_mem_write(uc, 0x04, &reset, 4));
++    OK(uc_mem_write(uc, 2 * 4, &nmi, 4));
++
++    // ISR at 0x100: push LR, LDREX, BL to subroutine, pop PC.
++    // BL forces a definite TB boundary (function call).
++    uint8_t isr_entry[] = {
++        0x00, 0xB5,              // PUSH {LR}
++        0x55, 0xE8, 0x00, 0x0F,  // LDREX R0, [R5]
++        0x00, 0xF0, 0x7A, 0xF8,  // BL 0x200 (offset from 0x108: 0x200-0x10C=0xF4)
++        0x00, 0xBD,              // POP {PC} (return from ISR)
++    };
++    OK(uc_mem_write(uc, 0x100, isr_entry, sizeof(isr_entry)));
++
++    // Subroutine at 0x200: STREX then return
++    uint8_t isr_sub[] = {
++        0x45, 0xE8, 0x00, 0x64,  // STREX R4, R6, [R5]
++        0x70, 0x47,              // BX LR (return to ISR)
++    };
++    OK(uc_mem_write(uc, 0x200, isr_sub, sizeof(isr_sub)));
++
++    // Test value at 0x20001000
++    uint32_t test_val = 0x42;
++    OK(uc_mem_write(uc, 0x20001000, &test_val, 4));
++
++    // Main: 2 NOPs, WFE, 8 NOPs, B .
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF,  // 2 NOPs
++        0x20, 0xBF,              // WFE
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    int r4 = 0xFF, r5 = 0x20001000, r6 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_SP, &sp));
++    OK(uc_reg_write(uc, UC_ARM_REG_XPSR, &(int){1 << 24}));
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++    OK(uc_reg_write(uc, UC_ARM_REG_R5, &r5));
++    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 40));
++
++    // R4 should be 0 (STREX succeeded inside ISR)
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0);  // STREX success
++
++    // Memory should be updated to 0 (R6)
++    uint32_t mem_val;
++    OK(uc_mem_read(uc, 0x20001000, &mem_val, 4));
++    TEST_CHECK(mem_val == 0);
++
++    // Back in thread mode
++    int xpsr;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr));
++    TEST_CHECK((xpsr & 0x1FF) == 0);
++
++    OK(uc_close(uc));
++}
++
+ /* ------------------------------------------------------------------
+  * NVIC core logic tests (Phase 2)
+  *
+@@ -3239,6 +3327,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_hw_timer_wfe_fast_forward},
+              {"test_arm_hw_timer_wfe_psc71",
+               test_arm_hw_timer_wfe_psc71},
++             {"test_arm_ldrex_strex_in_wfe_isr",
++              test_arm_ldrex_strex_in_wfe_isr},
+              {"test_arm_nvic_set_clear_basic",
+               test_arm_nvic_set_clear_basic},
+              {"test_arm_nvic_priority_order",

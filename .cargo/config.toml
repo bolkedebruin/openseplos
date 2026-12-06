@@ -1,0 +1,48 @@
+#[build]
+#target = "thumbv7m-none-eabi"
+
+[target.thumbv7m-none-eabi]
+# The firmware's linker scripts (cortex-m-rt's link.x with memory.x,
+# defmt.x) come from build.rs (rustc-link-arg-bins): flags here go to every
+# crate of the workspace, and the bootloader (bootloader/) links with its
+# own scripts.
+rustflags = [
+    "-C", "force-frame-pointers=yes",
+]
+# The emulator (emulator/README.md): run.sh starts seplos_emu in the
+# emulator's venv with the patched engine and a GDB stub on 1234, through
+# firmware/seplos_bootloader.bin when you have it (your own board's; not in
+# the repository), else the application directly (SEPLOS_BOOT=stub: the boot
+# stand-in). Relative to this directory's parent.
+runner = "emulator/run.sh"
+
+[run]
+runner = "probe-rs run --chip STM32F105VC"
+
+[env]
+# Info, and the Modbus port counts and samples at debug (the HA view
+# shows debug lines apart). Don't set DEFMT_LOG in the shell for flash
+# builds: it overrides this.
+DEFMT_LOG = "info,openseplos::comms::modbus=debug"
+EMBASSY_EXECUTOR_TASK_ARENA_SIZE = "32768"
+# The patched Unicorn for the emulator runner (emulator/engine/build.sh:
+# Release, ARM only, the exact instruction clock, interrupts as levels). The
+# Python binding finds it only through this variable.
+LIBUNICORN_PATH = { value = "emulator/engine/build/lib", relative = true }
+
+[alias]
+test-host = "test --lib"
+soc-replay = "run --release --example soc_replay --"
+balance-replay = "run --release --example balance_replay --"
+learn-replay = "run --release --example learn_replay --"
+ccl-replay = "run --release --example ccl_replay --"
+regs-equiv = "run --release --example regs_equiv --"
+bank-sim = "run --release --example bank_sim --"
+# The firmware's builds add LLVM's inline threshold 40 (opt-level "s" alone
+# inlines more): 5.6 KB less flash, the same instruction count in the
+# emulator (single pack, 40 s). Here and not in [target] rustflags, so the
+# bootloader's builds (bootloader/) stay as they are.
+build-fw = "build --features hal --target thumbv7m-none-eabi --config target.thumbv7m-none-eabi.rustflags=['-C','llvm-args=-inline-threshold=40']"
+run-fw = "run --features hal --target thumbv7m-none-eabi --config target.thumbv7m-none-eabi.rustflags=['-C','llvm-args=-inline-threshold=40']"
+check-fw = "check --features hal --target thumbv7m-none-eabi"
+

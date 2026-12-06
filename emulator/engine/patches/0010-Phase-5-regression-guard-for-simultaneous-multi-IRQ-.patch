@@ -1,0 +1,156 @@
+From 1f4d01e467dc9a00ae4d3186de0b8b871cb7c1c1 Mon Sep 17 00:00:00 2001
+From: OpenSeplos <openseplos@users.noreply.github.com>
+Date: Fri, 10 Apr 2026 00:55:11 +0200
+Subject: [PATCH 10/45] Phase 5: regression guard for simultaneous multi-IRQ
+ pending
+
+test_arm_nvic_multi_irq_storm is the regression guard for the original
+bug that motivated the NVIC port: pends TIM4/UART4/DMA2_CH3 within the
+same translation block with distinct priorities and asserts all three
+ISRs run exactly once in priority order.  Before the port the fork's
+single-slot uc->pending_v7m_exception silently dropped the first two
+pend calls.  Uses the STM32F103 Seplos IRQ numbers from the plan.
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ tests/unit/test_arm.c | 120 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 120 insertions(+)
+
+diff --git a/tests/unit/test_arm.c b/tests/unit/test_arm.c
+index cab7e066..826f5430 100644
+--- a/tests/unit/test_arm.c
++++ b/tests/unit/test_arm.c
+@@ -2204,6 +2204,124 @@ static void test_arm_nvic_uc_hook_intr(void)
+     OK(uc_close(uc));
+ }
+ 
++/* Regression test for the original pending-drop bug that motivated
++ * the NVIC port: three simultaneous IRQs pended within the same
++ * translation block all fire exactly once, in priority order, without
++ * any being dropped.  Before the port the fork had a single-slot
++ * `uc->pending_v7m_exception` field and the second/third set_pending
++ * calls silently overwrote the first.
++ *
++ * IRQ numbers mirror the STM32F103 Seplos workload from the plan:
++ *   TIM4     → IRQ 30 → exc 46
++ *   UART4    → IRQ 52 → exc 68
++ *   DMA2_CH3 → IRQ 58 → exc 74
++ *
++ * Priorities: give each a distinct non-zero priority so the order is
++ * unambiguous (TIM4 < UART4 < DMA2_CH3 numerically = TIM4 highest).
++ * ISRs record their run order into a shared counter held in R4, each
++ * shifting the counter by 4 bits so the final word encodes the full
++ * sequence (MSB = last to run, LSB nibble = first to run).
++ */
++static void test_arm_nvic_multi_irq_storm(void)
++{
++    uc_engine *uc = nvic_entry_open();
++
++    /* Vectors: TIM4 exc 46 → 0x100, UART4 exc 68 → 0x120,
++     * DMA2_CH3 exc 74 → 0x140. */
++    uint32_t tim4_vec = 0x00000101;
++    uint32_t uart4_vec = 0x00000121;
++    uint32_t dma2_vec = 0x00000141;
++    OK(uc_mem_write(uc, 46 * 4, &tim4_vec, 4));
++    OK(uc_mem_write(uc, 68 * 4, &uart4_vec, 4));
++    OK(uc_mem_write(uc, 74 * 4, &dma2_vec, 4));
++
++    /* Each ISR: R4 = (R4 << 4) | nibble; BX LR
++     * TIM4 writes nibble 1, UART4 writes 2, DMA2_CH3 writes 3. */
++    uint8_t tim4_code[] = {
++        0x24, 0x01,  /* LSLS R4, R4, #4 */
++        0x01, 0x34,  /* ADDS R4, #1 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x100, tim4_code, sizeof(tim4_code)));
++
++    uint8_t uart4_code[] = {
++        0x24, 0x01,  /* LSLS R4, R4, #4 */
++        0x02, 0x34,  /* ADDS R4, #2 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x120, uart4_code, sizeof(uart4_code)));
++
++    uint8_t dma2_code[] = {
++        0x24, 0x01,  /* LSLS R4, R4, #4 */
++        0x03, 0x34,  /* ADDS R4, #3 */
++        0x70, 0x47,  /* BX LR */
++    };
++    OK(uc_mem_write(uc, 0x140, dma2_code, sizeof(dma2_code)));
++
++    /* Main: a handful of NOPs then spin — long enough for all three
++     * ISRs to tail-chain through. */
++    uint8_t main_code[] = {
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF, 0x00, 0xBF,
++        0xFE, 0xE7,  /* B . */
++    };
++    OK(uc_mem_write(uc, 0x08000000, main_code, sizeof(main_code)));
++
++    /* Enable the three IRQs via ISER so the NVIC will take them.
++     *   IRQ30 (TIM4)     → ISER0 bit 30
++     *   IRQ52 (UART4)    → ISER1 bit 20
++     *   IRQ58 (DMA2_CH3) → ISER1 bit 26
++     */
++    uint32_t iser0 = 1u << 30;
++    uint32_t iser1 = (1u << 20) | (1u << 26);
++    OK(uc_mem_write(uc, 0xE000E100, &iser0, 4));
++    OK(uc_mem_write(uc, 0xE000E104, &iser1, 4));
++
++    /* Set priorities via NVIC IPR (each priority byte at
++     * 0xE000E400 + irq).  Lower number = higher priority; only the
++     * top 4 bits are implemented on Cortex-M3.
++     *   TIM4 IRQ30 = 0x20, UART4 IRQ52 = 0x40, DMA2_CH3 IRQ58 = 0x60.
++     */
++    uint8_t prio_tim4 = 0x20;
++    uint8_t prio_uart4 = 0x40;
++    uint8_t prio_dma2 = 0x60;
++    OK(uc_mem_write(uc, 0xE000E400 + 30, &prio_tim4, 1));
++    OK(uc_mem_write(uc, 0xE000E400 + 52, &prio_uart4, 1));
++    OK(uc_mem_write(uc, 0xE000E400 + 58, &prio_dma2, 1));
++
++    int r4 = 0;
++    OK(uc_reg_write(uc, UC_ARM_REG_R4, &r4));
++
++    /* Pend all three within the same batch, out of priority order.
++     * The pre-port single-slot implementation would have dropped the
++     * first two calls. */
++    nvic_entry_pend(uc, 74);  /* lowest-prio first */
++    nvic_entry_pend(uc, 68);
++    nvic_entry_pend(uc, 46);  /* highest-prio last */
++
++    int sp_before = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_before));
++
++    OK(uc_emu_start(uc, 0x08000001, 0, 0, 200));
++
++    /* All three ISRs must have run in priority order: TIM4 (1) first,
++     * UART4 (2) second, DMA2_CH3 (3) third.  Final R4 = 0x123. */
++    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
++    TEST_CHECK(r4 == 0x123);
++
++    /* SP must return to thread-mode base — no leaked frames. */
++    int sp_after = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_SP, &sp_after));
++    TEST_CHECK(sp_after == sp_before);
++
++    /* Back in thread mode. */
++    int xpsr_val = 0;
++    OK(uc_reg_read(uc, UC_ARM_REG_XPSR, &xpsr_val));
++    TEST_CHECK((xpsr_val & 0x1FF) == 0);
++
++    OK(uc_close(uc));
++}
++
+ /* ================================================================
+  * Phase 4 — System Control Space MMIO tests.
+  *
+@@ -2669,6 +2787,8 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
+               test_arm_nvic_preemption},
+              {"test_arm_nvic_uc_hook_intr",
+               test_arm_nvic_uc_hook_intr},
++             {"test_arm_nvic_multi_irq_storm",
++              test_arm_nvic_multi_irq_storm},
+              {"test_arm_nvic_mmio_iser",
+               test_arm_nvic_mmio_iser},
+              {"test_arm_nvic_mmio_icer",
