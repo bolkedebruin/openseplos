@@ -93,7 +93,7 @@ automation:
         data:
           title: "BMS firmware restarted"
           message: >-
-            Start {{ states('sensor.seplos_bms_fw_starts') }}, build {{ states('sensor.seplos_bms_fw_build') }},
+            Start {{ states('sensor.seplos_bms_fw_starts') }}, version {{ states('sensor.seplos_bms_fw_version') }}, build {{ states('sensor.seplos_bms_fw_build') }},
             reset cause: {{ states('sensor.seplos_bms_fw_reset_cause') }}.
             {%- if is_state('binary_sensor.seplos_bms_fw_crash_in_last_run', 'on') %}
             The previous run crashed: {{ states('sensor.seplos_bms_fw_crash_text') }}.{% endif %}

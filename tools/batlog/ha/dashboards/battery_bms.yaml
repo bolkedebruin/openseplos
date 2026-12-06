@@ -693,6 +693,8 @@ views:
       icon: mdi:chip
     - type: entities
       entities:
+      - entity: sensor.seplos_bms_fw_version
+        name: Version
       - entity: sensor.seplos_bms_fw_build
         name: Build
       - entity: sensor.seplos_bms_fw_starts

@@ -81,7 +81,26 @@ REASONS = {0: "none yet", 1: "balanced", 2: "absorption time", 3: "cell stop", 4
            5: "top-cell tail", 0xFFFF: "-"}
 
 
+def firmware_version(link):
+    """'OpenSeplos 2.0.0 (build a2ccc70)': the version (0xA00C x 4, since
+    2.0.0; older builds read 0) and the build id of the log header (0x8008)."""
+    try:
+        major, minor, patch, flags = read(link, BASE + 0xC, 4)
+    except PermissionError:
+        return None
+    try:
+        build = struct.pack(">4H", *read(link, 0x8008, 4)).decode("ascii", "replace").strip("\0 ")
+    except (PermissionError, TimeoutError):
+        build = "?"
+    if (major, minor, patch) == (0, 0, 0):
+        return f"OpenSeplos before 2.0.0 (build {build})"
+    return f"OpenSeplos {major}.{minor}.{patch}{'-pre' if flags & 1 else ''} (build {build})"
+
+
 def show(link):
+    fw = firmware_version(link)
+    if fw:
+        print(f"firmware: {fw}")
     phase = reason = manual = None
     for n in (6, 4, 3):  # older builds have fewer registers
         try:

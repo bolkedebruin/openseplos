@@ -49,7 +49,10 @@ writes).
         DEFMT_LOG), the bootloader (build), and writes DIR (default
         target/openseplos-installer/): both .ehex images, slot_a.bin,
         slot_b.bin, stage0.bin, the driver and blupdate.py, the ELFs (elf/,
-        for the log), manifest.json, README.md and SHA256SUMS. No Seplos
+        for the log), manifest.json, README.md and SHA256SUMS. The images
+        are named openseplos[-installer]-<version>-<build>; the version
+        (Cargo.toml) and the bootloader's are in manifest.json and at the
+        top of README.md. No Seplos
         bytes: the installer identifies the Seplos bootloader by CRC and
         patches it on the pack.
 """
@@ -508,6 +511,18 @@ def git_build_id():
     return (rev or "nogit") + ("+" if dirty else "")
 
 
+def fw_version():
+    """The `openseplos` package version in Cargo.toml (the firmware's
+    FW_VERSION_STR): the one source of the version."""
+    import re
+    text = open(os.path.join(ROOT, "Cargo.toml")).read()
+    pkg = text[text.index("[package]"):]
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pkg, re.M)
+    if not m:
+        raise SystemExit("Cargo.toml: no [package] version")
+    return m.group(1)
+
+
 def build_fw(features=()):
     env = {k: v for k, v in os.environ.items() if k != "DEFMT_LOG"}
     cmd = ["cargo", "build-fw", "--release"] + (["--features", ",".join(features)] if features else [])
@@ -528,6 +543,8 @@ def pack(args):
     build_id = git_build_id()
     if build_id.endswith("+"):
         print("WARNING: the tree has changes: the images are not a commit's (build id with '+')")
+    version = fw_version()
+    tag = f"{version}-{build_id}"
     elfs = {}
     for name, feats, opt in (("normal", (), "--normal-elf"), ("installer", ("stage0-install",), "--installer-elf")):
         if opt in args:
@@ -536,13 +553,13 @@ def pack(args):
             raise SystemExit(f"--no-build needs {opt}")
         else:
             src = build_fw(feats)
-        dst = os.path.join(out, "elf", f"openseplos{'-installer' if name == 'installer' else ''}-{build_id}.elf")
+        dst = os.path.join(out, "elf", f"openseplos{'-installer' if name == 'installer' else ''}-{tag}.elf")
         shutil.copyfile(src, dst)
         elfs[name] = dst
     mk = os.path.join(ROOT, "tools", "mkimage.py")
     images = {}
     for name, extra in (("normal", []), ("installer", ["--installer"])):
-        img = os.path.join(out, f"openseplos{'-installer' if name == 'installer' else ''}-{build_id}.ehex")
+        img = os.path.join(out, f"openseplos{'-installer' if name == 'installer' else ''}-{tag}.ehex")
         r = subprocess.run([sys.executable, mk, elfs[name], img] + extra, capture_output=True, text=True)
         if r.returncode:
             sys.stderr.write(r.stdout + r.stderr)
@@ -557,13 +574,17 @@ def pack(args):
         shutil.copyfile(os.path.join(bl, f), os.path.join(out, "elf", f))
     for f in ("install_openseplos.py", "blupdate.py"):
         shutil.copyfile(os.path.join(ROOT, "tools", f), os.path.join(out, f))
-    shutil.copyfile(os.path.join(HERE, "pack_readme.md"), os.path.join(out, "README.md"))
     s0 = open(os.path.join(out, "stage0.bin"), "rb").read()
     ver = lambda f: struct.unpack_from("<I", open(os.path.join(out, f), "rb").read(), 0x40 + 16)[0]
-    manifest = {"build": build_id, "normal": os.path.basename(images["normal"]),
+    bl_version = f"{ver('slot_a.bin') >> 16}.{ver('slot_a.bin') >> 8 & 0xFF}.{ver('slot_a.bin') & 0xFF}"
+    readme = open(os.path.join(HERE, "pack_readme.md")).read()
+    title, rest = readme.split("\n", 1)
+    open(os.path.join(out, "README.md"), "w").write(
+        f"{title}\n\nOpenSeplos {version} (build {build_id}), OpenSeplos bootloader {bl_version}.\n{rest}")
+    manifest = {"version": version, "build": build_id, "normal": os.path.basename(images["normal"]),
                 "installer": os.path.basename(images["installer"]),
                 "stage0": {"len": len(s0), "crc32": f"{crc32(s0):08X}"},
-                "bootloader_version": f"{ver('slot_a.bin') >> 16}.{ver('slot_a.bin') >> 8 & 0xFF}.{ver('slot_a.bin') & 0xFF}",
+                "bootloader_version": bl_version,
                 "made": __import__("time").strftime("%Y-%m-%d")}
     json.dump(manifest, open(os.path.join(out, "manifest.json"), "w"), indent=1)
     sums = []
@@ -574,7 +595,7 @@ def pack(args):
     open(os.path.join(out, "SHA256SUMS"), "w").write("\n".join(sorted(sums, key=lambda l: l[66:])) + "\n")
     for p in sorted(os.listdir(out)):
         print(f"  {p}")
-    print(f"{out}: the installer pack, build {build_id}, bootloader {manifest['bootloader_version']}")
+    print(f"{out}: the installer pack, OpenSeplos {version} (build {build_id}), bootloader {bl_version}")
 
 
 def main():

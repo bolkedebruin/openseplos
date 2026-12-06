@@ -11,7 +11,7 @@ Two sources, one JSON-lines file per UTC day (previous days gzipped):
   modbus  Optional: the Seplos BMS over its RS485 PC port (USB adapter),
           read-only FC04 0x1000/0x1100 and FC01 0x1200 every POLL_S, plus
           0x1300/0x1400/0x1700 at start and hourly, and OpenSeplos's own
-          FC04 0xA000 (settings, status) / 0xA100 (balancing learned per pack)
+          FC04 0xA000 (settings, status), 0xA00C (version) / 0xA100 (balancing learned per pack)
           every OS_S and 0xA060 (the charge current limit) every CCL_S (C
           answers those with exception 2; a build without 0xA060 is then
           asked every OS_S). Raw frames are stored
@@ -243,7 +243,9 @@ SLOW = [(4, 0x1700, 51), (4, 0x1300, 106), (1, 0x1400, 80)]
 # (exception 02) costs only that read.
 # 0xA040 (what the SOC estimator learned: the standby drain, capacity
 # estimates; since 2026-12-02) on its own as well.
-OPENSEPLOS = [(4, 0xA000, 6), (4, 0xA100, 0x50), (4, 0xA150, 0x10), (4, 0xA040, 0x10)]
+# 0xA00C (the firmware version, since 2.0.0; older builds read 0) on its own
+# too, so the settings read stays as it was for every build.
+OPENSEPLOS = [(4, 0xA000, 6), (4, 0xA00C, 4), (4, 0xA100, 0x50), (4, 0xA150, 0x10), (4, 0xA040, 0x10)]
 # The charge current limit and its limiters (0xA060, since 2026-12-06), every
 # CCL_S for the 48 h graphs; a build without it (exception 02) only every
 # OS_S, so it costs one short reply a minute.

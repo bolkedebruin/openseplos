@@ -12,7 +12,8 @@ decode).
     bank (its bank address 1-16; `osettings.py --scan` lists them)
 
 The ELF must be the one of the running build: the header's build id
-(git commit, '+' = changed tree) is printed for that. Reading never removes
+(git commit, '+' = changed tree) is printed for that, after the version
+(FC04 0xA00C, since 2.0.0): "OpenSeplos 2.0.0 (build a2ccc70)". Reading never removes
 anything; batlog can keep polling, but stop it for a serial port it holds.
 """
 import os
@@ -44,9 +45,26 @@ def header(b):
     return h
 
 
+def version(b):
+    """FC04 0xA00C x 4 (REGISTERS.md): "2.0.0", "2.1.0-pre", or None (a build
+    before 2.0.0 reads 0; a link error is not fatal here)."""
+    try:
+        major, minor, patch, flags = struct.unpack(">4H", b.read(0x200C, 4))
+    except (TimeoutError, PermissionError):
+        return None
+    if (major, minor, patch) == (0, 0, 0):
+        return None
+    return f"{major}.{minor}.{patch}" + ("-pre" if flags & 1 else "")
+
+
+def firmware_text(ver, build):
+    """'OpenSeplos 2.0.0 (build a2ccc70)', or 'build a2ccc70' without a version."""
+    return f"OpenSeplos {ver} (build {build})" if ver else f"build {build}"
+
+
 def show(h):
     causes = [n for bit, n in CSR if h["csr"] & (1 << bit)] or ["?"]
-    print(f"build {h['build']}, start #{h['boots']}, reset cause {', '.join(causes)} (RCC_CSR 0x{h['csr']:08X}), "
+    print(f"{firmware_text(h.get('version'), h['build'])}, start #{h['boots']}, reset cause {', '.join(causes)} (RCC_CSR 0x{h['csr']:08X}), "
           f"log {h['head']} bytes written, ring {h['size']}", file=sys.stderr)
     c = h["crash"]
     kind = KINDS.get(c["kind"], f"kind {c['kind']}")
@@ -96,6 +114,7 @@ def main():
         sys.exit("no log header: not the Rust firmware (C answers exception 2), or not answering")
     if h["format"] != 1:
         sys.exit(f"unknown log format {h['format']}")
+    h["version"] = version(b)
     show(h)
     elf = a[a.index("--elf") + 1] if "--elf" in a else None
     raw = open(a[a.index("--raw") + 1], "wb") if "--raw" in a else None
@@ -130,6 +149,7 @@ def main():
         new = h2["head"]
         if h2["boots"] != h["boots"]:
             print(f"--- BMS restarted (start #{h2['boots']}) ---", file=sys.stderr)
+            h2["version"] = version(b)
             show(h2)
             h = h2
         if new - pos > size:

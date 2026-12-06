@@ -422,6 +422,9 @@ def detect(link):
     s["handover"], s["unconfirmed"] = struct.unpack(">HH", w) if w else (0, 0)
     hdr = read_input(link, 0x8000, 12)
     s["build"] = hdr[16:24].decode("ascii", "replace").strip() if hdr else "?"
+    v = read_input(link, 0xA00C, 4)  # the version, since 2.0.0 (older builds: 0)
+    v = struct.unpack(">4H", v) if v else (0, 0, 0, 0)
+    s["version"] = f"{v[0]}.{v[1]}.{v[2]}{'-pre' if v[3] & 1 else ''}" if any(v[:3]) else None
     if st["stage0"]:
         w = struct.unpack(">9H", read_input(link, 0xB030, 9))
         s["install"] = {"state": w[0], "error": w[1], "steps": w[6], "programs": w[7], "variant": w[8]}
@@ -438,7 +441,8 @@ def report(s):
         say(f"  identity (0x1700): {ident[:60]}")
     if "status" in s:
         st = s["status"]
-        say(f"  build {s['build']}; {handover_text(s['handover'])}")
+        ver = f"OpenSeplos {s['version']} (build {s['build']})" if s.get("version") else f"build {s['build']}"
+        say(f"  {ver}; {handover_text(s['handover'])}")
         for k in (0, 1):
             say(f"  slot {'AB'[k]}: {B.slot_text(st['slots'][k])}")
         if st["live"]:

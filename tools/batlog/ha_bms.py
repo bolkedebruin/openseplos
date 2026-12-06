@@ -355,6 +355,11 @@ class BmsHa:
 
     # ---- decoding -------------------------------------------------------
     def on_reply(self, fc, reg, n, r):
+        if fc == 4 and reg == 0xA00C and len(r) >= 5 and r[1] == 0x84:
+            # Not OpenSeplos (C: exception 02): no version.
+            if crc16(r[:-2]) == r[-2:]:
+                self.set_fw_version(None)
+            return
         if fc == 4 and reg == 0xA060 and len(r) >= 5 and r[1] == 0x84:
             # A build without the block (exception 02): unknown in HA. Only
             # a reply that passes its CRC (a corrupt frame wiped them).
@@ -437,6 +442,12 @@ class BmsHa:
                 s.update(full_charge_request_by_hand=bool(w[3]))
             if n >= 6:
                 s.update(dvcc_phase=DVCC_PHASES.get(w[4]), dvcc_float_reason=FLOAT_REASONS.get(w[5]))
+        elif fc == 4 and reg == 0xA00C and n == 4 and len(d) == 8:
+            # The firmware version (REGISTERS.md, since 2.0.0; older builds
+            # read 0): major, minor, patch, flags (bit 0 pre-release).
+            major, minor, patch, flags = struct.unpack(">4H", d)
+            self.set_fw_version(f"{major}.{minor}.{patch}{'-pre' if flags & 1 else ''}"
+                                if (major, minor, patch) != (0, 0, 0) else None)
         elif fc == 4 and reg == 0xA100 and n == 0x50 and len(d) == 160:
             s.update(learned(struct.unpack(">80H", d)))
         elif fc == 4 and reg == 0xA060 and n == 0x48 and len(d) == 0x90:
@@ -448,6 +459,12 @@ class BmsHa:
             s["learn_r_abs_now"] = r_abs_now(s)
         elif fc == 4 and reg == 0x1700 and len(d) >= 100:
             self.serial = d[40:72].split(b"\0")[0].decode("ascii", "replace").strip() or None
+
+    def set_fw_version(self, v):
+        if v != self.s.get("fw_version"):
+            self.s["fw_version"] = v
+            self.discovery()  # sw_version
+            self.last_pub = 0.0
 
     def on_gx(self, key, v):
         m = {"battery/512/Info/MaxChargeVoltage": "gx_cvl", "battery/512/Info/MaxChargeCurrent": "gx_ccl",
@@ -465,11 +482,13 @@ class BmsHa:
             # null serial_number.
             dev["serial_number"] = self.serial
         if self.fw.header:
-            # OpenSeplos: the version as the GX shows it (0x35F,
-            # e.g. 512 = 2.0), the build from the log header.
+            # OpenSeplos: the version (FC04 0xA00C, "2.0.0"; before 2.0.0
+            # the GX's 0x35F, e.g. 512 = 2.0), the build from the log
+            # header: "OpenSeplos 2.0.0 (build a2ccc70)".
             v = self.gx.get("gx_fw_version")
-            ver = f" {int(v) >> 8}.{int(v) & 0xFF}" if isinstance(v, (int, float)) and v else ""
-            dev["sw_version"] = f"OpenSeplos{ver} ({self.fw.header['build']})"
+            ver = (f" {self.s['fw_version']}" if self.s.get("fw_version") else
+                   f" {int(v) >> 8}.{int(v) & 0xFF}" if isinstance(v, (int, float)) and v else "")
+            dev["sw_version"] = f"OpenSeplos{ver} (build {self.fw.header['build']})"
         else:
             dev["sw_version"] = "Seplos C firmware"
         st = f"{BASE}/state"
@@ -664,6 +683,8 @@ class BmsHa:
         pub("sensor", "ccl_rejected_total", "Resistance windows dropped", icon="mdi:counter",
             entity_category="diagnostic", vt=O("ccl_rejected_total"), json_attributes_topic=st,
             json_attributes_template="{{ (value_json.ccl_rejected | default({})) | tojson }}")
+        pub("sensor", "fw_version", "Firmware version", icon="mdi:chip", entity_category="diagnostic",
+            vt=O("fw_version"))
         pub("sensor", "fw_build", "Firmware build", icon="mdi:chip", entity_category="diagnostic")
         pub("sensor", "fw_starts", "Firmware starts", icon="mdi:restart", entity_category="diagnostic",
             state_class="total_increasing")
