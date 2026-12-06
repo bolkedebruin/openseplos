@@ -1,0 +1,143 @@
+# A release: on a pushed tag vX.Y.Z (or vX.Y.Z-rc.N, a pre-release), the
+# images and the installer pack built from the tag, with versioned names,
+# SHA256SUMS, release notes and build provenance, as a GitHub release.
+# The tag must equal the `openseplos` package version in Cargo.toml (the
+# firmware reports that version). By hand (workflow_dispatch) it is a dry
+# run by default: everything is built and uploaded to the run as an
+# artifact, and no release is made. How to cut one: README.md, "Releases".
+#
+# The images are built from a fresh, unpatched cargo registry (no cache:
+# patches/apply.sh, the emulator-only embassy-stm32 workaround, must never
+# reach a release; tools/release_assets.sh checks it too).
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: build and upload the assets to this run, no release (a release needs a vX.Y.Z tag as the ref)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build the release assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # build provenance
+      attestations: write
+    outputs:
+      version: ${{ steps.assets.outputs.version }}
+      prerelease: ${{ steps.assets.outputs.prerelease }}
+      tag: ${{ steps.ref.outputs.tag }}
+      dry_run: ${{ steps.ref.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the previous tag, for the release notes
+      - name: The ref
+        id: ref
+        env:
+          DRY_RUN_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            dry_run=false
+          else
+            dry_run="$DRY_RUN_INPUT"
+          fi
+          tag=""
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ "$dry_run" != true ]; then
+            echo "::error::a release is made from a tag (vX.Y.Z): run this workflow on the tag, or as a dry run"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "ref $GITHUB_REF, tag '${tag}', dry run $dry_run"
+      - name: Install arm-none-eabi binutils
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends binutils-arm-none-eabi zip
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - name: The tag is the Cargo.toml version
+        if: steps.ref.outputs.tag != ''
+        env:
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "openseplos") | .version')"
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match the openseplos version in Cargo.toml ($version): bump Cargo.toml to ${TAG#v} and tag that commit"
+            exit 1
+          fi
+          echo "tag $TAG = Cargo.toml $version"
+      - name: Host tests
+        run: cargo test-host && cargo test -p bootimage
+      - name: Build (tools/release_assets.sh)
+        id: assets
+        env:
+          RELEASE_TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          tools/release_assets.sh target/release-assets
+          {
+            echo "version=$(cat target/release-assets/version)"
+            echo "prerelease=$(cat target/release-assets/prerelease)"
+          } >> "$GITHUB_OUTPUT"
+          cat target/release-assets/notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Build provenance
+        if: steps.ref.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/release-assets/assets/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openseplos-release-${{ steps.assets.outputs.version }}
+          path: |
+            target/release-assets/assets/
+            target/release-assets/notes.md
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: build
+    if: needs.build.outputs.dry_run == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openseplos-release-${{ needs.build.outputs.version }}
+          path: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); else flags+=(--latest); fi
+          gh release create "$TAG" release/assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "OpenSeplos $VERSION" \
+            --notes-file release/notes.md \
+            "${flags[@]}"
