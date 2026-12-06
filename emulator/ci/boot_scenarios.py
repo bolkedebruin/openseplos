@@ -156,17 +156,27 @@ def stop(p):
 def sc_download(r):
     f = r.flash("download")
     port = free_port()
-    with open(r.path("download.updater.log"), "w") as ulog:
-        up = subprocess.Popen([sys.executable, os.path.join(EMU, "bridge", "fake_updater.py"), r.ehex,
-                               "--port", str(port), "--enter-bootloader", "--verify"],
-                              stdout=ulog, stderr=subprocess.STDOUT, env=r.env)
-        time.sleep(1)
-        emu = bridged(r, "download", f, port, 600000)
-        try:
+    emu = bridged(r, "download", f, port, 600000)
+    up = None
+    try:
+        # Slot A is freshly installed (tried, not confirmed): a reset before
+        # the application confirms it (60 s healthy) fails its trial by
+        # design (bootloader/DESIGN.md, "The trial"), and stage 0 falls back
+        # to the Seplos download mode, which the stand-in does not model. A
+        # real pack's slot is confirmed; wait for that state, as sc_slot does.
+        t_end = time.time() + r.a.timeout
+        while "bootloader slot 0 confirmed" not in open(r.path("download.log")).read():
+            expect(time.time() < t_end and emu.poll() is None, "slot A never confirmed its start")
+            time.sleep(1)
+        with open(r.path("download.updater.log"), "w") as ulog:
+            up = subprocess.Popen([sys.executable, os.path.join(EMU, "bridge", "fake_updater.py"), r.ehex,
+                                   "--port", str(port), "--enter-bootloader", "--verify"],
+                                  stdout=ulog, stderr=subprocess.STDOUT, env=r.env)
             rc = up.wait(r.a.timeout)
-        finally:
+    finally:
+        if up:
             up.kill()
-            stop(emu)
+        stop(emu)
     ulog = open(r.path("download.updater.log")).read()
     log = open(r.path("download.log")).read()
     expect(rc == 0, f"fake_updater exit {rc}: {ulog[-400:]}")
