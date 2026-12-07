@@ -563,7 +563,7 @@ pub async fn bms_processing_task(
 mod tests {
     use super::*;
     use crate::config::defaults::C_FACTORY_PRIMARY;
-    use crate::config::status_bits::{current, direction, failure, mosfet, state, voltage};
+    use crate::config::status_bits::{current, direction, failure, mosfet, state, temperature, voltage};
     use crate::config::write::config_from_bytes;
     use crate::outputs::mosfet_drive::{ACROSS_FET_RAW, SHARED};
 
@@ -652,6 +652,85 @@ mod tests {
         assert_eq!(rt.mosfet_flags & forced, 0);
         assert!(p.mosfet_pins().charge && p.mosfet_pins().discharge);
         assert_eq!(rt.current_flags & current::SHORT_CIRCUIT, 0);
+    }
+
+    /// pack_sim F2 (IMPROVEMENTS.md 48): a charge that the current sense
+    /// reads as a 4 A discharge. The state is discharging; a cell over the
+    /// OV protection still opens the charge MOSFET, and the discharge
+    /// direction does not release the protection while the cell is above
+    /// it; below, it does.
+    #[test]
+    fn a_current_offset_toward_discharge_keeps_the_over_voltage_protection() {
+        let _g = globals();
+        let (mut p, mut rt, cfg) = healthy();
+        run(&mut p, &mut rt, &cfg, -400, 40);
+        assert_eq!(rt.pack_state, state::DISCHARGING);
+        assert!(p.mosfet_pins().charge, "the charge MOSFET on while discharging (its body diode)");
+        rt.raw_cell_voltages[3] = { cfg.cell_ov_protection_mv } + 50;
+        run(&mut p, &mut rt, &cfg, -400, 100);
+        assert_eq!(rt.pack_state, state::DISCHARGING);
+        assert_ne!(rt.voltage_flags & voltage::CELL_OVER_VOLTAGE, 0);
+        assert_ne!(rt.mosfet_flags & mosfet::CHARGE_FORCED_OFF, 0);
+        assert!(!p.mosfet_pins().charge && !p.mosfet_pins().current_limiter);
+        assert!(p.mosfet_pins().discharge);
+        assert_eq!(crate::comms::can::limits::gate_limits(&rt, 800, 800, false).0, 0);
+        rt.raw_cell_voltages[3] = { cfg.cell_ov_protection_mv } - 50;
+        run(&mut p, &mut rt, &cfg, -400, 100);
+        assert_eq!(rt.voltage_flags & voltage::CELL_OVER_VOLTAGE, 0, "released below the threshold");
+        assert!(p.mosfet_pins().charge);
+    }
+
+    /// pack_sim F2: in the start-up window both sides are forced off, and a
+    /// discharging state no longer switches the charge MOSFET on.
+    #[test]
+    fn no_charge_mosfet_in_the_start_up_window() {
+        let _g = globals();
+        let (mut p, mut rt, cfg) = healthy();
+        run(&mut p, &mut rt, &cfg, -400, 40);
+        assert_eq!(rt.pack_state, state::DISCHARGING);
+        rt.mosfet_flags &= !mosfet::STARTUP_COMPLETE;
+        run(&mut p, &mut rt, &cfg, -400, 10);
+        assert_eq!(p.mosfet_pins(), crate::outputs::mosfet_drive::Pins::default());
+    }
+
+    /// pack_sim F3 (IMPROVEMENTS.md 49): a frozen cell reading while the
+    /// others move: the break-line failure, both MOSFETs open.
+    #[test]
+    fn a_frozen_cell_reading_opens_both_mosfets() {
+        let _g = globals();
+        let (mut p, mut rt, cfg) = healthy();
+        assert_ne!(cfg.failure_switches & crate::config::switches::failure::WIRE_BREAK, 0, "on in the factory config");
+        for mv in 3301..3330u16 {
+            rt.raw_cell_voltages = [mv; 16];
+            rt.raw_cell_voltages[4] = 3300;
+            run(&mut p, &mut rt, &cfg, 0, 1);
+        }
+        run(&mut p, &mut rt, &cfg, 0, 60);
+        assert_eq!(rt.failure_flags, failure::WIRE_BREAK);
+        assert_eq!(p.mosfet_pins(), crate::outputs::mosfet_drive::Pins::default());
+        assert_eq!(crate::comms::can::limits::gate_limits(&rt, 800, 800, false), (0, 0));
+        rt.raw_cell_voltages[4] = 3331;
+        run(&mut p, &mut rt, &cfg, 0, 10);
+        assert_eq!(rt.failure_flags, 0);
+        assert!(p.mosfet_pins().charge && p.mosfet_pins().discharge);
+    }
+
+    /// pack_sim F4 (IMPROVEMENTS.md 50): -5 °C with the factory config's
+    /// charge UT protection at -10 °C: charging blocked, discharging not.
+    #[test]
+    fn no_charging_below_0_c() {
+        let _g = globals();
+        let (mut p, mut rt, cfg) = healthy();
+        rt.raw_cell_temperatures = [2681; 8];
+        run(&mut p, &mut rt, &cfg, 0, 60);
+        assert_ne!(rt.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0);
+        assert!(!p.mosfet_pins().charge && p.mosfet_pins().discharge);
+        rt.raw_cell_temperatures = [2741; 8]; // +1 °C: held
+        run(&mut p, &mut rt, &cfg, 0, 60);
+        assert!(!p.mosfet_pins().charge);
+        rt.raw_cell_temperatures = [2761; 8]; // +3 °C: released
+        run(&mut p, &mut rt, &cfg, 0, 60);
+        assert!(p.mosfet_pins().charge);
     }
 
     /// Without a lost chip nothing of this runs (the C path).
