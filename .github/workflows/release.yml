@@ -46,7 +46,7 @@ jobs:
       tag: ${{ steps.ref.outputs.tag }}
       dry_run: ${{ steps.ref.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the previous tag, for the release notes
       - name: The ref
@@ -102,10 +102,10 @@ jobs:
           cat target/release-assets/notes.md >> "$GITHUB_STEP_SUMMARY"
       - name: Build provenance
         if: steps.ref.outputs.dry_run != 'true'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: target/release-assets/assets/*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: openseplos-release-${{ steps.assets.outputs.version }}
           path: |
@@ -122,7 +122,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: openseplos-release-${{ needs.build.outputs.version }}
           path: release
