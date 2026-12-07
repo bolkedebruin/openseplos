@@ -6,8 +6,9 @@ which answers exception 2). REGISTERS.md, "OpenSeplos settings and status".
     osettings.py --serial /dev/ttyUSB0 --request-days 15    # set (0 = never, at most 365)
     osettings.py --serial /dev/ttyUSB0 --request-now        # ask the inverter for a full charge now
     osettings.py --serial /dev/ttyUSB0 --request-stop       # stop a manual trigger
-    osettings.py --serial /dev/ttyUSB0 --learned            # + what the SOC learned (0xA040) and
-                                                            #   balancing learned per pack (0xA100)
+    osettings.py --serial /dev/ttyUSB0 --learned            # + what the SOC learned (0xA040), the state
+                                                            #   of health (0xA050) and balancing learned
+                                                            #   per pack (0xA100)
     osettings.py --serial /dev/ttyUSB0 --bank on|off        # bank mode (0xA006) on RS485, from the next start
     osettings.py --serial /dev/ttyUSB0 --bank can           # bank mode on CAN: a bank-can build only (a
                                                             #   build carries one link; the other's: no reply)
@@ -222,6 +223,31 @@ def show_soc_learned(link):
     print(f"  capacity estimates: {w[10]}{cap}; last anchor: {anchor}")
 
 
+SOH = 0xA050
+SOH_SOURCES = {0: "cycle model (fewer than 3 qualified capacity estimates)", 1: "measured capacity"}
+SOH_RESTORED = {0: "EEPROM read failed (nothing saved this run)", 1: "no record (nothing learned yet)",
+                2: "record restored", 3: "record for another rated capacity (not used)"}
+
+
+def show_soh(link):
+    try:
+        w = read(link, SOH, 0x10)
+    except PermissionError:  # a build before the measured SOH (exception 02)
+        print("state of health: C's model in this build (no 0xA050)")
+        return
+    s16 = lambda v: v - 0x10000 if v & 0x8000 else v
+    print(f"state of health (format {w[0]}): {w[1] / 10:.1f} %, from the {SOH_SOURCES.get(w[2], w[2])}; "
+          f"start: {SOH_RESTORED.get(w[15], w[15])}")
+    measured = f"{w[4] / 10:.1f} %" if w[4] else "not yet"
+    print(f"  cycle model {w[3] / 10:.1f} % at {w[12]} equivalent full cycles; measured {measured}")
+    median = f"{w[5] / 100:.2f} Ah" if w[5] else "none"
+    print(f"  measured capacity (median of {w[7]}): {median}; {w[6]} qualified estimates, "
+          f"{w[8]} not (temperature)")
+    if w[9]:
+        age = "age not known" if w[11] == 0xFFFF else f"{w[11]} days ago"
+        print(f"  last qualified estimate: {w[9] / 100:.2f} Ah, coldest {s16(w[10]) / 10:.1f} °C in its span, {age}")
+
+
 def show_learned(link):
     w = read(link, LEARNED, 0x50)
     n = w[1]
@@ -351,6 +377,7 @@ def main():
     show_uart4(link)
     if "--learned" in a:
         show_soc_learned(link)
+        show_soh(link)
         show_learned(link)
 
 

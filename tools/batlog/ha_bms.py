@@ -256,6 +256,24 @@ def soc_learned(w):
                 soc_capacity_estimates=w[10], soc_capacity_last_ah=round(w[11] / 100, 2) if w[11] else None)
 
 
+SOH_SOURCES = {0: "cycle model", 1: "measured"}
+
+
+def soh(w):
+    """FC04 0xA050 x 0x10 (soc::soh, REGISTERS.md "State of health"): where
+    the SOH comes from, the measured capacity (the median of the qualified
+    capacity estimates), the estimates."""
+    if w[0] != 1:
+        return {}
+    return dict(soh_source=SOH_SOURCES.get(w[2]), soh_cycle_model=w[3] / 10,
+                soh_measured=w[4] / 10 if w[4] else None,
+                soh_capacity_ah=round(w[5] / 100, 2) if w[5] else None,
+                soh_estimates=w[6], soh_estimates_median=w[7], soh_estimates_cold=w[8],
+                soh_last_ah=round(w[9] / 100, 2) if w[9] else None,
+                soh_last_temp=None if w[10] == 0x8000 else s16(w[10]) / 10,
+                soh_last_age_d=None if w[11] == 0xFFFF else w[11], equivalent_cycles=w[12])
+
+
 def learned(w):
     """FC04 0xA100 x 0x50 (outputs::balance_learn): the state keys."""
     if w[0] != 1:
@@ -454,6 +472,8 @@ class BmsHa:
             s.update(ccl(struct.unpack(">72H", d)))
         elif fc == 4 and reg == 0xA040 and n == 0x10 and len(d) == 32:
             s.update(soc_learned(struct.unpack(">16H", d)))
+        elif fc == 4 and reg == 0xA050 and n == 0x10 and len(d) == 32:
+            s.update(soh(struct.unpack(">16H", d)))
         elif fc == 4 and reg == 0xA150 and n == 0x10 and len(d) == 32:
             s.update(learned_bands(struct.unpack(">16H", d)))
             s["learn_r_abs_now"] = r_abs_now(s)
@@ -638,6 +658,29 @@ class BmsHa:
         pub("sensor", "soc_capacity_last_ah", "Capacity, last estimate", unit_of_measurement="Ah",
             state_class="measurement", icon="mdi:battery-high", suggested_display_precision=1,
             vt=O("soc_capacity_last_ah"))
+        # The state of health (FC04 0xA050): where the SOH comes from (the
+        # cycle model until three qualified capacity estimates), the
+        # measured capacity (their median), the estimates.
+        pub("sensor", "soh_source", "SOH source", icon="mdi:battery-heart-variant", vt=O("soh_source"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'cycle_model': value_json.soh_cycle_model | default(none), "
+                                     "'measured': value_json.soh_measured | default(none), "
+                                     "'equivalent_cycles': value_json.equivalent_cycles | default(none)} | tojson }}")
+        pub("sensor", "soh_capacity_ah", "Capacity, measured", unit_of_measurement="Ah",
+            state_class="measurement", icon="mdi:battery-check", suggested_display_precision=1,
+            vt=O("soh_capacity_ah"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'estimates_in_median': value_json.soh_estimates_median | default(none), "
+                                     "'last_ah': value_json.soh_last_ah | default(none), "
+                                     "'last_coldest_c': value_json.soh_last_temp | default(none), "
+                                     "'last_age_days': value_json.soh_last_age_d | default(none)} | tojson }}")
+        pub("sensor", "soh_estimates", "SOH capacity estimates", state_class="total_increasing",
+            icon="mdi:counter", vt=O("soh_estimates"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'not_qualified_temperature': value_json.soh_estimates_cold "
+                                     "| default(none)} | tojson }}")
+        pub("sensor", "equivalent_cycles", "Equivalent full cycles", state_class="total_increasing",
+            icon="mdi:battery-sync-outline", vt=O("equivalent_cycles"))
         # The charge current limit and its limiters (FC04 0xA060,
         # charge::ccl): None = no limit / not in force; unknown with a
         # build without the block.

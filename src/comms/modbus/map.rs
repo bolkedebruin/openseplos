@@ -210,6 +210,17 @@ pub mod openseplos {
     /// 0x8000 = none in the i16 words.
     pub const SOC_LEARNED: u16 = 0xA040;
     pub const SOC_LEARNED_END: u16 = 0xA050;
+    /// R: the state of health (`soc::soh::Report::word`), 0xA050..
+    /// [`SOH_END`]: version; the SOH reported (0.1 %, as 0x1006), its source
+    /// (0 the cycle model, 1 measured), the cycle model's SOH, the measured
+    /// SOH (0 not yet); the measured capacity (the median, Ah x 100, 0
+    /// none), qualified estimates, estimates in the median, estimates not
+    /// qualified (temperature); the last qualified estimate (Ah x 100), its
+    /// span's lowest temperature (0.1 °C, i16, 0x8000 none), days since it
+    /// (0xFFFF none); equivalent full cycles; 0, 0; what the start found (0
+    /// read failed, 1 no record, 2 restored, 3 another rated capacity).
+    pub const SOH: u16 = 0xA050;
+    pub const SOH_END: u16 = 0xA060;
     /// R: the charge current limit and its limiters (`charge::ccl::report`,
     /// layout in REGISTERS.md "Charge current limit"), 0xA060..[`CCL_END`];
     /// all 0 while DVCC does not run (and with `c-limits`).

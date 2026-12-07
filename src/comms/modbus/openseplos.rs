@@ -19,6 +19,7 @@
 //! | 0xA010..0xA029 | R | bank status (`comms::can::bank_link::STATUS`; layout at [`reg::BANK_STATUS`]) |
 //! | 0xA030..0xA03C | R/W | the bank's system block (`bank::sysconfig`); writes go to the master. Bank mode only |
 //! | 0xA040..0xA04F | R | what the SOC estimator learned: standby drain, the open interval, capacity estimates and anchor (`soc::learn`; layout at [`reg::SOC_LEARNED`]) |
+//! | 0xA050..0xA05F | R | the state of health: SOH, its source, the measured capacity, the qualified estimates (`soc::soh`; layout at [`reg::SOH`]) |
 //! | 0xA060..0xA0A7 | R | the charge current limit and its limiters, the resistance in use and its learning state (`charge::ccl::report`) |
 //! | 0xA100..0xA15F | R | balancing and resistance learned per pack (`outputs::balance_learn`; layout at [`reg::LEARNED`]) |
 
@@ -42,6 +43,14 @@ pub fn read(addr: u16, count: u16, data: &mut [u8]) -> Result<usize, u8> {
         let restored = crate::soc::learn::RESTORED.load(Ordering::Relaxed) as u16;
         for (k, a) in (addr..end as u16).enumerate() {
             data[2 * k..2 * k + 2].copy_from_slice(&soc_learned_word(&r, restored, a - reg::SOC_LEARNED).to_be_bytes());
+        }
+        return Ok(2 * count as usize);
+    }
+    if within(reg::SOH, reg::SOH_END) {
+        let r = crate::soc::soh::REPORT.get();
+        let restored = crate::soc::soh::RESTORED.load(Ordering::Relaxed);
+        for (k, a) in (addr..end as u16).enumerate() {
+            data[2 * k..2 * k + 2].copy_from_slice(&r.word(restored, a - reg::SOH).to_be_bytes());
         }
         return Ok(2 * count as usize);
     }
@@ -380,6 +389,30 @@ mod tests {
         assert_eq!((w(1), w(3), w(4), w(6), w(7), w(0xC), w(0xD)), (50, 0x8000, 0x8000, 0, 0, 0xFFFF, 0));
         assert_eq!(read(0xA04F, 2, &mut d), Err(ILLEGAL_DATA_ADDRESS));
         assert_eq!(read(0xA03C, 2, &mut d), Err(ILLEGAL_DATA_ADDRESS));
+        RESTORED.store(0, Ordering::Relaxed);
+    }
+
+    /// The SOH block (0xA050): the published report, within its block.
+    #[test]
+    fn read_the_soh_block() {
+        let _l = crate::shared::test_statics(); // soh::REPORT, RESTORED
+        use crate::soc::soh::{Report, Soh, REPORT, RESTORED};
+        let mut s = Soh::new(29_000);
+        for (k, mah) in [280_000, 282_000, 279_000].into_iter().enumerate() {
+            s.estimate(mah, 290_000, 180, 230, Some(1000 + k as u32));
+        }
+        REPORT.set(Report::new(&s, 5213, 29_000, Some(1000 + 86_400)));
+        RESTORED.store(2, Ordering::Relaxed);
+        let mut d = [0u8; 32];
+        assert_eq!(read(0xA050, 0x10, &mut d), Ok(32));
+        let w = |k: usize| u16::from_be_bytes([d[2 * k], d[2 * k + 1]]);
+        assert_eq!((0..16).map(w).collect::<Vec<_>>(), [
+            1, 965, 1, 988, 965, 27_985, 3, 3, 0, 27_898, 180, 0, 179, 0, 0, 2
+        ]);
+        assert_eq!(read(0xA05F, 2, &mut d), Err(ILLEGAL_DATA_ADDRESS));
+        assert_eq!(read(0xA04F, 2, &mut d), Err(ILLEGAL_DATA_ADDRESS));
+        assert_eq!(read(0xA05F, 1, &mut d), Ok(2));
+        REPORT.set(Report::DEFAULT);
         RESTORED.store(0, Ordering::Relaxed);
     }
 

@@ -55,7 +55,7 @@ commands) or 0xAA55 ("on"):
 
 | Registers | Content | Rust |
 |---|---|---|
-| 0x1000, 18 | pack: voltage, current, capacities, discharge counter, SOC, SOH, cycles, cell and temperature summary, current limits (runtime+0x00..0x23) | `registers.rs` |
+| 0x1000, 18 | pack: voltage, current, capacities, discharge counter, SOC, SOH, cycles, cell and temperature summary, current limits (runtime+0x00..0x23). The SOH (0x1006) is OpenSeplos's, from the measured capacity (0xA050 below; C: 100 % less 0.1 % per 10 cycles); the cycles (0x1007) are C's: 1.25 x discharged Ah / rated Ah | `registers.rs` |
 | 0x1100, 26 | 16 cell voltages, 8 cell temperatures, ambient, MOSFET (runtime+0x24..0x57) | `registers.rs` |
 | 0x1300, 0x6A | the config (cfg+0x00..0xD3); 0x1359/0x135A are the live full / remaining capacity (C 0x08012022) | `registers.rs`, `handler.rs` |
 | 0x1500, 4 | the clock (below) | `handler.rs` |
@@ -65,6 +65,7 @@ commands) or 0xAA55 ("on"):
 | 0x8000, 0x9000 | firmware log and crash record, OpenSeplos only (below) | `src/platform/debug_log.rs` |
 | 0xA000, 0x3D | OpenSeplos settings and status, bank mode (below) | `openseplos.rs` |
 | 0xA040, 0x10 | what the SOC estimator learned (below) | `openseplos.rs`, `src/soc/learn.rs` |
+| 0xA050, 0x10 | the state of health: its source, the measured capacity (below) | `openseplos.rs`, `src/soc/soh.rs` |
 | 0xA060, 0x48 | the charge current limit and its limiters (below) | `openseplos.rs`, `src/charge/ccl.rs` |
 | 0xA100, 0x60 | balancing learned per pack (below) | `openseplos.rs`, `src/outputs/balance_learn.rs` |
 | 0xB000, 0x1B | bootloader update channel: status (below) | `src/platform/bl_update/` |
@@ -461,6 +462,52 @@ reset (0x1518/0x1519) or a power-off (clean). A start restores the
 learned values from any valid record, and the interval and the anchor
 only from a clean one at most 1 h old by the RTC. Without a valid record
 (or with an older build's EEPROM): drain 50 mA, nothing learned.
+
+## State of health (FC04 0xA050, Rust only)
+
+Read only (`src/soc/soh.rs`, IMPROVEMENTS.md 11). The SOH OpenSeplos
+reports (0x1006, CAN 0x355, the display, BLE, the bank) is the measured
+capacity over the rated capacity (cfg+0xB0): the median of the last 7
+qualified capacity estimates (the capacity learning's raw estimates, 0xA04B,
+taken with the mean cell temperature within 15-45 °C over the whole span
+between their two anchors), moving at most 2 % down or 1 % up per 30 days
+by the RTC, within 50-100 %. Until 3 qualified estimates exist, a cycle
+model: 100 % less 20 % per 3000 equivalent full cycles (discharged Ah /
+rated Ah, from C's discharge counter 0x1004). Readers: `tools/osettings.py
+--learned`, batlog (`ha_bms.py`: "SOH source", "Capacity, measured", "SOH
+capacity estimates", "Equivalent full cycles"). A read stays within
+0xA050..0xA05F. Older builds answer exception 02 (and report C's SOH).
+
+| Register | Content |
+|---|---|
+| 0xA050 | format (1) |
+| 0xA051 | the SOH reported, 0.1 % (as 0x1006) |
+| 0xA052 | its source: 0 the cycle model (fewer than 3 qualified estimates), 1 the measured capacity |
+| 0xA053 | the cycle model's SOH, 0.1 % |
+| 0xA054 | the measured SOH, 0.1 % (rate limited); 0 not yet |
+| 0xA055 | the measured capacity: the median of the qualified estimates kept, Ah x 100; 0 none (shown from the first; the SOH uses it from the third) |
+| 0xA056 | qualified estimates taken |
+| 0xA057 | qualified estimates in the median (0-7) |
+| 0xA058 | estimates not qualified (temperature) |
+| 0xA059 | the last qualified estimate, Ah x 100; 0 none |
+| 0xA05A | the lowest mean cell temperature over its span, 0.1 °C, i16; 0x8000 none |
+| 0xA05B | whole days since it; 0xFFFF none (or no RTC time) |
+| 0xA05C | equivalent full cycles (discharged Ah / rated Ah; C's cycles 0x1007 are 1.25 x this) |
+| 0xA05D, 0xA05E | 0 |
+| 0xA05F | what the start found in the EEPROM: 0 the read failed (nothing saved this run), 1 no record (nothing learned yet: the first start of a build with it), 2 the record, 3 a record for another rated capacity (not used: starts again) |
+
+**The record** (two copies, EEPROM 2384..2432 and 2512..2560, the tails of
+history slots 18 and 19, the newer valid one used, `src/storage/copies.rs`;
+C never touches them; 48 bytes, little-endian): "SH", version 1, the
+estimates kept (0-7); +4 the rated capacity they are relative to (Ah x
+100), +6 qualified estimates, +8 not qualified, +10 the measured SOH (‰, 0
+not yet), +12 the RTC time it last moved (s since 2000), +16 the RTC time
+of the last qualified estimate, +20 that estimate (‰ of rated), +22 its
+lowest temperature (0.1 °C, i16), +24 the ring's next slot, +25 0, +26 the
+estimates kept (7 x u16, ‰ of rated); 0 to +40; +40 the save's sequence
+number, CRC-32 (IEEE) of bytes 0..44 at +44. Read at start-up before the
+tasks start; written when an estimate is taken (qualified or not) and when
+the measured SOH moves.
 
 ## Charge current limit (FC04 0xA060, Rust only)
 
