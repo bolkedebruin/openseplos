@@ -53,6 +53,30 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   gains the source 2 (the plateau step). A new two-copy EEPROM record keeps
   the new state (history slots 20-23); a pack updated from a build before
   it keeps its measured SOH and starts the step empty.
+- A current reading offset toward discharge no longer turns the charge
+  side's over-voltage protection off (`src/IMPROVEMENTS.md` 48): a
+  discharge current releases the cell (pack) OV protection only below its
+  threshold, the protection forces the charge MOSFET off in the
+  discharging state too, and the charge MOSFET stays off in the start-up
+  window. Seplos's logic: a charge read as a discharge went on into the
+  cells past the protection.
+- A frozen cell reading is a failure, "break line" (`src/IMPROVEMENTS.md`
+  49): a raw reading that does not move by a mV while the cells' median
+  moves 20 mV, or while 3 % of the rated capacity flows one way. Both
+  MOSFETs open, CCL and DCL 0, the GX shows an internal failure; it clears
+  when the reading moves. Switched by the "break line" failure switch (on
+  in Seplos's defaults).
+- No charging below 0 °C (`src/IMPROVEMENTS.md` 50): the charge low
+  temperature protection sets below 0 °C whatever its configured value
+  (Seplos's configs: -10 °C) and switch, and releases above 2 °C (or the
+  configured release, if higher).
+- With "Under SOC protect" on, DVCC's DCL reaches 0 1 % above the SOC low
+  protection, tapering from 4 % above that, so an inverter that follows DCL
+  stops before the protection opens the discharge MOSFET
+  (`src/IMPROVEMENTS.md` 51; `src/comms/can/VICTRON_CVL.md`).
+- The SOC low alarm and protection wait for the first SOC estimate; without
+  a capacity record they tripped in the start-up window
+  (`src/IMPROVEMENTS.md` 52).
 
 **Tools.** `osettings.py --learned` shows the state of health and its
 parts (0xA0C0); `osettings.py --in-service YYYY-MM-DD` sets the service
@@ -66,6 +90,14 @@ step Q_top", "Resistance growth" and "SOH model" to Home Assistant
 and the SOH it gives (`--discharged-ah`, `--gap-s`), every plateau-step
 run, the rings, the fused capacity and a fit of `Q_top` on temperature and
 current (`--step-mv`, `--step-debug`, `--drop-gap-estimates`).
+`cargo pack-sim`: the findings F1-F5 are fixed and checked as invariants
+(`pack_ov_cut`, `pack_uv_cut`, `stuck_reading_cut`, `soc_before_estimate`;
+`forced_off_cuts`, `cell_ov_cut`, `temperature_cut` and `dvcc_bounds`
+tightened); a `pack_thresholds` scenario reaches the pack OV and UV
+protections (every protection now fires in 2000 seeds). The emulator's
+fault scenarios add `offset_charge`, `stuck_cell` and `cold_charge`, with
+the probe's faults `fg_offset:N` and `afe_stuck:K`
+(`emulator/ci/fault_battery.json`).
 
 ## 2.0.0
 

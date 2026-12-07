@@ -146,6 +146,27 @@ rule. cfg+0xB2/+0xB4 are refreshed
 from the capacity record on every read (0x08012022), so a write after a read
 saves the live capacities; Rust always takes the live ones as the base.
 
+Values OpenSeplos takes but does not follow below a floor (the config
+keeps what was written, BMS-Studio shows it; `src/IMPROVEMENTS.md`):
+
+- "Charge low temperature protection" and its recovery: the protection
+  sets below 0 °C whatever the value or its switch, and then releases
+  only above 2 °C or the configured recovery, whichever is higher (entry
+  50). Both Seplos configs set -10 °C. A write below 0 °C is not refused:
+  Seplos's factory defaults (0x151B) carry it.
+
+Status bits with an OpenSeplos meaning (FC01 0x1200):
+
+- the failure "break line" (coil 0x128D): a frozen cell reading (entry
+  49), with its failure switch (on in Seplos's defaults). Seplos never
+  sets it. Like every failure it opens both MOSFETs and sets CCL and DCL
+  to 0; it clears when the cell's reading moves again.
+- the SOC low alarm and protection (coils 0x1272, 0x1273) stay clear until
+  the SOC is an estimate: the capacity record's at start, or the SOC
+  task's first step (entry 52).
+- the cell and pack OV protections (coils 0x1249, 0x124D) are released by
+  a discharge current only below their protection thresholds (entry 48).
+
 ### Commands (0x1500)
 
 | Register | Command | Values | Notes |

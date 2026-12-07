@@ -89,6 +89,11 @@ V1.43l's unless marked V1.5D.
 | [45](#45-external-switch-off-at-power-on-closed-the-mosfets) | External switch off at power-on closed the MOSFETs | Power | Seplos | Fixed |
 | [46](#46-inverter-can-silent-for-5-s-after-a-start) | Inverter CAN silent for 5 s after a start | Inverter CAN | Seplos | Deliberate difference |
 | [47](#47-the-auto-forced-output-switch-cannot-be-set) | The "Auto forced output" switch cannot be set | Power | Seplos | Open |
+| [48](#48-a-current-reading-offset-toward-discharge-turned-the-over-voltage-protection-off) | A current reading offset toward discharge turned the over-voltage protection off | Protection | Seplos | Fixed |
+| [49](#49-a-frozen-cell-reading-went-unnoticed) | A frozen cell reading went unnoticed | Cell measurement | Seplos | Partly fixed |
+| [50](#50-charging-allowed-below-0-c) | Charging allowed below 0 °C | Temperature | Seplos | Deliberate difference |
+| [51](#51-dvcc-let-the-inverter-discharge-into-the-soc-protection) | DVCC let the inverter discharge into the SOC protection | Discharge limit | OpenSeplos | Fixed |
+| [52](#52-the-soc-protection-tripped-before-the-first-soc-estimate) | The SOC protection tripped before the first SOC estimate | Alarms | OpenSeplos | Fixed |
 
 ## Seplos's state of charge code (entries 1-14)
 
@@ -707,7 +712,8 @@ the AFE failure only after about 25 s without a good read.
 **What OpenSeplos does.** A failure that forces both MOSFETs off lets the
 state fall back to idle once the current stops (the two MOSFET failures
 keep Seplos's behavior). The MOSFET rules are unchanged: the charge MOSFET
-stays on while discharging, as Seplos, for its body diode. DVCC sends CCL 0 for
+stays on while discharging, as Seplos, for its body diode (but not while
+its side is forced off, entry 48). DVCC sends CCL 0 for
 every failure except the discharge MOSFET one, DCL 0 for every failure
 except the charge MOSFET one, and both 0 after 2 s without a good AFE read.
 The `c-limits` build keeps Seplos's limits.
@@ -897,6 +903,161 @@ sleep needs Stop mode and an RTC wake-up).
 
 Code: `config/apply.rs`, `alarms/voltage.rs` (`uv_override`), `power/shutdown.rs` (module docs) · Seplos: `apply_config_changes()` (switch cleared), `power_off_or_sleep()`, `enter_stop_mode()` (Stop mode)
 
+### 48. A current reading offset toward discharge turned the over-voltage protection off
+**Status:** Fixed · **Area:** Protection · **Origin:** Seplos
+
+**What Seplos does.** The pack state follows the filtered current: below
+-0.5 A for 1 s it is "discharging". In that state:
+- the fault evaluation releases the charge side whatever is active;
+- the charge MOSFET is switched on whatever is forced off, also in the
+  start-up window (so a discharge current does not run through its body
+  diode);
+- a discharge current (below -1 A) releases the cell and pack
+  over-voltage protections every pass.
+
+A current reading that is low by more than a small charge current (an
+offset the zero calibration did not take out) therefore holds the state at
+"discharging" while a charge current flows, and nothing weighs the cell
+voltages on the charge side. In pack_sim a true +2.9 A read as -1.1 A took
+the cells to 3.715 V with the protection at 3600 mV (the firmware read
+3717 mV); a charger without a BMS link at 57.6-58.4 V did this in every
+run of the `offset_trickle` scenario.
+
+**What OpenSeplos does.**
+- A discharge current releases the cell over-voltage protection only once
+  the highest cell is below the protection threshold, and the pack one
+  only once the pack voltage is below its own. A real discharge pulls
+  them below within the cell filter's 2 s; a charge under an offset does
+  not, whatever the offset.
+- In the discharging state an over-voltage protection still forces the
+  charge side off, and a side forced off comes first: the charge MOSFET is
+  switched on in the discharging state only when the charge side is not
+  forced off. So it stays off in the start-up window (both sides are
+  forced off there and nothing can flow), and during an over-voltage
+  protection the discharge current runs through its body diode until the
+  highest cell is below the threshold, as it does in the idle state before
+  the state turns to discharging.
+
+In pack_sim the cells now stay within a few mV of the protection with any
+offset (`offset_trickle`, 2000 runs; 12 h runs), and no current flows in the
+start-up window. Emulator: `offset_charge` (`emulator/ci/fault_scenarios.py`).
+
+**Still open.** The other direction: a reading offset toward charge holds
+the state at "charging", where the discharge MOSFET stays on and a charge
+current releases the under-voltage protections. Releasing those only above
+their thresholds would keep the discharge MOSFET's body diode carrying a
+charge current until a deeply discharged cell recovers, which can take
+minutes; pack_sim (`current_offset`, offsets up to ±5 A) found no case.
+
+Code: `alarms/current.rs` (`CurrentState::soc`), `protection/faults.rs` (`evaluate_fault_flags`), `outputs/mosfet_drive.rs` (`MosfetDrive::control`) · Seplos: `soc_alarm_protection()`, `evaluate_fault_flags()`, `charge_fet_control()`, `update_charge_state()`
+
+### 49. A frozen cell reading went unnoticed
+**Status:** Partly fixed · **Area:** Cell measurement · **Origin:** Seplos
+
+**What Seplos does.** Nothing compares the cell readings over time or with
+an independent pack voltage. A cell whose reading freezes (an AFE input,
+its filter) is protected on the frozen value: in pack_sim, with an inverter
+that followed every limit, a frozen cell went on to 4.3-5.4 V while the
+pack charged on, and a weak cell with a frozen reading was later drained
+to 0 V. Seplos reads the current-sense chip's bus voltage register, but
+configures the chip with 0x0725, which on an INA226 (the register layout
+matches) converts only the shunt voltage, and uses the value nowhere.
+
+**What OpenSeplos does.** A failure, shown as "break line" (the failure bit
+Seplos defines for a broken sense wire and never sets; BMS-Studio and its
+switch name it so, and the GX shows an internal failure), for a cell whose
+raw reading has not changed by a single mV while
+- the median of the cells moved 20 mV (cells in series carry the same
+  current: a load change, the end of a charge, a discharge moves every
+  healthy one), or
+- 3 % of the rated capacity flowed one way at more than 2 A (at a
+  constant charge current the other cells, on the plateau, move only a
+  few mV; that charge moves a healthy cell's reading).
+
+In the development pack's recordings (2026-11-23 to 12-06, the filtered
+cells once a second) the median moved at most 8 mV and at most 0.7 Ah
+(0.24 %) flowed while a cell held its reading. The charge counts only
+while some cell's reading changed in the last second, so an AFE that is
+not read (its own watch handles that) does not set it. Like every failure
+it opens both MOSFETs after 5.1 s and sets CCL and DCL to 0, with its
+switch ("break line", on in the factory and development configs); it
+clears when the cell's reading moves again. In pack_sim (`stuck_cell`) the
+frozen cell now stays below 3.9 V (it reached 5.7 V); emulator:
+`stuck_cell`.
+
+**Still open.** The 3 % rule needs the charge to flow: a frozen cell that
+runs ahead of the others by less than that (a weak cell already near
+full) still overcharges somewhat. A sum check against an independent pack
+voltage would find it at once. The board's current-sense chip may measure
+it (its bus voltage register, 1.25 mV per count), but in Seplos's
+configuration an INA226 does not convert it, the firmware stores it in 16
+bits signed (at most 32.7 V), and what the chip's bus input is wired to is
+not known: check on the board (a test build with the bus conversion on,
+reading the register) before relying on it.
+
+Code: `alarms/current.rs` (`CurrentState::failures`, `stuck_cells`; `STUCK_MOVE_MV`, `STUCK_CHARGE_PERCENT`) · Seplos: `failure_checks()`, `current_sense_init()`, `current_sense_read()`
+
+### 50. Charging allowed below 0 °C
+**Status:** Deliberate difference · **Area:** Temperature · **Origin:** Seplos
+
+**What Seplos does.** Charging stops only at the configured charge low
+temperature protection, -10 °C in both the factory and the development
+configs, and only with its switch on. DVCC's CCL is 0 below the charge low
+temperature alarm (2 °C), so an inverter that follows CCL stops; one that
+ignores it charged 45 Ah at -7 °C in pack_sim. LFP cells must not be
+charged below 0 °C (lithium plating).
+
+**What OpenSeplos does.** The charge low temperature protection sets below
+0 °C (the lowest cell temperature) whatever the configured value and its
+switch, and then releases only above 2 °C or the configured release,
+whichever is higher: 2 °C is where DVCC's CCL starts again on the default
+alarms, and above the NTC filter's noise. It is the same bit, so
+BMS-Studio and the GX (low charge temperature) show it as before. A
+configured protection above 0 °C works as configured. Config writes below
+0 °C are still taken: Seplos's factory defaults carry -10 °C, and a factory
+reset must keep working; the floor applies whatever the config says. In
+pack_sim (`cold_charge`) no charge flows below 0 °C any more (it was up to
+45 Ah); emulator: `cold_charge`.
+
+Code: `alarms/temperature.rs` (`charge_temp_prot`, `CHARGE_FLOOR_K10`) · Seplos: `charge_temperature_protection()`
+
+### 51. DVCC let the inverter discharge into the SOC protection
+**Status:** Fixed · **Area:** Discharge limit · **Origin:** OpenSeplos
+
+**What happened.** DVCC's DCL followed the lowest cell only: 0 at the cell
+under-voltage protection plus 50 mV (2750 mV). With "Under SOC protect" on
+(the development pack: the SOC low protection at 2 %, release 5 %), a
+discharge at the DCL reached the SOC protection first: on the LFP curve 2 %
+rests near 2.98 V. The discharge MOSFET opened under load, the inverter saw
+a protection instead of DCL 0, and the pack released only at 5 %, after a
+charge (pack_sim F1: `baseline` runs that must not trip anything).
+
+**What OpenSeplos does.** With the switch on, DCL also tapers on the SOC:
+the full current down to 4 % above the protection plus 1 %, 0 at the
+protection plus 1 %, held at 0 until the SOC is 2 % higher or the pack
+charges. The 1 % covers the inverter's lag (at 1C a pack loses 1 % in 36 s,
+and DCL is a quarter of the maximum 1 % above the zero point) and a few
+permille of jitter in the estimate. With the switch off nothing changes.
+In bank mode each pack derives it from its own config and the bank's DCL is
+the lowest pack's.
+
+Code: `comms/can/limits.rs` (`dvcc_config`, `DVCC_DCL_SOC_MARGIN_PERMILLE`), `charge/dvcc.rs` (`compute_target_dcl`, `dcl_soc_zero_permille`) · Seplos: `soc_alarm_protection()`
+
+### 52. The SOC protection tripped before the first SOC estimate
+**Status:** Fixed · **Area:** Alarms · **Origin:** OpenSeplos
+
+**What happened.** Without a capacity record (a new board, a lost RTC
+block) the SOC reads 0 until the SOC task's first step, 1 s after the
+start. With "Under SOC protect" on, the SOC low alarm and protection tripped
+in the start-up window and released a second later: harmless (both
+MOSFETs are off until the window ends), but shown and logged.
+
+**What OpenSeplos does.** The SOC low alarm and protection wait until the
+SOC is an estimate: the capacity record's at start (as before), or the SOC
+task's first step.
+
+Code: `soc/system.rs` (`ESTIMATED`), `alarms/current.rs` (`CurrentState::soc`), `main.rs` (`restore_from_rtc`) · Seplos: `soc_alarm_protection()`
+
 ## Seplos functions named in this file
 
 The names are OpenSeplos's: the binary has none. Addresses are in the
@@ -924,10 +1085,13 @@ cited, or not located.
 | `cell_voltage_chain` | 0x0800C510 | — | cell voltages: average, gain, wire-drop compensation, step limit |
 | `charge_curve_table_li_ion` (data) | 0x0801DC3E | — | Li-ion charge current curve by highest cell voltage |
 | `charge_curve_table_lifepo4` (data) | 0x0801DC2E | — | LiFePO4 charge current curve by highest cell voltage |
+| `charge_fet_control` | 0x0800DC30 | — | decides whether the charge MOSFET and the current limiter are on |
 | `charge_overcurrent_protection` | 0x0800E050; 0x0800E0A0 (inside) | — | charge over-current protection and its release |
 | `charge_temperature_checks` | 0x0800DD2C; 0x0800DE16 (inside) | — | charge temperature alarms and protections, per-sensor bitmaps |
+| `charge_temperature_protection` | 0x0800DFBC | — | charge over- and under-temperature protection |
 | `compute_charge_discharge_limits` | 0x08014AC8 | — | the charge and discharge current limits, cells-full latch |
 | `coulomb_counter_update` | 0x0800EEF8; 0x0800EFB4..0x0800EFEA (inside) | 0x0800F290; 0x0800F45A (inside) | counts charge into the SOC, the discharge counter, the SOC jumps |
+| `current_sense_init` | 0x0800FD60 | — | writes the current-sense chip's configuration (0x0725) |
 | `current_sense_read` | 0x080119EC | — | reads the current-sense chip, applies offset, gain and temperature correction |
 | `current_temp_correction` | 0x0800E340 | — | the current's temperature correction term |
 | `current_to_charge_rate_lookup` | 0x0800FCB4 | — | current-dependent factor on the counted charge |
@@ -936,7 +1100,9 @@ cited, or not located.
 | `drive_mosfet_pins` | 0x0801058C; 0x0801066E (inside) | — | MOSFET pin levels and the precharge |
 | `emergency_shutdown_check` | 0x0800EB9C | — | switches an idle pack off on request |
 | `enter_stop_mode` | 0x0801ADF8 | — | puts the MCU in Stop mode |
+| `evaluate_fault_flags` | 0x08014720; 0x080147D8 (inside) | — | which MOSFETs the protections and failures force off |
 | `external_switch_check` | 0x0800E7E0 | — | reads the external on/off switch (PE10) |
+| `failure_checks` | 0x0800D0E0 | — | the failure bits: cell difference, NTC, MOSFETs, AFE |
 | `filter_current` | 0x0800C85C | — | mean of the last 20 currents, pack current |
 | `hard_fault_handler` | 0x0800FA36 | — | HardFault handler: LED code, loops forever |
 | `heater_control` | 0x0800EA58 | — | switches the heater MOSFET |
@@ -962,7 +1128,7 @@ cited, or not located.
 | `save_config_page` | 0x08014690 | — | erases and writes the config flash page |
 | `shutdown_led_pattern` | 0x08010580 | — | the blocking LED pattern at the start of the shutdown sequence |
 | `shutdown_sequence` | 0x08014900 | — | the 60 s shutdown sequence after an off state |
-| `soc_alarm_protection` | 0x0800F184; 0x0800F266 (inside) | — | SOC alarm and protection; releases voltage protections |
+| `soc_alarm_protection` | 0x0800F184; 0x0800F226, 0x0800F266 (inside) | — | SOC alarm and protection; releases voltage protections |
 | `soc_capacity_learning` | 0x0800F464 | — | learns the capacity from full charges |
 | `soc_fault_adjustment` | — | — | sets the SOC to 0 % or 100 % on a fault |
 | `soc_voltage_drift_correction` | — | — | nudges the SOC toward the voltage |
