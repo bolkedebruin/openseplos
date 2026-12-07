@@ -7,8 +7,11 @@ which answers exception 2). REGISTERS.md, "OpenSeplos settings and status".
     osettings.py --serial /dev/ttyUSB0 --request-now        # ask the inverter for a full charge now
     osettings.py --serial /dev/ttyUSB0 --request-stop       # stop a manual trigger
     osettings.py --serial /dev/ttyUSB0 --learned            # + what the SOC learned (0xA040), the state
-                                                            #   of health (0xA050) and balancing learned
-                                                            #   per pack (0xA100)
+                                                            #   of health (0xA050) and its parts (0xA0C0:
+                                                            #   the plateau step, the model, the resistance
+                                                            #   growth) and balancing learned per pack (0xA100)
+    osettings.py --serial /dev/ttyUSB0 --in-service 2024-11-30   # when the pack went into service (0xA0DE;
+                                                            #   the SOH's calendar model; "none" clears it)
     osettings.py --serial /dev/ttyUSB0 --bank on|off        # bank mode (0xA006) on RS485, from the next start
     osettings.py --serial /dev/ttyUSB0 --bank can           # bank mode on CAN: a bank-can build only (a
                                                             #   build carries one link; the other's: no reply)
@@ -224,7 +227,8 @@ def show_soc_learned(link):
 
 
 SOH = 0xA050
-SOH_SOURCES = {0: "cycle model (fewer than 3 qualified capacity estimates)", 1: "measured capacity"}
+SOH_SOURCES = {0: "model (cycles and calendar; nothing measured yet)", 1: "anchor estimates (measured capacity)",
+               2: "plateau step and anchor estimates (Q_low + Q_top)"}
 SOH_RESTORED = {0: "EEPROM read failed (nothing saved this run)", 1: "no record (nothing learned yet)",
                 2: "record restored", 3: "record for another rated capacity (not used)"}
 
@@ -245,11 +249,60 @@ def show_soh(link):
     print(f"  cycle model {w[3] / 10:.1f} % at {p[3]} cycles (equivalent full: {p[0] * 10} Ah discharged); "
           f"measured {measured}")
     median = f"{w[5] / 100:.2f} Ah" if w[5] else "none"
-    print(f"  measured capacity (median of {w[7]}): {median}; {w[6]} qualified estimates, "
+    print(f"  anchor estimates (span-weighted median of {w[7]}): {median}; {w[6]} qualified estimates, "
           f"{w[8]} not (temperature)")
     if w[9]:
         age = "age not known" if w[11] == 0xFFFF else f"{w[11]} days ago"
         print(f"  last qualified estimate: {w[9] / 100:.2f} Ah, coldest {s16(w[10]) / 10:.1f} °C in its span, {age}")
+
+
+SOH_PARTS = 0xA0C0
+IN_SERVICE = SOH_PARTS + 0x1E
+RUN_PHASES = {0: "none", 1: "armed (a full charge with a tail)", 2: "binning", 3: "step found, confirming"}
+LEVELS = {0: "model only", 1: "measured, stale or scattered", 2: "measured, recent and consistent",
+          3: "step and anchors agree within 3 %"}
+FLAGS = {4: "step and anchors > 5 % apart", 5: "no step result in 90 days", 6: "resistance growth >= 130 %",
+         7: "a cell's resistance rising", 8: "features record not restored"}
+
+
+def day_text(d):
+    import datetime
+    return (datetime.date(2000, 1, 1) + datetime.timedelta(days=d)).isoformat()
+
+
+def show_soh_parts(link):
+    try:
+        w = read(link, SOH_PARTS, 0x30)
+    except PermissionError:  # a build before the step and the growth (exception 02)
+        print("  SOH parts (0xA0C0): not in this build")
+        return
+    s16 = lambda v: v - 0x10000 if v & 0x8000 else v
+    ah = lambda v: f"{v / 100:.1f} Ah" if v else "none"
+    conf = w[0x1D]
+    flags = [t for b, t in FLAGS.items() if conf >> b & 1]
+    print(f"  confidence {conf:#06x}: {LEVELS.get(conf & 3)}" + (f"; {', '.join(flags)}" if flags else ""))
+    print(f"  capacity target {ah(w[1])} = Q_low {ah(w[4])} "
+          f"({'prior' if w[4] and not w[5] else f'{w[5]} calibrations'}) + median Q_top {ah(w[2])} ({w[3]} kept)")
+    if w[6]:
+        age = "?" if w[0xA] == 0xFFFF else f"{w[0xA]} days ago"
+        print(f"  last Q_top {ah(w[6])} ({ah(w[7])} at 25 °C), {s16(w[8]) / 10:.1f} °C, {w[9] / 10:.1f} A, {age}")
+    print(f"  step runs: {w[0xB]} completed, {w[0xC]} aborted; since the start: recharge {w[0xD]}, "
+          f"temperature {w[0xE]}, 72 h {w[0xF]}, no step {w[0x10]}; now {RUN_PHASES.get(w[0x11], w[0x11])}"
+          + (f" at {w[0x12] / 10:.1f} %" if w[0x11] else ""))
+    print(f"  anchor estimates (weighted median) {ah(w[0x13])}")
+    since = f", in service since {day_text(w[0x1E])}" if w[0x1E] else ""
+    print(f"  model {w[0x14] / 10:.1f} %: calendar -{w[0x15] / 10:.1f} % ({w[0x17]} effective days{since}), "
+          f"cycles -{w[0x16] / 10:.1f} %")
+    if w[0x18]:
+        print(f"  resistance growth {w[0x18] / 10:.1f} % (band {5 * w[0x19]}-{5 * w[0x19] + 5} °C: "
+              f"{w[0x1A]} µΩ, baseline {w[0x1B]} µΩ)")
+    else:
+        print("  resistance growth: none yet (no band Active with a baseline and 9 windows since)")
+    bands = [f"{5 * k}-{5 * k + 5} °C {w[0x20 + k] / 10:.1f} % of {w[0x28 + k]} µΩ" for k in range(8) if w[0x28 + k]]
+    if bands:
+        print("  baselines: " + "; ".join(bands))
+    if w[0x1C]:
+        print(f"  cells with a rising relative resistance: {w[0x1C]}")
 
 
 def show_learned(link):
@@ -371,6 +424,14 @@ def main():
             sys.exit("--cold-limit on|off")
         write(link, IR_MODE + 1, int(m == "off"))
         print(f"cold limit: {m}")
+    if "--in-service" in a:
+        v = a[a.index("--in-service") + 1]
+        import datetime
+        days = 0 if v == "none" else (datetime.date.fromisoformat(v) - datetime.date(2000, 1, 1)).days
+        if not 0 <= days <= 36524:
+            sys.exit("--in-service YYYY-MM-DD (2000-2099) or none")
+        write(link, IN_SERVICE, days)
+        print(f"in service since: {v} (the SOH task takes it within a second; not taken if after today by the RTC)")
     if "--reset-resistance" in a:
         write(link, IR_MODE + 2, 1)
         print("learned resistances forgotten: every band and cell learns again")
@@ -382,6 +443,7 @@ def main():
     if "--learned" in a:
         show_soc_learned(link)
         show_soh(link)
+        show_soh_parts(link)
         show_learned(link)
 
 
