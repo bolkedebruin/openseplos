@@ -165,7 +165,7 @@ pub struct BmsRuntimeState {
     pub total_discharge_10ah: u16,      // 0x08 — total discharge, 10 Ah (BMS-Studio 0x1004 "Total discharge capacity"; soc::discharge_counter)
     pub soc_permille: i16,              // 0x0A — 0.1 %
     pub soh_permille: u16,              // 0x0C — 0.1 % (soc::soh: the measured capacity; C: from the cycles)
-    pub cycles: u16,                    // 0x0E — cycles from the total discharge (0x1007 "Cycle times"; soc::aging)
+    pub cycles: u16,                    // 0x0E — equivalent full cycles from the total discharge (0x1007 "Cycle times"; soc::soh::equivalent_cycles, C: 1.25 x)
     pub avg_cell_voltage: u16,          // 0x10 — mV
     pub avg_temperature: u16,           // 0x12 — 0.1 K, average of cell NTCs
     pub max_cell_voltage: u16,          // 0x14 — mV

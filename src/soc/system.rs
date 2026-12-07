@@ -7,9 +7,9 @@
 //! - Inputs: the pack current rt+0x02, the mean of the cells, the mean cell
 //!   temperature rt+0x12.
 //! - Outputs: SOC rt+0x0A, full / remaining capacity rt+0x04 / rt+0x06
-//!   (Ah x 100); cycles rt+0x0E as C, from the total discharge
-//!   (`soc::aging`); SOH rt+0x0C from the measured capacity, or before
-//!   there is one from a cycle model (`soc::soh`, not C's).
+//!   (Ah x 100); cycles rt+0x0E, equivalent full cycles from the total
+//!   discharge; SOH rt+0x0C from the measured capacity, or before there is
+//!   one from a cycle model on those cycles (`soc::soh`; neither is C's).
 //! - Also: the cells-full latch sets 100 % ([`SocSystem::cells_full`]); a
 //!   capacity written over Modbus restarts from it ([`request_capacity`]);
 //!   after a config reload (`config::status_bits::task::RELOAD_SOC`) SOC
@@ -206,16 +206,17 @@ impl SocSystem {
     }
 
     /// The SOH after the last [`Self::update`], at RTC time `now` (s since
-    /// 2000, None: not known), with C's total-discharge counter (rt+0x08)
-    /// for the cycle model: a new capacity estimate goes in (qualified or
-    /// not), the measured SOH moves toward its target.
-    pub fn health(&mut self, now: Option<u32>, total_discharge_10ah: u16) -> soh::Report {
+    /// 2000, None: not known), with the cycle count (rt+0x0E,
+    /// [`soh::equivalent_cycles`]) for the cycle model: a new capacity
+    /// estimate goes in (qualified or not), the measured SOH moves toward
+    /// its target.
+    pub fn health(&mut self, now: Option<u32>, cycles: u16) -> soh::Report {
         let nominal = self.capacity_nominal_mah();
         if let Some((mah, (t_min, t_max))) = self.soh_pending.take() {
             self.soh.estimate(mah, nominal, t_min, t_max, now);
         }
         self.soh.tick(now);
-        soh::Report::new(&self.soh, total_discharge_10ah, self.soh.rated_ah100, now)
+        soh::Report::new(&self.soh, cycles, now)
     }
 
     /// The rated capacity the SOH is relative to, mAh.
@@ -453,15 +454,16 @@ mod hal_task {
         POLARIZATION.store(polarization_word(&sys.ekf, current_ma), core::sync::atomic::Ordering::Relaxed);
 
         SocSystem::write_outputs(runtime, &result);
-        // Cycles (rt+0x0E) as C 0x0800D448, from the total-discharge
-        // counter (rt+0x08) and the rated capacity (cfg+0xB0); the SOH
-        // (rt+0x0C) from the measured capacity, else the cycle model
-        // (`soc::soh`, IMPROVEMENTS.md 11).
-        let total = runtime.total_discharge_10ah;
-        runtime.cycles = crate::soc::aging::cycles_and_soh(total, config.rated_capacity_ah100).cycles;
+        // Cycles (rt+0x0E): equivalent full cycles from the total-discharge
+        // counter (rt+0x08) and the rated capacity (cfg+0xB0), where C
+        // 0x0800D448 counts 1.25 x those (deliberate, `soc::soh`); the SOH
+        // (rt+0x0C) from the measured capacity, else the cycle model on the
+        // same cycles (IMPROVEMENTS.md 11).
+        let cycles = soh::equivalent_cycles(runtime.total_discharge_10ah, config.rated_capacity_ah100);
+        runtime.cycles = cycles;
         let qualified = sys.soh.qualified;
         let now = crate::storage::full_charge::epoch_secs(&crate::storage::rtc::TIME.load());
-        let health = sys.health(now, total);
+        let health = sys.health(now, cycles);
         runtime.soh_permille = health.soh;
         crate::soc::soh::REPORT.set(health);
 

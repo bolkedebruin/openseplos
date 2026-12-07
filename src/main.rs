@@ -420,10 +420,12 @@ async fn restore_from_rtc(i2c: &mut I2cBitBang<'static>) {
             if comm & switches::function::HISTORY != 0 {
                 openseplos::storage::history::RING.store(openseplos::storage::history::ring_from_block(&ee_buf));
             }
-            // C 0x0800A894 -> 0x0800D448: cycles as C; the SOH from the
-            // SOH record (`soc::soh`, below), else the cycle model.
-            rt.cycles = openseplos::soc::aging::cycles_and_soh(total_discharge, rated).cycles;
-            rt.soh_permille = openseplos::soc::soh::cycle_model(total_discharge, rated);
+            // C 0x0800A894 -> 0x0800D448, not as C: the cycles are
+            // equivalent full cycles (`soc::soh::equivalent_cycles`); the
+            // SOH from the SOH record (below), else the cycle model.
+            let cycles = openseplos::soc::soh::equivalent_cycles(total_discharge, rated);
+            rt.cycles = cycles;
+            rt.soh_permille = openseplos::soc::soh::cycle_model(cycles);
         });
     }
     // The SOH record (`soc::soh`), before any task sends the SOH: the

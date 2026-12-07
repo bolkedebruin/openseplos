@@ -271,7 +271,7 @@ def soh(w):
                 soh_estimates=w[6], soh_estimates_median=w[7], soh_estimates_cold=w[8],
                 soh_last_ah=round(w[9] / 100, 2) if w[9] else None,
                 soh_last_temp=None if w[10] == 0x8000 else s16(w[10]) / 10,
-                soh_last_age_d=None if w[11] == 0xFFFF else w[11], equivalent_cycles=w[12])
+                soh_last_age_d=None if w[11] == 0xFFFF else w[11])
 
 
 def learned(w):
@@ -665,7 +665,7 @@ class BmsHa:
             json_attributes_topic=st,
             json_attributes_template="{{ {'cycle_model': value_json.soh_cycle_model | default(none), "
                                      "'measured': value_json.soh_measured | default(none), "
-                                     "'equivalent_cycles': value_json.equivalent_cycles | default(none)} | tojson }}")
+                                     "'cycles': value_json.cycles | default(none)} | tojson }}")
         pub("sensor", "soh_capacity_ah", "Capacity, measured", unit_of_measurement="Ah",
             state_class="measurement", icon="mdi:battery-check", suggested_display_precision=1,
             vt=O("soh_capacity_ah"),
@@ -679,8 +679,10 @@ class BmsHa:
             json_attributes_topic=st,
             json_attributes_template="{{ {'not_qualified_temperature': value_json.soh_estimates_cold "
                                      "| default(none)} | tojson }}")
-        pub("sensor", "equivalent_cycles", "Equivalent full cycles", state_class="total_increasing",
-            icon="mdi:battery-sync-outline", vt=O("equivalent_cycles"))
+        # "Equivalent full cycles" (0xA05C) retired: the cycle count
+        # ("Cycles", 0x1007) is the same number since the firmware counts
+        # equivalent full cycles; an empty retained config removes it.
+        self.c.publish(f"{HA_PREFIX}/sensor/{BASE}/equivalent_cycles/config", "", retain=True)
         # The charge current limit and its limiters (FC04 0xA060,
         # charge::ccl): None = no limit / not in force; unknown with a
         # build without the block.

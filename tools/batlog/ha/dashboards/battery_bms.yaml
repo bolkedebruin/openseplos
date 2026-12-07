@@ -582,8 +582,8 @@ views:
         name: Capacity (measured)
       - entity: sensor.seplos_bms_soh_estimates
         name: Qualified estimates
-      - entity: sensor.seplos_bms_equivalent_cycles
-        name: Equivalent full cycles
+      - entity: sensor.seplos_bms_cycles
+        name: Cycles (equivalent full)
     - type: history-graph
       title: Standby drain and full-sync error (90 days)
       hours_to_show: 2160

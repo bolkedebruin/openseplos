@@ -388,7 +388,8 @@ pub mod rt {
     /// 0.1 %
     pub const SOH: usize = offset_of!(BmsRuntimeState, soh_permille);
     const _: () = assert!(SOH == 0x0C);
-    /// cycles from the total discharge ("Cycle times", soc::aging)
+    /// equivalent full cycles from the total discharge ("Cycle times",
+    /// soc::soh::equivalent_cycles; C counts 1.25 x)
     pub const CYCLES: usize = offset_of!(BmsRuntimeState, cycles);
     const _: () = assert!(CYCLES == 0x0E);
     /// mV

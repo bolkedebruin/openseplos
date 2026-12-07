@@ -1,8 +1,12 @@
-//! State of health from the measured capacity (OpenSeplos; replaces C's
-//! linear model for the SOH, `src/IMPROVEMENTS.md` 11).
+//! State of health from the measured capacity, and the cycle count
+//! (OpenSeplos; both replace C's linear model, `cycles_and_soh` 0x0800D448,
+//! `src/IMPROVEMENTS.md` 11).
 //!
-//! C reports SOH = 100 % - 0.1 % per 10 of its cycles (`soc::aging`), a
-//! count of the discharge only. OpenSeplos reports what the pack holds:
+//! C counts cycles = 1.25 x discharged Ah / rated Ah and reports SOH = 100
+//! % - 0.1 % per 10 of those cycles, a count of the discharge only.
+//! OpenSeplos counts equivalent full cycles ([`equivalent_cycles`]: the
+//! cycle count it reports, and the cycle model's input) and reports what
+//! the pack holds:
 //!
 //! **SOH = the measured capacity / the rated capacity** (cfg+0xB0), where
 //! the measured capacity is the median of the last [`RING`] qualified
@@ -47,14 +51,14 @@
 //! - **The switch**: with fewer than [`MIN_QUALIFIED`] qualified estimates
 //!   (a new pack, a pack that rarely rests low, a cold one) the SOH comes
 //!   from the **cycle model** ([`cycle_model`]): equivalent full cycles
-//!   (discharged Ah / rated Ah, from C's total-discharge counter) and a
+//!   ([`equivalent_cycles`], the cycle count reported) and a
 //!   generic LFP fade of 20 % in [`FADE_CYCLES`] cycles, linear. 3000 is the
 //!   low end of the cycle ratings these cells carry (3000-6000 cycles to 80
 //!   % at 25 °C, 0.5 C, full depth): no knee (it comes below 80 %, past the
 //!   model's working range), no calendar term (no reliable age); the low end
-//!   leaves room for both. Not C's model: its factor 1.25 counts a cycle per
-//!   80 % of rated discharged, and 0.1 % per 10 such cycles is 20 % in 1600
-//!   full cycles, below any datasheet. Once [`MIN_QUALIFIED`] estimates
+//!   leaves room for both. Not C's model: it counts a cycle per 80 % of
+//!   rated discharged (factor 1.25), and 0.1 % per 10 such cycles is 20 %
+//!   in 1600 full cycles, below any datasheet. Once [`MIN_QUALIFIED`] estimates
 //!   exist, the measured SOH starts at their median (it is the better value;
 //!   the cycle model's error would take months to walk off at the bounded
 //!   rate) and is rate limited from then on. 0xA052 says which is in use.
@@ -63,7 +67,8 @@
 //! block, CAN 0x355, the display, BLE, the bank's status and aggregate).
 //! Nothing in the protection, the charge limits or the SOC uses it; the
 //! capacity the EKF counts with stays the capacity learning's moving
-//! average (`soc::capacity`), and C's cycle count (0x1007) is kept.
+//! average (`soc::capacity`). The cycle count (rt+0x0E, 0x1007) is the
+//! equivalent full cycles, written by the SOC task with the SOH.
 //!
 //! **The record** ([`Soh`], [`RECORD_LEN`] bytes, two copies at
 //! [`COPY_ADDRS`], `storage::copies`): read once at start-up (`main`, so
@@ -97,25 +102,39 @@ pub const MAX_BUDGET_SECS: u32 = 7 * 86_400;
 /// The cycle model: 20 % lost in this many equivalent full cycles.
 pub const FADE_CYCLES: u32 = 3000;
 
-/// Equivalent full cycles: discharged Ah / rated Ah. `total_10ah`: C's
-/// total-discharge counter (rt+0x08, 10 Ah); `rated_ah100`: cfg+0xB0.
+/// The cycle count's ceiling, as C's (0x0800D448).
+pub const MAX_CYCLES: u16 = 65_000;
+
+/// **The cycle count** OpenSeplos reports everywhere (rt+0x0E: Modbus
+/// 0x1007 "Cycle times", the system block 0x2000/0x2100, the display and
+/// BLE, which read those) and the cycle model's input: equivalent full
+/// cycles, discharged Ah / rated Ah, whole cycles completed (rounded down),
+/// at most [`MAX_CYCLES`]. `total_10ah`: C's total-discharge counter
+/// (rt+0x08, 10 Ah, `soc::discharge_counter`); `rated_ah100`: cfg+0xB0.
+/// No rated capacity: 0.
+///
+/// Deliberately not Seplos's count (C V1.43l `cycles_and_soh` 0x0800D448,
+/// V1.5D 0x0800D7BC): `total x 5/4 / (rated / 10 Ah)`, 1.25 x discharged Ah
+/// / rated Ah, a cycle per 80 % of the rated capacity discharged (the
+/// development pack: 224 against 179 here). Its ceiling, units and field
+/// stay (rt+0x0E u16, at most 65000); C's division by whole 10 Ah of rated
+/// capacity (a pack under 10 Ah counts none) is not kept: a cycle here is
+/// the rated capacity exactly. Equivalent full cycles are what cell
+/// datasheets rate cycle life in (and the [`cycle_model`] uses), so the
+/// number compares with them directly. `src/IMPROVEMENTS.md` 11.
 pub fn equivalent_cycles(total_10ah: u16, rated_ah100: u16) -> u16 {
     if rated_ah100 == 0 {
         return 0;
     }
-    (total_10ah as u32 * 1000 / rated_ah100 as u32).min(u16::MAX as u32) as u16
+    (total_10ah as u32 * 1000 / rated_ah100 as u32).min(MAX_CYCLES as u32) as u16
 }
 
-/// The cycle model's SOH (‰): 100 % less 20 % per [`FADE_CYCLES`]
-/// equivalent full cycles, rounded, within [`MIN_SOH`]..=[`MAX_SOH`].
-pub fn cycle_model(total_10ah: u16, rated_ah100: u16) -> u16 {
-    if rated_ah100 == 0 {
-        return MAX_SOH;
-    }
-    // loss ‰ = cycles x 200 / FADE_CYCLES, cycles = total x 1000 / rated.
-    let den = rated_ah100 as u64 * FADE_CYCLES as u64;
-    let loss = (total_10ah as u64 * 200_000 + den / 2) / den;
-    (MAX_SOH as u64).saturating_sub(loss).max(MIN_SOH as u64) as u16
+/// The cycle model's SOH (‰) at `cycles` equivalent full cycles
+/// ([`equivalent_cycles`]): 100 % less 20 % per [`FADE_CYCLES`], rounded,
+/// within [`MIN_SOH`]..=[`MAX_SOH`].
+pub fn cycle_model(cycles: u16) -> u16 {
+    let loss = (cycles as u32 * 200 + FADE_CYCLES / 2) / FADE_CYCLES;
+    (MAX_SOH as u32).saturating_sub(loss).max(MIN_SOH as u32) as u16
 }
 
 /// Where the SOH reported comes from (0xA052).
@@ -376,9 +395,8 @@ pub struct Report {
     /// The SOH reported (rt+0x0C), ‰, and its source.
     pub soh: u16,
     pub source: Source,
-    /// The cycle model's SOH, ‰, and the equivalent full cycles.
+    /// The cycle model's SOH, ‰.
     pub cycle_model: u16,
-    pub cycles: u16,
     /// Whole days since the last qualified estimate (0xFFFF none, or no
     /// clock).
     pub age_days: u16,
@@ -390,13 +408,14 @@ impl Report {
         soh: MAX_SOH,
         source: Source::CycleModel,
         cycle_model: MAX_SOH,
-        cycles: 0,
         age_days: 0xFFFF,
         state: Soh::new(0),
     };
 
-    pub fn new(state: &Soh, total_10ah: u16, rated_ah100: u16, now: Option<u32>) -> Report {
-        let cycle_model = cycle_model(total_10ah, rated_ah100);
+    /// The report for `state` at `cycles` equivalent full cycles
+    /// ([`equivalent_cycles`]), at RTC time `now`.
+    pub fn new(state: &Soh, cycles: u16, now: Option<u32>) -> Report {
+        let cycle_model = cycle_model(cycles);
         let (soh, source) = state.reported(cycle_model);
         let age_days = match now {
             Some(now) if state.n > 0 && state.last_at != 0 && now >= state.last_at => {
@@ -404,11 +423,12 @@ impl Report {
             }
             _ => 0xFFFF,
         };
-        Report { soh, source, cycle_model, cycles: equivalent_cycles(total_10ah, rated_ah100), age_days, state: *state }
+        Report { soh, source, cycle_model, age_days, state: *state }
     }
 
     /// Word `off` of the block 0xA050..0xA05F (REGISTERS.md "State of
-    /// health"); `restored`: [`RESTORED`].
+    /// health"); `restored`: [`RESTORED`]. 0xA05C held the equivalent full
+    /// cycles until they became the cycle count (0x1007): reserved, 0.
     pub fn word(&self, restored: u8, off: u16) -> u16 {
         let s = &self.state;
         match off {
@@ -425,7 +445,6 @@ impl Report {
             0xA if s.last != 0 => s.last_temp_01c as u16,
             0xA => 0x8000,
             0xB => self.age_days,
-            0xC => self.cycles,
             0xF => restored as u16,
             _ => 0,
         }
@@ -466,17 +485,31 @@ mod tests {
         s.estimate((ah * 1000.0) as i32, NOM, t, t + 20, Some(now))
     }
 
+    /// The cycle count: equivalent full cycles, whole ones, at most 65000.
     #[test]
     fn cycle_model_and_cycles() {
-        // The development pack: 52130 Ah discharged, 290 Ah rated: 179
-        // full cycles (C counts 224), 1.2 % lost.
+        // The development pack: 5213 x 10 Ah = 52130 Ah discharged, 290 Ah
+        // rated: 179.76 full cycles, 179 reported (Seplos's count: 224);
+        // the cycle model 1.2 % lost.
         assert_eq!(equivalent_cycles(5213, RATED), 179);
-        assert_eq!(cycle_model(5213, RATED), 988);
-        // 1500 full cycles: 90 % (80 % at 3000); never below 50 %; no rating: 100 %.
-        assert_eq!(cycle_model(1500 * 29, RATED), 900);
-        assert_eq!(cycle_model(u16::MAX, 1000), MIN_SOH);
-        assert_eq!(cycle_model(100, 0), MAX_SOH);
-        assert_eq!((equivalent_cycles(0, RATED), cycle_model(0, RATED)), (0, 1000));
+        assert_eq!(cycle_model(179), 988);
+        // C V1.43l in the emulator: 420 Ah of 200 Ah rated, 2 either way.
+        assert_eq!(equivalent_cycles(42, 20_000), 2);
+        // A cycle is the rated capacity exactly, rounded down: 290 Ah out
+        // is one, 280 Ah none yet.
+        assert_eq!(equivalent_cycles(29, RATED), 1);
+        assert_eq!(equivalent_cycles(28, RATED), 0);
+        // C's ceiling; no rating: none; a pack under 10 Ah counts (C: 0).
+        assert_eq!(equivalent_cycles(60_000, 1000), 60_000);
+        assert_eq!(equivalent_cycles(u16::MAX, 1000), MAX_CYCLES);
+        assert_eq!(equivalent_cycles(u16::MAX, 1), MAX_CYCLES);
+        assert_eq!(equivalent_cycles(100, 0), 0);
+        assert_eq!(equivalent_cycles(10, 999), 10);
+        // 1500 full cycles: 90 % (80 % at 3000); never below 50 %.
+        assert_eq!(cycle_model(equivalent_cycles(1500 * 29, RATED)), 900);
+        assert_eq!(cycle_model(3000), 800);
+        assert_eq!(cycle_model(MAX_CYCLES), MIN_SOH);
+        assert_eq!((equivalent_cycles(0, RATED), cycle_model(0)), (0, 1000));
     }
 
     #[test]
@@ -495,7 +528,7 @@ mod tests {
     #[test]
     fn switch_over() {
         let mut s = Soh::new(RATED);
-        let model = cycle_model(5213, RATED);
+        let model = cycle_model(equivalent_cycles(5213, RATED));
         est(&mut s, 270.0, 200, T0);
         est(&mut s, 200.0, 100, T0); // cold: not counted
         est(&mut s, 275.0, 200, T0 + DAY);
@@ -645,12 +678,13 @@ mod tests {
             est(&mut s, ah, 210, T0 + k as u32);
         }
         est(&mut s, 250.0, 40, T0 + 5);
-        let r = Report::new(&s, 5213, RATED, Some(T0 + 3 * DAY + 5));
+        let r = Report::new(&s, equivalent_cycles(5213, RATED), Some(T0 + 3 * DAY + 5));
         let w: [u16; 16] = core::array::from_fn(|k| r.word(2, k as u16));
-        assert_eq!(w, [1, 965, 1, 988, 965, 27_985, 3, 3, 1, 27_898, 210, 3, 179, 0, 0, 2]);
+        // 0xA05C (word 12): reserved, 0 (the cycles are 0x1007's).
+        assert_eq!(w, [1, 965, 1, 988, 965, 27_985, 3, 3, 1, 27_898, 210, 3, 0, 0, 0, 2]);
         // Nothing yet: the cycle model, none in the i16 and age words.
-        let r = Report::new(&Soh::new(RATED), 5213, RATED, None);
+        let r = Report::new(&Soh::new(RATED), 179, None);
         let w: [u16; 16] = core::array::from_fn(|k| r.word(1, k as u16));
-        assert_eq!(w, [1, 988, 0, 988, 0, 0, 0, 0, 0, 0, 0x8000, 0xFFFF, 179, 0, 0, 1]);
+        assert_eq!(w, [1, 988, 0, 988, 0, 0, 0, 0, 0, 0, 0x8000, 0xFFFF, 0, 0, 0, 1]);
     }
 }

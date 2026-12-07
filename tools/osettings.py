@@ -239,7 +239,11 @@ def show_soh(link):
     print(f"state of health (format {w[0]}): {w[1] / 10:.1f} %, from the {SOH_SOURCES.get(w[2], w[2])}; "
           f"start: {SOH_RESTORED.get(w[15], w[15])}")
     measured = f"{w[4] / 10:.1f} %" if w[4] else "not yet"
-    print(f"  cycle model {w[3] / 10:.1f} % at {w[12]} equivalent full cycles; measured {measured}")
+    # The cycles: 0x1007, equivalent full cycles (0x1004: the discharge
+    # counter, 10 Ah); 0xA05C, which held them too, reads 0.
+    p = read(link, 0x1004, 4)
+    print(f"  cycle model {w[3] / 10:.1f} % at {p[3]} cycles (equivalent full: {p[0] * 10} Ah discharged); "
+          f"measured {measured}")
     median = f"{w[5] / 100:.2f} Ah" if w[5] else "none"
     print(f"  measured capacity (median of {w[7]}): {median}; {w[6]} qualified estimates, "
           f"{w[8]} not (temperature)")

@@ -217,7 +217,8 @@ pub mod openseplos {
     /// none), qualified estimates, estimates in the median, estimates not
     /// qualified (temperature); the last qualified estimate (Ah x 100), its
     /// span's lowest temperature (0.1 °C, i16, 0x8000 none), days since it
-    /// (0xFFFF none); equivalent full cycles; 0, 0; what the start found (0
+    /// (0xFFFF none); 0 (was the equivalent full cycles, now 0x1007's
+    /// count), 0, 0; what the start found (0
     /// read failed, 1 no record, 2 restored, 3 another rated capacity).
     pub const SOH: u16 = 0xA050;
     pub const SOH_END: u16 = 0xA060;

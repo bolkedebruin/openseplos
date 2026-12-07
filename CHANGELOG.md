@@ -12,17 +12,26 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   taken between 15 and 45 °C, moving at most 2 % down or 1 % up a month.
   Until three such estimates exist, a cycle model: 20 % lost in 3000
   equivalent full cycles. It replaces C's 0.1 % per 10 cycles wherever the
-  SOH goes (Modbus 0x1006, CAN 0x355, the display, BLE, the bank). The
-  cycle count (0x1007) stays C's.
+  SOH goes (Modbus 0x1006, CAN 0x355, the display, BLE, the bank).
+- The cycle count is equivalent full cycles: discharged Ah / rated Ah,
+  whole cycles, at most 65000; Seplos counts 1.25 x that, a cycle per 80 %
+  of the rated capacity discharged (`src/IMPROVEMENTS.md` 11). It goes
+  wherever the cycle count goes (Modbus 0x1007, BMS-Studio "Cycle times";
+  the system block 0x2000/0x2100; the display and BLE) and drives the SOH's
+  cycle model: one number, computed once. A pack updated from 2.0.0 shows
+  fewer cycles (the development pack: 179 instead of 224); the discharge
+  counter (0x1004) it comes from is unchanged.
 - New read-only registers at Modbus FC04 0xA050: the SOH's source, the
-  measured capacity, the qualified estimates, equivalent full cycles
+  measured capacity, the qualified estimates
   (`src/comms/modbus/REGISTERS.md`, "State of health"). A new two-copy
   EEPROM record keeps them (history slots 18 and 19); a pack updated from
   2.0.0 starts with the cycle model.
 
 **Tools.** `osettings.py --learned` shows the state of health; batlog
-reads 0xA050 and publishes "SOH source", "Capacity, measured", "SOH
-capacity estimates" and "Equivalent full cycles" to Home Assistant.
+reads 0xA050 and publishes "SOH source", "Capacity, measured" and "SOH
+capacity estimates" to Home Assistant ("Cycles" is the equivalent full
+cycles now; a development build's "Equivalent full cycles" sensor is
+removed).
 `cargo soc-replay` reports every capacity estimate with its temperature
 and the SOH it gives (`--discharged-ah`, `--gap-s`).
 

@@ -862,11 +862,12 @@ mod tests {
     }
 
     /// C V1.43l in the emulator (EEPROM 7680/10240, counter 42, rated 200 Ah):
-    /// 0x1007 "Cycle" = 2, SOH 1000, 0x1359/0x135A = 10240/7680.
+    /// 0x1007 "Cycle" = 2 (C: 1.25 x 2.1 = 2; OpenSeplos's equivalent full
+    /// cycles 2.1 = 2 too), SOH 1000, 0x1359/0x135A = 10240/7680.
     #[test]
     fn test_cycles_and_live_capacity_like_c() {
-        let a = crate::soc::aging::cycles_and_soh(42, 20000);
-        assert_eq!((a.cycles, a.soh_permille), (2, 1000));
+        let cycles = crate::soc::soh::equivalent_cycles(42, 20000);
+        assert_eq!((cycles, crate::soc::soh::cycle_model(cycles)), (2, 1000));
 
         let mut rt = zeroed_runtime();
         rt.full_capacity_ah100 = 10240;
