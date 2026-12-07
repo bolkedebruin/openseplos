@@ -8,8 +8,12 @@
 //! - `SOH = 100 % - 0.1 % per 10 cycles` (rounded), at least 0 (rt+0x0C,
 //!   0x1006).
 //!
-//! The model is C's (IMPROVEMENTS.md 11). The capacity the SOC estimator
-//! learns (`soc::capacity`) does not go into the SOH.
+//! OpenSeplos reports the cycles as C (BMS-Studio "Cycle times", the
+//! display; parity). The 1.25 most likely counts a cycle per 80 % of the
+//! rated capacity discharged, the depth many cycle-life ratings use. The
+//! SOH it reports is not this one: `soc::soh` (the measured capacity, or a
+//! cycle model on equivalent full cycles; IMPROVEMENTS.md 11). C's SOH is
+//! kept here for reference and the replays.
 
 /// Cycles and SOH, as C writes them to rt+0x0E and rt+0x0C.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

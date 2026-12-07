@@ -1,8 +1,9 @@
 //! Two copies of a small EEPROM record (not in C; `src/IMPROVEMENTS.md` 30).
 //!
 //! The settings (`storage::settings`), the SOC learning's record
-//! (`soc::learn`), the balancing record (`outputs::balance_learn`) and the
-//! charge limit's record (`charge::ccl`) are each kept twice, in different
+//! (`soc::learn`), the SOH record (`soc::soh`), the balancing record
+//! (`outputs::balance_learn`) and the charge limit's record (`charge::ccl`)
+//! are each kept twice, in different
 //! EEPROM pages (the map: `storage::history`). Each copy carries a
 //! **trailer**: a sequence number (u32 LE) and a CRC-32 (IEEE) of every byte
 //! before the CRC ([`seal`]). A save goes to the copy that does not hold

@@ -26,7 +26,9 @@
 //! | 12-15 | 1616, 1744, 1872, 2000 (48 each) | the balancing record, copy 1's image |
 //! | 16 | 2128..2136 | the balancing record, copy 0's trailer |
 //! | 17 | 2256..2264 | the balancing record, copy 1's trailer |
-//! | 0 (104..128), 18-511 | | free |
+//! | 18 | 2384..2432 | the SOH record (`soc::soh`), copy 0 |
+//! | 19 | 2512..2560 | the SOH record, copy 1 |
+//! | 0 (104..128), 20-511 | | free |
 //!
 //!   A record never crosses a page, and no page holds both copies of one
 //!   (a write cut short in a page, or a chip that rewrites the whole page,
@@ -577,6 +579,7 @@ mod tests {
         for k in 0..2 {
             p.push(("settings", k, settings::COPY_ADDRS[k], settings::COPY_LEN));
             p.push(("soc learn", k, learn::COPY_ADDRS[k], learn::RECORD_LEN));
+            p.push(("soh", k, crate::soc::soh::COPY_ADDRS[k], crate::soc::soh::RECORD_LEN));
             p.push(("ccl", k, ccl::COPY_ADDRS[k], ccl::RECORD_LEN));
             p.push(("bank", k, bank_store::SLOT_ADDRS[k], bank_store::RECORD_LEN));
             for (i, a) in bl::COPY_ADDRS[k].iter().enumerate() {

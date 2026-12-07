@@ -14,7 +14,10 @@
 //!    counts it (charge efficiency, standby drain: `soc::system`).
 //! 3. Estimates within 50-110 % of the rated capacity go into a moving
 //!    average (20 % weight); `soc::system` hands the result to the EKF.
-//! 4. The last anchor survives a restart: `soc::system` saves it with the
+//! 4. The temperature over the span between the two anchors goes with the
+//!    estimate ([`CapacityTracker::last_span_temp`]): `soc::soh` takes only
+//!    estimates from a warm enough span for the SOH.
+//! 5. The last anchor survives a restart: `soc::system` saves it with the
 //!    charge counted since ([`AnchorState`], `soc::learn`'s record) before a
 //!    deliberate reset and restores it at the next start.
 
@@ -89,13 +92,18 @@ pub struct CapacityTracker {
     pub estimate_count: u16,
     /// The last accepted estimate before the moving average, mAh (0: none).
     pub last_estimate_mah: i32,
-    /// Learned capacity / rated capacity, ‰ (logged only: rt+0x0C is C's
-    /// cycle-based SOH, `soc::aging`).
+    /// The moving average / rated capacity, ‰ (logged only: the SOH,
+    /// rt+0x0C, is `soc::soh`'s, from the raw estimates).
     pub soh_permille: i16,
     /// A full-charge anchor was taken and no discharge has happened since.
     at_full: bool,
     /// Time at the full anchor's condition in a row (ms), as the EKF's.
     full_ms: i32,
+    /// The lowest and highest temperature (0.1 °C, [`Self::temperature`])
+    /// since the last anchor (or the start); (MAX, MIN) before the first.
+    span_temp: (i16, i16),
+    /// That span of the last accepted estimate (`soc::soh` qualifies it).
+    pub last_span_temp: (i16, i16),
 }
 
 impl CapacityTracker {
@@ -114,7 +122,15 @@ impl CapacityTracker {
             soh_permille: 1000,
             at_full: false,
             full_ms: 0,
+            span_temp: (i16::MAX, i16::MIN),
+            last_span_temp: (i16::MAX, i16::MIN),
         }
+    }
+
+    /// The pack's temperature now (0.1 °C), for the span of the next
+    /// estimate; call before each [`Self::update_counted`].
+    pub fn temperature(&mut self, temp_01c: i16) {
+        self.span_temp = (self.span_temp.0.min(temp_01c), self.span_temp.1.max(temp_01c));
     }
 
     /// [`Self::update_counted`] with the measured current counted as it is
@@ -161,6 +177,7 @@ impl CapacityTracker {
                     new_estimate = self.try_estimate(prev, full);
                 }
                 self.last_anchor = Some(full);
+                self.span_temp = (i16::MAX, i16::MIN);
             }
         } else {
             self.full_ms = 0;
@@ -188,6 +205,7 @@ impl CapacityTracker {
                         new_estimate = self.try_estimate(prev, new_anchor);
                     }
                     self.last_anchor = Some(new_anchor);
+                    self.span_temp = (i16::MAX, i16::MIN);
                 }
             }
         } else {
@@ -226,6 +244,7 @@ impl CapacityTracker {
 
         // EMA filter
         self.last_estimate_mah = estimated_mah;
+        self.last_span_temp = self.span_temp;
         self.capacity_mah = ((self.capacity_mah as i64 * (1000 - EMA_WEIGHT) as i64
             + estimated_mah as i64 * EMA_WEIGHT as i64)
             / 1000) as i32;

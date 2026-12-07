@@ -7,8 +7,9 @@
 //! - Inputs: the pack current rt+0x02, the mean of the cells, the mean cell
 //!   temperature rt+0x12.
 //! - Outputs: SOC rt+0x0A, full / remaining capacity rt+0x04 / rt+0x06
-//!   (Ah x 100); cycles rt+0x0E and SOH rt+0x0C as C, from the total
-//!   discharge (`soc::aging`).
+//!   (Ah x 100); cycles rt+0x0E as C, from the total discharge
+//!   (`soc::aging`); SOH rt+0x0C from the measured capacity, or before
+//!   there is one from a cycle model (`soc::soh`, not C's).
 //! - Also: the cells-full latch sets 100 % ([`SocSystem::cells_full`]); a
 //!   capacity written over Modbus restarts from it ([`request_capacity`]);
 //!   after a config reload (`config::status_bits::task::RELOAD_SOC`) SOC
@@ -23,6 +24,7 @@ use crate::soc::capacity::{AnchorState, CapacityTracker};
 use crate::config::types::BmsRuntimeState;
 use crate::soc::ekf::SocEkf;
 use crate::soc::learn::{self, DrainLearner, Record};
+use crate::soc::soh::{self, Soh};
 
 /// What one [`SocSystem::update`] gives.
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +37,8 @@ pub struct SocResult {
     pub uncertainty_permille: i16,
     /// The learned capacity, mAh.
     pub capacity_mah: i32,
-    /// Learned capacity / rated capacity, ‰ (logged; not rt+0x0C).
+    /// The capacity's moving average / rated capacity, ‰ (logged; the SOH
+    /// reported is `soc::soh`'s).
     pub soh_permille: i16,
     /// A new capacity was learned in this step.
     pub capacity_updated: bool,
@@ -51,6 +54,11 @@ pub struct SocSystem {
     pub capacity: CapacityTracker,
     /// The standby drain, learned at full syncs.
     pub learn: DrainLearner,
+    /// The SOH from the measured capacity (`soc::soh`).
+    pub soh: Soh,
+    /// A capacity estimate (mAh) and its span's temperatures, for the SOH
+    /// at the next [`Self::health`].
+    soh_pending: Option<(i32, (i16, i16))>,
     /// The cells-full latch (runtime+0xDE bit4) at the last update.
     latched: bool,
     /// Something learned changed since the last [`Self::take_save`].
@@ -66,6 +74,8 @@ impl SocSystem {
             ekf,
             capacity: CapacityTracker::new(nominal_capacity_mah),
             learn: DrainLearner::new(),
+            soh: Soh::new((nominal_capacity_mah / 10).clamp(0, u16::MAX as i32) as u16),
+            soh_pending: None,
             latched: false,
             save: false,
         }
@@ -112,9 +122,11 @@ impl SocSystem {
         // A rest anchor from the open-circuit voltage the EKF sees, once its
         // hysteresis follows the charge history.
         let rest_ocv = self.ekf.hysteresis_settled().then(|| self.ekf.rest_ocv_mv(cell_voltage_mv, current_ma));
+        self.capacity.temperature(temp_01c);
         let learned = self.capacity.update_counted(current_ma, counted_ua, cell_voltage_mv, rest_ocv, dt_ms);
         if let Some(capacity_mah) = learned {
             self.ekf.params.capacity_mah = capacity_mah;
+            self.soh_pending = Some((self.capacity.last_estimate_mah, self.capacity.last_span_temp));
         }
         if learned.is_some() || core::mem::take(&mut self.learn.changed) {
             self.save = true;
@@ -185,6 +197,37 @@ impl SocSystem {
         self.ekf.params.drain_ma = self.learn.drain_ma;
     }
 
+    /// The SOH record read at start-up (`soc::soh`): in force if it is for
+    /// this rated capacity.
+    pub fn restore_soh(&mut self, rec: Option<&Soh>) -> soh::Restore {
+        let (s, kind) = Soh::restored(rec, self.soh.rated_ah100);
+        self.soh = s;
+        kind
+    }
+
+    /// The SOH after the last [`Self::update`], at RTC time `now` (s since
+    /// 2000, None: not known), with C's total-discharge counter (rt+0x08)
+    /// for the cycle model: a new capacity estimate goes in (qualified or
+    /// not), the measured SOH moves toward its target.
+    pub fn health(&mut self, now: Option<u32>, total_discharge_10ah: u16) -> soh::Report {
+        let nominal = self.capacity_nominal_mah();
+        if let Some((mah, (t_min, t_max))) = self.soh_pending.take() {
+            self.soh.estimate(mah, nominal, t_min, t_max, now);
+        }
+        self.soh.tick(now);
+        soh::Report::new(&self.soh, total_discharge_10ah, self.soh.rated_ah100, now)
+    }
+
+    /// The rated capacity the SOH is relative to, mAh.
+    fn capacity_nominal_mah(&self) -> i32 {
+        self.soh.rated_ah100 as i32 * 10
+    }
+
+    /// The SOH record changed: save it.
+    pub fn take_soh_save(&mut self) -> bool {
+        core::mem::take(&mut self.soh.changed)
+    }
+
     /// Something learned changed (or a clean record was consumed): save the
     /// record.
     pub fn take_save(&mut self) -> bool {
@@ -253,8 +296,8 @@ impl SocSystem {
         (current_ma, avg_mv, temp_01c)
     }
 
-    /// SOC and the capacities to the runtime struct. (rt+0x0C, SOH, is C's
-    /// cycle-based one: the SOC task writes it from `soc::aging`.)
+    /// SOC and the capacities to the runtime struct. (rt+0x0C, the SOH, is
+    /// [`Self::health`]'s.)
     pub fn write_outputs(rt: &mut BmsRuntimeState, result: &SocResult) {
         rt.soc_permille = result.soc_permille;
         // Remaining/full capacity in Ah×100 (10 mAh), the unit C, the
@@ -337,6 +380,17 @@ mod hal_task {
             }
         });
 
+        // The SOH record `main` read (`soc::soh`); a failed read: nothing
+        // saved this run.
+        let soh_loaded = match crate::soc::soh::take_restore() {
+            Some(rec) => {
+                let kind = sys.restore_soh(rec.as_ref());
+                crate::soc::soh::RESTORED.store(kind as u8, core::sync::atomic::Ordering::Release);
+                true
+            }
+            None => false,
+        };
+
         // Saves of the learned record only after the record was read: a
         // failed read must not lead to an overwrite (`learn::RESTORE`).
         let mut restored = false;
@@ -369,6 +423,9 @@ mod hal_task {
             if sys.take_save() && restored {
                 crate::soc::learn::SAVE_REQ.store(true, core::sync::atomic::Ordering::Release);
             }
+            if sys.take_soh_save() && soh_loaded {
+                crate::soc::soh::SAVE_REQ.store(true, core::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -396,14 +453,29 @@ mod hal_task {
         POLARIZATION.store(polarization_word(&sys.ekf, current_ma), core::sync::atomic::Ordering::Relaxed);
 
         SocSystem::write_outputs(runtime, &result);
-        // Cycles (rt+0x0E) and SOH (rt+0x0C) as C 0x0800D448, from the
-        // total-discharge counter (rt+0x08) and the rated capacity (cfg+0xB0).
-        let aging = crate::soc::aging::cycles_and_soh(runtime.total_discharge_10ah, config.rated_capacity_ah100);
-        runtime.cycles = aging.cycles;
-        runtime.soh_permille = aging.soh_permille;
+        // Cycles (rt+0x0E) as C 0x0800D448, from the total-discharge
+        // counter (rt+0x08) and the rated capacity (cfg+0xB0); the SOH
+        // (rt+0x0C) from the measured capacity, else the cycle model
+        // (`soc::soh`, IMPROVEMENTS.md 11).
+        let total = runtime.total_discharge_10ah;
+        runtime.cycles = crate::soc::aging::cycles_and_soh(total, config.rated_capacity_ah100).cycles;
+        let qualified = sys.soh.qualified;
+        let now = crate::storage::full_charge::epoch_secs(&crate::storage::rtc::TIME.load());
+        let health = sys.health(now, total);
+        runtime.soh_permille = health.soh;
+        crate::soc::soh::REPORT.set(health);
 
         if result.capacity_updated {
-            defmt::info!("Capacity updated: {}mAh (SOH {}‰)", result.capacity_mah, result.soh_permille);
+            defmt::info!(
+                "Capacity updated: {}mAh (estimate {}mAh, {} to {} 0.1°C: {=str}); SOH {}‰ ({=str})",
+                result.capacity_mah,
+                sys.capacity.last_estimate_mah,
+                sys.capacity.last_span_temp.0,
+                sys.capacity.last_span_temp.1,
+                if sys.soh.qualified != qualified { "qualified" } else { "not qualified, temperature" },
+                health.soh,
+                if health.source == crate::soc::soh::Source::Measured { "measured" } else { "cycle model" }
+            );
         }
         if let Some(drain) = result.drain_learned {
             if let Some((est, err, secs)) = sys.learn.last {
@@ -600,6 +672,55 @@ mod tests {
         sys.update(0, v, 250, 200);
         assert_eq!((sys.learn.drain_ma, sys.ekf.params.drain_ma), (80, 80));
         assert_eq!(sys.snapshot().drain_estimates, 3);
+    }
+
+    /// Full, 160 Ah out, a rest at 20 %: one estimate (200 Ah of 200) with
+    /// the pack at `temp` (0.1 °C) all the way, and `dip` for an hour in
+    /// the discharge; what the SOH made of it.
+    fn soh_run(sys: &mut SocSystem, temp: i16, dip: i16, now: u32) -> crate::soc::soh::Report {
+        sys.init_from_soc(950, temp);
+        for _ in 0..crate::soc::ekf::FULL_HOLD_MS / 1000 {
+            sys.update(5_000, 3500, temp, 1000);
+        }
+        for k in 0..5760 {
+            sys.update(-100_000, 3250, if (2000..5600).contains(&k) { dip } else { temp }, 1000);
+        }
+        let v = ocv_from_soc_permille(200) - 8;
+        for _ in 0..1860 {
+            sys.update(0, v, temp, 1000);
+        }
+        sys.health(Some(now), 0)
+    }
+
+    /// A capacity estimate reaches the SOH with its span's temperatures: a
+    /// cold hour in the span is enough to leave it out; three warm ones
+    /// switch the SOH from the cycle model to the measured capacity. The
+    /// EKF's capacity is the moving average either way.
+    #[test]
+    fn soh_from_qualified_estimates() {
+        use crate::soc::soh::Source;
+        let mut sys = SocSystem::new(200_000);
+        let r = soh_run(&mut sys, 250, 120, 1_000_000);
+        assert_eq!((sys.capacity.estimate_count, r.state.rejected, r.state.qualified), (1, 1, 0));
+        assert_eq!(sys.capacity.last_span_temp.0, 120);
+        assert_eq!((r.soh, r.source), (1000, Source::CycleModel));
+        assert!(sys.take_soh_save(), "a rejected estimate is counted and saved");
+        for k in 0..3 {
+            let r = soh_run(&mut sys, 250, 250, 1_000_000 + k * 86_400);
+            assert_eq!(r.state.qualified, k as u16 + 1);
+        }
+        let r = sys.health(Some(1_300_000), 0);
+        assert_eq!(r.source, Source::Measured);
+        assert!((r.soh as i32 - 1000).abs() <= 15, "{}", r.soh);
+        assert_eq!(sys.ekf.params.capacity_mah, sys.capacity.capacity_mah);
+        // A restart: the record restores it; another rating does not.
+        let rec = crate::soc::soh::Soh::decode(&sys.soh.encode(3)).unwrap();
+        let mut b = SocSystem::new(200_000);
+        assert_eq!(b.restore_soh(Some(&rec)), crate::soc::soh::Restore::Restored);
+        assert_eq!(b.health(None, 0).soh, r.soh);
+        let mut c = SocSystem::new(280_000);
+        assert_eq!(c.restore_soh(Some(&rec)), crate::soc::soh::Restore::OtherRating);
+        assert_eq!(c.health(None, 0).source, Source::CycleModel);
     }
 
     #[test]

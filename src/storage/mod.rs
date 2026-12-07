@@ -7,8 +7,8 @@
 //! | `full_charge` | time of the last full charge |
 //! | `settings` | OpenSeplos settings (full-charge request days, bank mode), Modbus 0xA000 |
 //! | `bank_store` | the bank protocol's address and system block, two slots |
-//! | `copies` | two copies of the small records (settings, `soc::learn`, `outputs::balance_learn`, `charge::ccl`): sequence number and CRC, the newer valid one at start-up |
-//! | `persist_task` | the task on the PE2/PE3 bus: time, history, saves (also `soc::learn`'s, `outputs::balance_learn`'s and `charge::ccl`'s records), watchdog feed (hardware only) |
+//! | `copies` | two copies of the small records (settings, `soc::learn`, `soc::soh`, `outputs::balance_learn`, `charge::ccl`): sequence number and CRC, the newer valid one at start-up |
+//! | `persist_task` | the task on the PE2/PE3 bus: time, history, saves (also `soc::learn`'s, `soc::soh`'s, `outputs::balance_learn`'s and `charge::ccl`'s records), watchdog feed (hardware only) |
 
 pub mod rtc;
 pub mod history;

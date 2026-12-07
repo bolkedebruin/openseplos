@@ -1,7 +1,8 @@
 //! The RTC chip and the EEPROM on bit-bang I2C (PE2 SDA / PE3 SCL): time,
-//! history records, the saved capacities, the SOC learning's record, and
-//! the watchdog feed (hardware only; the record formats are in
-//! `storage::rtc`, `history`, `full_charge`, `soc::learn`).
+//! history records, the saved capacities, the SOC learning's record, the
+//! SOH record, and the watchdog feed (hardware only; the record formats
+//! are in `storage::rtc`, `history`, `full_charge`, `soc::learn`,
+//! `soc::soh`).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_futures::select::{select, Either};
@@ -25,6 +26,7 @@ static SETTINGS_SEQ: AtomicU32 = AtomicU32::new(1);
 static BALANCE_SEQ: AtomicU32 = AtomicU32::new(1);
 static CCL_SEQ: AtomicU32 = AtomicU32::new(1);
 static LEARN_SEQ: AtomicU32 = AtomicU32::new(1);
+static SOH_SEQ: AtomicU32 = AtomicU32::new(1);
 
 /// A record's two copies of one piece each: the addresses as pieces.
 fn one_piece(a: &'static [u16; 2]) -> [&'static [u16]; 2] {
@@ -169,6 +171,7 @@ impl Second {
             self.full_charge(i2c).await;
         }
         self.soc_learn(i2c, time_ok).await;
+        save_soh(i2c).await;
         if config.with(|c| c.function_switches) & switches::function::HISTORY != 0 {
             self.history_record(i2c, runtime, config).await;
         }
@@ -500,6 +503,36 @@ async fn save_soc_learn(i2c: &mut I2cBitBang<'static>, clean: bool) {
     let b = rec.encode(LEARN_SEQ.load(Ordering::Relaxed));
     if !save_copy(i2c, one_piece(&learn::COPY_ADDRS), &LEARN_SEQ, &b).await {
         defmt::warn!("SOC learning: EEPROM write failed");
+    }
+}
+
+/// The SOH record (`soc::soh`, not in C) at start-up, before the tasks
+/// (`main`): both copies, three tries; the newer valid one (None: none)
+/// for the SOC task. None when the read failed: then nothing is saved this
+/// run, so a good record is not overwritten.
+pub async fn soh_at_boot(i2c: &mut I2cBitBang<'static>) -> Option<Option<crate::soc::soh::Soh>> {
+    use crate::soc::soh;
+    let mut c = [[0u8; soh::RECORD_LEN]; 2];
+    if !read_copies(i2c, one_piece(&soh::COPY_ADDRS), c.as_flattened_mut(), 3).await {
+        defmt::warn!("SOH: EEPROM read failed, nothing saved until the next start");
+        return None;
+    }
+    let (rec, at) = soh::pick(&c);
+    SOH_SEQ.store(at.next_seq, Ordering::Relaxed);
+    soh::set_restore(rec);
+    Some(rec)
+}
+
+/// The SOH record as the SOC task last published it, when it asks
+/// (`soc::soh::SAVE_REQ`: a qualified estimate, a move of the measured SOH).
+async fn save_soh(i2c: &mut I2cBitBang<'static>) {
+    use crate::soc::soh;
+    if soh::SAVE_REQ.swap(false, Ordering::AcqRel) {
+        let b = soh::REPORT.get().state.encode(SOH_SEQ.load(Ordering::Relaxed));
+        if !save_copy(i2c, one_piece(&soh::COPY_ADDRS), &SOH_SEQ, &b).await {
+            defmt::warn!("SOH: EEPROM write failed, again at the next pass");
+            soh::SAVE_REQ.store(true, Ordering::Release);
+        }
     }
 }
 

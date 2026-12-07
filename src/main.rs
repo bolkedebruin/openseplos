@@ -361,8 +361,8 @@ fn load_config() {
 
 /// The RTC chip's check (C rtc_init_and_validate 0x08012BD4), then the
 /// saved record from its SRAM (C rtc_read_eeprom_data): the capacities, the
-/// total discharge, the history ring; the SOC, cycles and SOH computed from
-/// them as C does at start-up.
+/// total discharge, the history ring; the SOC and cycles computed from
+/// them as C does at start-up; then the SOH record (`soc::soh`).
 async fn restore_from_rtc(i2c: &mut I2cBitBang<'static>) {
     if !openseplos::storage::rtc::init(i2c).await {
         defmt::warn!("RTC not responding");
@@ -420,11 +420,31 @@ async fn restore_from_rtc(i2c: &mut I2cBitBang<'static>) {
             if comm & switches::function::HISTORY != 0 {
                 openseplos::storage::history::RING.store(openseplos::storage::history::ring_from_block(&ee_buf));
             }
-            // C 0x0800A894 -> 0x0800D448: cycles and SOH.
-            let aging = openseplos::soc::aging::cycles_and_soh(total_discharge, rated);
-            rt.cycles = aging.cycles;
-            rt.soh_permille = aging.soh_permille;
+            // C 0x0800A894 -> 0x0800D448: cycles as C; the SOH from the
+            // SOH record (`soc::soh`, below), else the cycle model.
+            rt.cycles = openseplos::soc::aging::cycles_and_soh(total_discharge, rated).cycles;
+            rt.soh_permille = openseplos::soc::soh::cycle_model(total_discharge, rated);
         });
+    }
+    // The SOH record (`soc::soh`), before any task sends the SOH: the
+    // measured one from the start, not the cycle model's for a second.
+    if let Some(rec) = openseplos::storage::persist_task::soh_at_boot(i2c).await {
+        let rated = BMS_CONFIG.with(|c| c.rated_capacity_ah100);
+        use openseplos::soc::soh::{Restore, Soh, Source};
+        let (s, kind) = Soh::restored(rec.as_ref(), rated);
+        if let (soh, Source::Measured) = s.reported(0) {
+            BMS_RUNTIME.with(|rt| rt.soh_permille = soh);
+        }
+        defmt::info!(
+            "SOH record: {=str}, {} qualified capacity estimates, measured SOH {}‰ (0: not yet)",
+            match kind {
+                Restore::NoRecord => "none",
+                Restore::Restored => "restored",
+                Restore::OtherRating => "for another rated capacity, not used",
+            },
+            s.qualified,
+            s.measured
+        );
     }
 }
 
