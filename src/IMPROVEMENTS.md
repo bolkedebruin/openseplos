@@ -73,25 +73,19 @@ V1.43l's unless marked V1.5D.
 | [23](#23-current-temperature-compensation-uses-the-absolute-temperature) | Current temperature compensation uses the absolute temperature | Current measurement | Seplos | Fixed |
 | [24](#24-pack-current-shown-1-a-low-while-charging-through-the-limiter) | Pack current shown 1 A low while charging through the limiter | Current measurement | Seplos | Deliberate difference |
 | [25](#25-the-protocol-list-names-25-inverters-two-protocols-run) | The protocol list names 25 inverters; two protocols run | Inverter protocol | Seplos | Deliberate difference |
-| [26](#26-the-soc-count-reads-high-by-the-standby-drain) | The SOC count reads high by the standby drain | SOC estimator | OpenSeplos | Fixed |
-| [27](#27-the-socs-hysteresis-never-built-up) | The SOC's hysteresis never built up | SOC estimator | OpenSeplos | Fixed |
 | [28](#28-no-range-check-on-config-writes) | No range check on config writes | Config writes | Seplos | Fixed |
 | [29](#29-a-temperature-sensor-count-of-0-silences-the-temperature-protection) | A temperature sensor count of 0 silences the temperature protection | Temperature | Seplos | Fixed |
-| [30](#30-the-small-eeprom-records-had-one-copy) | The small EEPROM records had one copy | Storage | OpenSeplos | Fixed |
-| [31](#31-another-bmss-frame-counted-as-the-inverters-keepalive) | Another BMS's frame counted as the inverter's keepalive | Inverter CAN | OpenSeplos | Fixed |
 | [32](#32-anyone-in-ble-range-could-write-everything) | Anyone in BLE range could write everything | BLE | Seplos | Fixed |
 | [33](#33-repeated-calibrations-drift-without-end) | Repeated calibrations drift without end | Calibration | Seplos | Fixed |
 | [34](#34-every-config-save-erased-the-flash-pages) | Every config save erased the flash pages | Config storage | Seplos | Fixed |
 | [35](#35-a-failed-current-read-kept-the-last-current) | A failed current read kept the last current | Current measurement | Seplos | Fixed |
 | [36](#36-a-short-circuit-while-charging-was-closed-into-again) | A short circuit while charging was closed into again | Protection | Seplos | Fixed |
 | [37](#37-a-failure-froze-the-pack-state-failures-did-not-stop-the-ccl) | A failure froze the pack state; failures did not stop the CCL | Protection | Seplos | Fixed |
-| [38](#38-tasks-caught-up-after-a-stall) | Tasks caught up after a stall | Robustness | OpenSeplos | Fixed |
 | [39](#39-the-heater-had-no-over-temperature-interlock) | The heater had no over-temperature interlock | Heater | Seplos | Fixed |
 | [40](#40-bank-pack-to-pack-frames-are-not-authenticated) | Bank: pack-to-pack frames are not authenticated | Bank | OpenSeplos | Partly fixed |
 | [41](#41-bank-a-follower-does-not-protect-itself-without-a-master) | Bank: a follower does not protect itself without a master | Bank | OpenSeplos | Open |
 | [42](#42-fixed-charge-curve-not-scaled-to-the-pack) | Fixed charge curve, not scaled to the pack | Charge limit | Seplos | Fixed |
 | [43](#43-the-charge-limit-ignores-the-cells-resistance) | The charge limit ignores the cells' resistance | Charge limit | Seplos | Fixed |
-| [44](#44-nothing-held-the-limits-to-the-boards-rating) | Nothing held the limits to the board's rating | Charge limit | OpenSeplos | Fixed |
 | [45](#45-external-switch-off-at-power-on-closed-the-mosfets) | External switch off at power-on closed the MOSFETs | Power | Seplos | Fixed |
 | [46](#46-inverter-can-silent-for-5-s-after-a-start) | Inverter CAN silent for 5 s after a start | Inverter CAN | Seplos | Deliberate difference |
 | [47](#47-the-auto-forced-output-switch-cannot-be-set) | The "Auto forced output" switch cannot be set | Power | Seplos | Open |
@@ -199,8 +193,8 @@ with no current. Any offset counts as charge or discharge all the time.
 
 **What OpenSeplos does.** The current has Seplos's zero-current calibration
 (Modbus 0x150D, now bounded: entry 33). The estimator also learns its
-count's error from one full charge to the next as a standby drain
-(entry 26), whatever its cause.
+count's error from one full charge to the next as a standby drain,
+whatever its cause.
 
 Seplos: `coulomb_counter_update()`
 
@@ -212,7 +206,7 @@ divides with truncation. Over thousands of steps the lost fractions bias
 the SOC.
 
 **What OpenSeplos does.** The count goes into the SOC in exact fixed-point
-steps (entry 26).
+steps.
 
 Seplos: `coulomb_counter_update()`
 
@@ -517,47 +511,6 @@ Seplos's.
 
 Code: `comms/modbus/pcs.rs` · Seplos: V1.5D `protocol_table` (data), `protocol_scheduler()` (query), `modbus_read_handler()` (0x1800 read)
 
-### 26. The SOC count reads high by the standby drain
-**Status:** Fixed · **Area:** SOC estimator · **Origin:** OpenSeplos
-
-**What happened.** The estimator counted only the measured pack current.
-That current is 0 at rest (the 0.4 A dead band), and the BMS's own supply
-never passes the shunt. So from one full charge to the next the count came
-out high: on the development pack by about 1.0-1.4 Ah a day, about 0.4 %
-of SOC a day. The first full charge under OpenSeplos found the SOC at 100 %
-while 3.3 % more went in. Also, each 200 ms step was rounded to the
-precision of the floating-point SOC (a 50 mA step was lost), and the 0.998
-charge efficiency was also applied to the discharge.
-
-Seplos V1.5D counts a fixed 50 mA standby drain in its discharge counter.
-
-**What OpenSeplos does.** The count goes into the SOC in exact fixed-point
-steps; the efficiency applies to charge only; and a standby drain is
-counted all the time. It starts at V1.5D's 50 mA and is learned at each
-full charge from the count's error (0-300 mA, a moving average over clean
-full-to-full intervals, kept in the EEPROM). It is counted all the time,
-not only at rest: in 41 full-to-full cycles the error followed the time,
-not the time at rest. Replay of the recorded history: the SOC at a full
-charge was 0.54 % high on average before, 0.03 % low after.
-
-Code: `soc/ekf.rs`, `soc/learn.rs`, `soc/system.rs` · Seplos: V1.5D `coulomb_counter_update()` (its 50 mA drain)
-
-### 27. The SOC's hysteresis never built up
-**Status:** Fixed · **Area:** SOC estimator · **Origin:** OpenSeplos
-
-**What happened.** The estimator's voltage hysteresis (up to ±8 mV,
-following the charge throughput) was an integer in µV, and each 200 ms
-step's change was truncated. On a 290 Ah pack, a current below about 13 A
-moved it by less than 1 µV a step, so it stayed at 0. The rest corrections
-ran without it.
-
-**What OpenSeplos does.** The hysteresis is a float. In replays of the
-recorded history, the corrections at rest in the 60-70 % band became
-smaller (on average 2.7 % → 1.9 %), and the SOC after them closer to the
-count.
-
-Code: `soc/ekf.rs` (`track_hysteresis`)
-
 ### 28. No range check on config writes
 **Status:** Fixed · **Area:** Config writes · **Origin:** Seplos
 
@@ -577,7 +530,7 @@ rule. The rules:
   Li-ion high alarm and over-voltage at most 4300 mV; cell under-voltage at
   least 2000 mV, cell under-voltage failure at least 1500 mV; pack limits
   within the cell count times the cell limits; over-current at most 320 A;
-  charge and discharge request currents at most 200 A (entry 44);
+  charge and discharge request currents at most 200 A, the board.s rating;
   over-temperature at most 80 °C (MOSFET 120 °C); under-temperature at
   least -40 °C;
 - the cell over-voltage, pack over-voltage and cell under-voltage
@@ -602,43 +555,6 @@ while a protection or the NTC failure is active clears them.
 entry 22); a written 0 reads back as 1.
 
 Code: `config/apply.rs`, `measure/temp_filter.rs` · Seplos: `temperature_summary()`, `apply_config_changes()`
-
-### 30. The small EEPROM records had one copy
-**Status:** Fixed · **Area:** Storage · **Origin:** OpenSeplos
-
-**What happened.** OpenSeplos keeps its own small records in the EEPROM:
-the settings, the SOC learning (drain, capacity anchor), the balancing
-learner and the charge limit (IR and cold modes, resistance baselines).
-They were written in place, so a power cut during a save lost the record:
-the learning started again, and a torn settings record fell back to the
-defaults (bank mode off, 19200 baud).
-
-**What OpenSeplos does.** Each record is kept twice, each copy ending in a
-sequence number and a CRC. A save goes to the copy not in use, with the
-next number; a start takes the valid copy with the higher number. A save
-cut short at any byte leaves the copy before it, and a save the EEPROM did
-not take is not counted. The two copies are on different EEPROM pages.
-Records from older builds are taken over at the first start and the second
-copy written from them; older builds still read the first copy. Each page
-is written as often as before or less. The full-charge time keeps one copy
-(a lost record only restarts the full-charge request's count).
-
-Code: `storage/copies.rs`, `storage/persist_task.rs`, `storage/settings.rs`, `soc/learn.rs`, `outputs/balance_learn.rs`, `charge/ccl.rs`; the EEPROM map in `storage/history.rs` (`eeprom_map` test)
-
-### 31. Another BMS's frame counted as the inverter's keepalive
-**Status:** Fixed · **Area:** Inverter CAN · **Origin:** OpenSeplos
-
-**What happened.** The pack took CAN frames 0x305 and 0x35E as a sign that
-the inverter is alive (DVCC lowers the limits when the inverter is lost).
-But 0x35E is a BMS's own manufacturer frame: in the emulator another BMS's
-0x35E kept a lost GX looking alive, so the limits never came down. Seplos reads
-no inverter frame at all.
-
-**What OpenSeplos does.** Only 0x305 and 0x307 count (a Victron GX sends
-both about once a second), as in bank mode. An inverter that sends neither
-is never treated as lost, as before for inverters without 0x305.
-
-Code: `comms/can/task.rs` (`process_rx_frame`)
 
 ### 32. Anyone in BLE range could write everything
 **Status:** Fixed · **Area:** BLE · **Origin:** Seplos
@@ -749,20 +665,6 @@ except the charge MOSFET one, and both 0 after 2 s without a good AFE read.
 The `c-limits` build keeps Seplos's limits.
 
 Code: `protection/faults.rs`, `comms/can/limits.rs` (`gate_limits`), `measure/afe.rs` (`STALE`) · Seplos: `update_charge_state()`, `compute_charge_discharge_limits()`, `afe_link_watch()`
-
-### 38. Tasks caught up after a stall
-**Status:** Fixed · **Area:** Robustness · **Origin:** OpenSeplos
-
-**What happened.** After a stall, embassy's `Ticker` ran every missed
-period back to back. Delays counted in passes then ran out without real
-time passing.
-
-**What OpenSeplos does.** The 100 ms pass and the SOC task drop missed
-passes beyond one period (and log it). The 1 ms task catches up at most
-100 ms (its delays count real milliseconds, as Seplos's timer interrupt) and
-drops the rest.
-
-Code: `platform/cadence.rs`, `bms_task.rs`, `soc/system.rs`, `one_ms_task.rs`
 
 ### 39. The heater had no over-temperature interlock
 **Status:** Fixed · **Area:** Heater · **Origin:** Seplos
@@ -879,22 +781,6 @@ limiters and the model (`tools/osettings.py --ccl`). Replay on recordings:
 `cargo ccl-replay`.
 
 Code: `charge/ccl.rs`, `outputs/balance_learn.rs`; test plan `charge/CCL_TESTPLAN.md`, design `comms/can/VICTRON_CVL.md`
-
-### 44. Nothing held the limits to the board's rating
-**Status:** Fixed · **Area:** Charge limit · **Origin:** OpenSeplos
-
-**What happened.** The charge and discharge request currents were the only
-cap on DVCC's CCL and DCL, and nothing kept them within the board's 200 A.
-(Seplos's charge curve caps its CCL at 200 A, but not its DCL.) The limiters
-scaled to the pack could also show more than the hardware carries (on a
-290 Ah pack, 1C is 290 A).
-
-**What OpenSeplos does.** DVCC takes the request currents at most 200 A in
-both directions. A config write with either above 200 A is refused
-(exception 03, entry 28). The 0xA060 block shows each limiter at most the
-request current in force.
-
-Code: `comms/can/limits.rs` (`BOARD_RATED_A`, `dvcc_config`), `config/write.rs` (`Rule::RequestCurrent`), `charge/ccl.rs` (`report`)
 
 ### 45. External switch off at power-on closed the MOSFETs
 **Status:** Fixed · **Area:** Power · **Origin:** Seplos
