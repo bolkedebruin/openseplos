@@ -65,6 +65,7 @@ cargo aliases are in `.cargo/config.toml`:
 ```sh
 cargo test-host                 # host unit tests of the firmware's logic
 cargo test -p bootimage         # the bootloader's formats, slot choice, install plan
+cargo pack-sim                  # the firmware against a simulated pack: adversarial scenarios, safety invariants
 cargo check-fw                  # type-check the firmware (thumbv7m-none-eabi)
 cargo build-fw --release        # build the firmware ELF
 python3 tools/osbl/osbl.py build   # the Rust bootloader: both slots and stage 0, into target/osbl/
@@ -168,7 +169,7 @@ with another `CARGO_HOME`, or take them from CI.
 |---|---|
 | `src/` | the firmware (`src/ARCHITECTURE.md`; Modbus map `src/comms/modbus/REGISTERS.md`; CAN `src/comms/can/PROTOCOLS.md`) |
 | `bootimage/`, `bootloader/` | the bootloader's shared formats (host-tested) and the bootloader itself (`bootloader/DESIGN.md`) |
-| `examples/` | host programs: replays of recorded data, the bank simulator, equivalence checks |
+| `examples/` | host programs: replays of recorded data, the bank and pack simulators (`examples/pack_sim/README.md`), equivalence checks |
 | `tools/` | PC tools: image builder, installer, settings, log reader, battery logger (`tools/batlog/`) |
 | `emulator/` | the board emulator |
 | `testdata/` | test fixtures |
