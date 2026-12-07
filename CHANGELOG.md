@@ -4,14 +4,18 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
-## Unreleased
+## 2.1.0
+
+Firmware 2.1.0, OpenSeplos bootloader 1.1.0 (unchanged). The update image
+is for a pack that runs OpenSeplos; a pack on the Seplos firmware starts
+with the installer pack.
 
 **Firmware.**
 - The state of health is the measured capacity over the rated capacity
   (`src/IMPROVEMENTS.md` 11): the median of the last 7 capacity estimates
   taken between 15 and 45 °C, moving at most 2 % down or 1 % up a month.
   Until three such estimates exist, a cycle model: 20 % lost in 3000
-  equivalent full cycles. It replaces C's 0.1 % per 10 cycles wherever the
+  equivalent full cycles. It replaces Seplos's 0.1 % per 10 cycles wherever the
   SOH goes (Modbus 0x1006, CAN 0x355, the display, BLE, the bank).
 - The cycle count is equivalent full cycles: discharged Ah / rated Ah,
   whole cycles, at most 65000; Seplos counts 1.25 x that, a cycle per 80 %
@@ -77,6 +81,18 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 - The SOC low alarm and protection wait for the first SOC estimate; without
   a capacity record they tripped in the start-up window
   (`src/IMPROVEMENTS.md` 52).
+- Bank mode on RS485: a pack that starts while the bank is paused for an
+  update it did not see (the update failed, so no bootloader traffic
+  follows) waits until the bank talks again, instead of becoming a second
+  master. It waits when, for 2.5 s, it hears other packs answer the PC but
+  no bank traffic; at most 40 s (`src/bank/DESIGN.md`; bank simulator
+  `--rs485 115200 --pc`, seed 108). A single pack is not affected.
+- The bank code logs warnings and errors only; claims and role changes
+  show in the bank status (Modbus 0xA010).
+- Release builds use opt-level "z" with LLVM's machine outliner off: the
+  image is about 11 KB smaller (the default image 192,464 of 217,088 bytes of the app
+  area). The behaviour is unchanged (host tests, the emulator's boot and
+  fault scenarios, the pack simulator).
 
 **Tools.** `osettings.py --learned` shows the state of health and its
 parts (0xA0C0); `osettings.py --in-service YYYY-MM-DD` sets the service
@@ -98,6 +114,8 @@ protections (every protection now fires in 2000 seeds). The emulator's
 fault scenarios add `offset_charge`, `stuck_cell` and `cold_charge`, with
 the probe's faults `fg_offset:N` and `afe_stuck:K`
 (`emulator/ci/fault_battery.json`).
+The firmware update tool is `emulator/bridge/fwupdate.py` (was
+`fake_updater.py`; same options). CI actions run on Node 24.
 
 ## 2.0.0
 
