@@ -21,6 +21,7 @@
 //! | 0xA040..0xA04F | R | what the SOC estimator learned: standby drain, the open interval, capacity estimates and anchor (`soc::learn`; layout at [`reg::SOC_LEARNED`]) |
 //! | 0xA050..0xA05F | R | the state of health: SOH, its source, the measured capacity, the qualified estimates (`soc::soh`; layout at [`reg::SOH`]) |
 //! | 0xA060..0xA0A7 | R | the charge current limit and its limiters, the resistance in use and its learning state (`charge::ccl::report`) |
+//! | 0xA0C0..0xA0EF | R | the state of health's parts: the plateau step, `Q_low`, the anchors, the model, the resistance growth, the confidence (`soc::soh`; layout at [`reg::SOH_PARTS`]); 0xA0DE also W: "in service since" |
 //! | 0xA100..0xA15F | R | balancing and resistance learned per pack (`outputs::balance_learn`; layout at [`reg::LEARNED`]) |
 
 use super::map::openseplos as reg;
@@ -51,6 +52,14 @@ pub fn read(addr: u16, count: u16, data: &mut [u8]) -> Result<usize, u8> {
         let restored = crate::soc::soh::RESTORED.load(Ordering::Relaxed);
         for (k, a) in (addr..end as u16).enumerate() {
             data[2 * k..2 * k + 2].copy_from_slice(&r.word(restored, a - reg::SOH).to_be_bytes());
+        }
+        return Ok(2 * count as usize);
+    }
+    if within(reg::SOH_PARTS, reg::SOH_PARTS_END) {
+        let r = crate::soc::soh::REPORT.get();
+        let restored = crate::soc::soh::RESTORED_F.load(Ordering::Relaxed);
+        for (k, a) in (addr..end as u16).enumerate() {
+            data[2 * k..2 * k + 2].copy_from_slice(&r.part(restored, a - reg::SOH_PARTS).to_be_bytes());
         }
         return Ok(2 * count as usize);
     }
@@ -212,6 +221,8 @@ pub enum Write {
     ColdMode(u8),
     /// 0xA00B: forget the learned resistances.
     ResetResistance,
+    /// 0xA0DE: "in service since", days since 2000 (0 not set).
+    InService(u16),
     /// A system block field (0xA030 + field, or 0xA000 in bank mode): to
     /// the bank's master (`bank_link::queue_write`).
     BankField(u8, u16),
@@ -219,7 +230,7 @@ pub enum Write {
 
 /// An FC10 write of one register: 0xA000 (0..365), 0xA003 (0 or 1),
 /// 0xA006 (`settings::bank_byte_ok`), 0xA007 (0, 2-16), 0xA008 (192 or
-/// 1152), 0xA009 (0-3), 0xA00A (0 or 1), 0xA00B (1), and in bank mode
+/// 1152), 0xA009 (0-3), 0xA00A (0 or 1), 0xA00B (1), 0xA0DE (0-36524), and in bank mode
 /// 0xA031..0xA03C. (Not over BLE: `handler::refuse_on_port`.)
 /// The write, or the exception code (02 for another address or count, 03
 /// for a value out of bounds, 06 while a bank write still waits).
@@ -256,6 +267,9 @@ fn write_in(addr: u16, data: &[u8], bank: &bank_link::Status, busy: bool) -> Res
         reg::COLD_MODE if v <= 1 => Ok(Write::ColdMode(v as u8)),
         reg::RESET_RESISTANCE if v == 1 => Ok(Write::ResetResistance),
         reg::IR_MODE | reg::COLD_MODE | reg::RESET_RESISTANCE => Err(ILLEGAL_DATA_VALUE),
+        // Days since 2000: 0 (not set) or from 2000 to 2099.
+        reg::IN_SERVICE if v <= 36_524 => Ok(Write::InService(v)),
+        reg::IN_SERVICE => Err(ILLEGAL_DATA_VALUE),
         // Field 0 (the layout version) is read only.
         a if bank.on && a > reg::BANK_FIELDS && a < reg::END => bank_write((a - reg::BANK_FIELDS) as u8, v),
         _ => Err(ILLEGAL_DATA_ADDRESS),
@@ -399,7 +413,7 @@ mod tests {
         use crate::soc::soh::{Report, Soh, REPORT, RESTORED};
         let mut s = Soh::new(29_000);
         for (k, mah) in [280_000, 282_000, 279_000].into_iter().enumerate() {
-            s.estimate(mah, 290_000, 180, 230, Some(1000 + k as u32));
+            s.estimate(mah, 290_000, 180, 230, 800, Some(1000 + k as u32));
         }
         REPORT.set(Report::new(&s, crate::soc::soh::equivalent_cycles(5213, 29_000), Some(1000 + 86_400)));
         RESTORED.store(2, Ordering::Relaxed);
@@ -414,6 +428,43 @@ mod tests {
         assert_eq!(read(0xA05F, 1, &mut d), Ok(2));
         REPORT.set(Report::DEFAULT);
         RESTORED.store(0, Ordering::Relaxed);
+    }
+
+    /// The SOH's parts (0xA0C0): the published report, within its block;
+    /// 0xA0DE ("in service since") is the one word written.
+    #[test]
+    fn read_the_soh_parts() {
+        let _l = crate::shared::test_statics(); // soh::REPORT, RESTORED_F
+        use crate::soc::soh::{Report, Soh, REPORT, RESTORED_F};
+        use crate::soc::step::Done;
+        let mut s = Soh::new(29_000);
+        for k in 0..3 {
+            s.step_done(&Done { q_top: 340 + k, temp_01c: 200, current_da: 75 }, Some(1000 + k as u32), 988);
+        }
+        s.f.cal.in_service = 9000;
+        s.f.band_base[2] = 1189;
+        let mut r = Report::new(&s, 179, Some(1000 + 86_400));
+        r.confidence = 0x22;
+        r.growth.band[2] = 1050;
+        REPORT.set(r);
+        RESTORED_F.store(2, Ordering::Relaxed);
+        let mut d = [0u8; 96];
+        assert_eq!(read(0xA0C0, 0x30, &mut d), Ok(96));
+        let w = |k: usize| u16::from_be_bytes([d[2 * k], d[2 * k + 1]]);
+        // The target: the prior (988 - 351) + the median 351 (at 25 °C).
+        assert_eq!((w(0), w(1), w(3), w(5), w(8), w(9), w(0xA), w(0xB)), (1, 28_652, 3, 0, 200, 75, 0, 3));
+        assert_eq!((w(0x1D), w(0x1E), w(0x1F), w(0x22), w(0x2A)), (0x22, 9000, 2, 1050, 1189));
+        assert_eq!(read(0xA0EF, 1, &mut d), Ok(2));
+        for (a, n) in [(0xA0EF, 2), (0xA0BF, 2), (0xA0F0, 1)] {
+            assert_eq!(read(a, n, &mut d), Err(ILLEGAL_DATA_ADDRESS), "{a:#x} n={n}");
+        }
+        REPORT.set(Report::DEFAULT);
+        RESTORED_F.store(0, Ordering::Relaxed);
+        let off = bank_link::Status::default();
+        assert_eq!(write_in(0xA0DE, &[0x23, 0x28], &off, false), Ok(Write::InService(9000)));
+        assert_eq!(write_in(0xA0DE, &[0, 0], &off, false), Ok(Write::InService(0)));
+        assert_eq!(write_in(0xA0DE, &[0x8E, 0xAD], &off, false), Err(ILLEGAL_DATA_VALUE));
+        assert_eq!(write_in(0xA0DD, &[0, 1], &off, false), Err(ILLEGAL_DATA_ADDRESS));
     }
 
     #[test]

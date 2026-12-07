@@ -430,22 +430,26 @@ async fn restore_from_rtc(i2c: &mut I2cBitBang<'static>) {
     }
     // The SOH record (`soc::soh`), before any task sends the SOH: the
     // measured one from the start, not the cycle model's for a second.
-    if let Some(rec) = openseplos::storage::persist_task::soh_at_boot(i2c).await {
+    if let Some((rec, f)) = openseplos::storage::persist_task::soh_at_boot(i2c).await {
         let rated = BMS_CONFIG.with(|c| c.rated_capacity_ah100);
         use openseplos::soc::soh::{Restore, Soh, Source};
-        let (s, kind) = Soh::restored(rec.as_ref(), rated);
-        if let (soh, Source::Measured) = s.reported(0) {
+        let (mut s, kind) = Soh::restored(rec.as_ref(), rated);
+        let fkind = s.with_features(f.as_ref());
+        if let (soh, Source::Measured | Source::Step) = s.reported(0) {
             BMS_RUNTIME.with(|rt| rt.soh_permille = soh);
         }
+        let name = |k: Restore| match k {
+            Restore::NoRecord => "none",
+            Restore::Restored => "restored",
+            Restore::OtherRating => "for another rated capacity, not used",
+        };
         defmt::info!(
-            "SOH record: {=str}, {} qualified capacity estimates, measured SOH {}‰ (0: not yet)",
-            match kind {
-                Restore::NoRecord => "none",
-                Restore::Restored => "restored",
-                Restore::OtherRating => "for another rated capacity, not used",
-            },
+            "SOH record: {=str}, {} qualified capacity estimates, measured SOH {}‰ (0: not yet); features {=str}, {} step results",
+            name(kind),
             s.qualified,
-            s.measured
+            s.measured,
+            name(fkind),
+            s.f.top_n
         );
     }
 }

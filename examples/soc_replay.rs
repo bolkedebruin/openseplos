@@ -50,6 +50,18 @@
 //! recording's. A data gap (no current for over `--gap-s`, default 300 s:
 //! the current is held over it) in an estimate's span is shown.
 //!
+//! The plateau step (`soc::step`, summary "SOH: plateau step"): every run
+//! (the full anchor, the result or why it was aborted), `Q_top` as
+//! measured and at 25 °C with the run's temperature and current, the
+//! `Q_top`/`Q_low` rings, the fused capacity and the SOH every 30 days, and
+//! at the end the statistics the design asks for: the results' median and
+//! robust spread, a least-squares fit of `Q_top` on temperature and
+//! current (to refit `step::K_T_PERMILLE_PER_C`), the fused capacity's
+//! range after the first `Q_low` calibration. `--step-mv` replaces the
+//! threshold (`step::STEP_MV`); `--drop-gap-estimates` keeps the capacity
+//! estimates that span a recording gap (over `--gap-s`) out of the SOH, as
+//! the firmware, which counts without gaps, would never have them.
+//!
 //! Output: CSV on stdout every `--every` seconds, summary on stderr.
 
 use std::io::{self, BufRead, Write};
@@ -192,6 +204,9 @@ fn main() {
     let gap_s = arg("--gap-s", 300.0);
     // As the firmware: the EKF syncs to 100 % when the latch sets.
     let latch_sync = !args.iter().any(|a| a == "--no-latch-sync");
+    let step_mv = arg("--step-mv", openseplos::soc::step::STEP_MV as f64) as i16;
+    let step_debug = args.iter().any(|a| a == "--step-debug");
+    let drop_gap = args.iter().any(|a| a == "--drop-gap-estimates");
 
     // Load (t, topic, value) events: MQTT values and decoded Modbus replies.
     let mut ev: Vec<(f64, String, f64)> = Vec::new();
@@ -224,7 +239,16 @@ fn main() {
     if let Some(v) = args.iter().position(|a| a == "--r-v").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
         sys.ekf.measurement_noise.voltage = v;
     }
+    sys.step.step_mv = step_mv;
     let mut started = false;
+    // The plateau step: results (t, Q_top raw Ah, T °C, I A, Q_top at
+    // 25 °C Ah), the SOH every 30 days, the fused capacity (t, Ah, source)
+    // after each change, the reported SOH's largest move per day.
+    let mut steps: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    let mut fused: Vec<(f64, f64, openseplos::soc::soh::Source)> = Vec::new();
+    let mut first_cal: Option<f64> = None;
+    let mut next_month = 0.0f64;
+    let (mut soh_day, mut soh_day_t, mut soh_max_move) = (0u16, 0.0f64, 0u16);
     // SOH: the discharge counted (Ah), the longest gap in the current
     // since the last anchor (s), the estimates (t, Ah, t_min, t_max,
     // qualified, gap s).
@@ -336,6 +360,8 @@ fn main() {
             if latch_sync {
                 sys.cells_full(was_latched);
             }
+            let depth_before = sys.step.depth();
+            let bins_before = sys.step.bins();
             let r = sys.update((i * 1000.0).round() as i32, cell_mv, temp01, 1000);
             // A step to 100 % beyond what the current explains: a full sync.
             let expected = prev_soc + i / 3600.0 / cap_ah * 1000.0;
@@ -349,7 +375,69 @@ fn main() {
             let total_10ah = (discharged_ah / 10.0).clamp(0.0, 65_535.0) as u16;
             let qualified = sys.soh.qualified;
             let cycles = openseplos::soc::soh::equivalent_cycles(total_10ah, rated_ah100);
+            if r.capacity_updated && drop_gap && span_gap > gap_s {
+                sys.drop_estimate();
+                eprintln!("  t={:.0} capacity estimate {:.1} Ah across a {:.0} s gap: not given to the SOH", t, sys.capacity.last_estimate_mah as f64 / 1000.0, span_gap);
+            }
+            let anchored = sys.capacity.full_anchor;
+            let step_ev = sys.step_pending;
             soh_report = sys.health(Some((t - UNIX_2000) as u32), cycles);
+            if anchored {
+                eprintln!("  t={:.0} step: the capacity learning's full anchor ({:.1} °C)", t, tc);
+            }
+            if let Some(e) = step_ev {
+                use openseplos::soc::step::Event;
+                let ah = |p: u16| p as f64 * cap_ah / 1000.0;
+                match e {
+                    Event::Done(d) => {
+                        let c = openseplos::soc::step::corrected(d.q_top, d.temp_01c);
+                        eprintln!(
+                            "  t={:.0} step: Q_top {:.1} Ah ({:.1} Ah at 25 °C), {:.1} °C, {:.1} A",
+                            t, ah(d.q_top), ah(c), d.temp_01c as f64 / 10.0, d.current_da as f64 / 10.0
+                        );
+                        steps.push((t, ah(d.q_top), d.temp_01c as f64 / 10.0, d.current_da as f64 / 10.0, ah(c)));
+                    }
+                    Event::Aborted(why) => {
+                        eprintln!("  t={:.0} step: aborted, {:?} at {} ‰ ({:.1} °C)", t, why, depth_before, tc);
+                        if step_debug {
+                            let b: Vec<String> = bins_before.iter().map(|&v| if v == i16::MIN { "-".into() } else { v.to_string() }).collect();
+                            eprintln!("      bins (newest first): {}", b.join(" "));
+                        }
+                    }
+                }
+            }
+            {
+                let st = &soh_report.state;
+                if first_cal.is_none() && st.f.low_n > 0 {
+                    first_cal = Some(t);
+                }
+                if let Some((c, src)) = st.target_raw() {
+                    let ah = c as f64 * cap_ah / 1000.0;
+                    if fused.last().map_or(true, |f| (f.1 - ah).abs() > 1e-6 || f.2 != src) {
+                        fused.push((t, ah, src));
+                    }
+                }
+                if t >= next_month {
+                    let q = st.f.q_low();
+                    eprintln!(
+                        "  t={:.0} month: SOH {:.1} % ({:?}), target {}, Q_top median {} (n {}), Q_low {} ({}), anchors {} (n {}), model {:.1} % (calendar {:.1} %, {:.0} days)",
+                        t, soh_report.soh as f64 / 10.0, soh_report.source,
+                        st.target_raw().map_or("none".into(), |x| format!("{:.1} Ah", x.0 as f64 * cap_ah / 1000.0)),
+                        st.f.top_median().map_or("none".into(), |x| format!("{:.1} Ah", x as f64 * cap_ah / 1000.0)), st.f.top_n,
+                        q.map_or("none".into(), |x| format!("{:.1} Ah", x.0 as f64 * cap_ah / 1000.0)),
+                        q.map_or("-".into(), |x| if x.1 == 0 { "prior".to_string() } else { format!("{} calibrations", x.1) }),
+                        st.anchor_median().map_or("none".into(), |x| format!("{:.1} Ah", x as f64 * cap_ah / 1000.0)), st.n,
+                        soh_report.model as f64 / 10.0, soh_report.calendar as f64 / 10.0, st.f.cal.age_eff_mh() as f64 / 24_000.0
+                    );
+                    next_month = t + 30.0 * 86_400.0;
+                }
+                if t - soh_day_t >= 86_400.0 {
+                    if soh_day != 0 {
+                        soh_max_move = soh_max_move.max(soh_report.soh.abs_diff(soh_day));
+                    }
+                    (soh_day, soh_day_t) = (soh_report.soh, t);
+                }
+            }
             if r.capacity_updated {
                 let (tmin, tmax) = sys.capacity.last_span_temp;
                 let q = sys.soh.qualified != qualified;
@@ -590,10 +678,10 @@ fn main() {
         // The firmware counts without gaps: the same estimates without
         // those across a recording gap, through the SOH again.
         let mut clean = openseplos::soc::soh::Soh::new(rated_ah100);
-        for (t, ah, lo, hi, _, gap) in soh_est.iter().filter(|e| e.5 <= gap_s) {
+        for (t, ah, lo, hi, _, _) in soh_est.iter().filter(|e| e.5 <= gap_s) {
             let now = Some((t - UNIX_2000) as u32);
             clean.tick(now);
-            clean.estimate((ah * 1000.0) as i32, cap_mah, (lo * 10.0).round() as i16, (hi * 10.0).round() as i16, now);
+            clean.estimate((ah * 1000.0) as i32, cap_mah, (lo * 10.0).round() as i16, (hi * 10.0).round() as i16, 1000, now);
         }
         clean.tick(Some((t - UNIX_2000) as u32));
         let (soh, src) = clean.reported(r.cycle_model);
@@ -606,6 +694,64 @@ fn main() {
         for (t, ah, lo, hi, q, gap) in &soh_est {
             eprintln!("    t={:.0} {:.1} Ah, {:.1}..{:.1} °C, gap {:.0} s{}", t, ah, lo, hi, gap, if *q { "" } else { "  (not qualified)" });
         }
+    }
+    {
+        let st = &sys.step;
+        eprintln!(
+            "SOH: plateau step (threshold {} mV): {} runs started (to the first bin), {} completed, aborted: {} recharge, {} temperature, {} timeout, {} no crossing",
+            st.step_mv, st.started, st.completed, st.aborted[0], st.aborted[1], st.aborted[2], st.aborted[3]
+        );
+        let stat = |v: &mut Vec<f64>| -> (f64, f64, f64) {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = v.len();
+            let med = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+            let mean = v.iter().sum::<f64>() / n as f64;
+            let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+            let mut dev: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
+            dev.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (med, 1.4826 * dev[n / 2], sd)
+        };
+        if !steps.is_empty() {
+            let (m, r, sd) = stat(&mut steps.iter().map(|x| x.1).collect());
+            let (mc, rc, sdc) = stat(&mut steps.iter().map(|x| x.4).collect());
+            eprintln!("  Q_top as measured: n {}, median {:.1} Ah, robust sd {:.1} Ah ({:.1} %), sd {:.1} Ah", steps.len(), m, r, r / cap_ah * 100.0, sd);
+            eprintln!("  Q_top at 25 °C:    median {:.1} Ah, robust sd {:.1} Ah ({:.1} %), sd {:.1} Ah", mc, rc, rc / cap_ah * 100.0, sdc);
+            if steps.len() >= 4 {
+                // Least squares Q = a + b (T - 25) + c (I - mean I).
+                let n = steps.len() as f64;
+                let im = steps.iter().map(|x| x.3).sum::<f64>() / n;
+                let (mut s11, mut s12, mut s22, mut s1y, mut s2y, mut sy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                let (mut st1, mut st2) = (0.0, 0.0);
+                for x in &steps {
+                    let (a, b, y) = (x.2 - 25.0, x.3 - im, x.1);
+                    s11 += a * a; s12 += a * b; s22 += b * b; s1y += a * y; s2y += b * y; sy += y; st1 += a; st2 += b;
+                }
+                // Centre the columns.
+                let (s11, s12, s22) = (s11 - st1 * st1 / n, s12 - st1 * st2 / n, s22 - st2 * st2 / n);
+                let (s1y, s2y) = (s1y - st1 * sy / n, s2y - st2 * sy / n);
+                let det = s11 * s22 - s12 * s12;
+                let slope_t = if s11 > 0.0 { s1y / s11 } else { f64::NAN };
+                if det.abs() > 1e-9 {
+                    let b = (s1y * s22 - s2y * s12) / det;
+                    let c = (s2y * s11 - s1y * s12) / det;
+                    eprintln!("  fit: {:+.2} Ah per °C, {:+.2} Ah per A (temperature alone: {:+.2} Ah per °C = {:+.2} ‰ of rated per °C; the firmware's K_T {} ‰)",
+                        b, c, slope_t, slope_t / cap_ah * 1000.0, openseplos::soc::step::K_T_PERMILLE_PER_C);
+                }
+            }
+        }
+        if let Some(t0) = first_cal {
+            let after: Vec<f64> = fused.iter().filter(|f| f.0 >= t0).map(|f| f.1).collect();
+            let (lo, hi) = after.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+            eprintln!("  fused capacity after the first Q_low calibration (t={:.0}): {:.1}..{:.1} Ah ({} changes)", t0, lo, hi, after.len());
+        } else {
+            eprintln!("  no Q_low calibration (no anchor estimate spanning 50 % with 3 Q_tops before it)");
+        }
+        for (t, ah, src) in &fused {
+            eprintln!("    t={:.0} target {:.1} Ah ({:?})", t, ah, src);
+        }
+        eprintln!("  the reported SOH's largest move in a day: {:.1} %", soh_max_move as f64 / 10.0);
+        let r = &soh_report;
+        eprintln!("  end: SOH {:.1} % ({:?}), confidence {:#06x}, model {:.1} %", r.soh as f64 / 10.0, r.source, r.confidence, r.model as f64 / 10.0);
     }
     if stats.0 > 0 {
         eprintln!(

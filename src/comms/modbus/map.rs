@@ -212,9 +212,9 @@ pub mod openseplos {
     pub const SOC_LEARNED_END: u16 = 0xA050;
     /// R: the state of health (`soc::soh::Report::word`), 0xA050..
     /// [`SOH_END`]: version; the SOH reported (0.1 %, as 0x1006), its source
-    /// (0 the cycle model, 1 measured), the cycle model's SOH, the measured
-    /// SOH (0 not yet); the measured capacity (the median, Ah x 100, 0
-    /// none), qualified estimates, estimates in the median, estimates not
+    /// (0 the model, 1 the anchor estimates, 2 the plateau step), the cycle
+    /// model's SOH, the measured SOH (0 not yet); the anchor estimates'
+    /// capacity (their span-weighted median, Ah x 100, 0 none), qualified estimates, estimates in the median, estimates not
     /// qualified (temperature); the last qualified estimate (Ah x 100), its
     /// span's lowest temperature (0.1 °C, i16, 0x8000 none), days since it
     /// (0xFFFF none); 0 (was the equivalent full cycles, now 0x1007's
@@ -227,6 +227,17 @@ pub mod openseplos {
     /// all 0 while DVCC does not run (and with `c-limits`).
     pub const CCL: u16 = 0xA060;
     pub const CCL_END: u16 = CCL + crate::charge::ccl::REPORT_LEN as u16;
+    /// R: the state of health's parts (`soc::soh::Report::part`, layout in
+    /// REGISTERS.md "State of health: its parts"), 0xA0C0..[`SOH_PARTS_END`]:
+    /// the plateau step's results and `Q_low`, the anchors' weighted
+    /// median, the model (calendar, cycles), the resistance growth, the
+    /// confidence word. One word written: [`IN_SERVICE`].
+    pub const SOH_PARTS: u16 = 0xA0C0;
+    pub const SOH_PARTS_END: u16 = SOH_PARTS + crate::soc::soh::PARTS_LEN;
+    /// R/W: "in service since" (days since 2000-01-01, 0 not set; at most
+    /// today): the calendar model's age before this build's first start.
+    pub const IN_SERVICE: u16 = SOH_PARTS + 0x1E;
+    const _: () = assert!(CCL_END <= SOH_PARTS && SOH_PARTS_END <= LEARNED);
     /// R: balancing learned per pack (`outputs::balance_learn`), 0xA100..
     /// [`LEARNED_END`]: version, cells, resistance windows, knee charges,
     /// pairs, balance current (mA), last knee charge (RTC s since 2000, u32

@@ -695,6 +695,8 @@ pub fn reset_resistance(learner: &mut crate::outputs::balance_learn::Learner) ->
     BASELINE.set([UNKNOWN_I16; MAX_CELLS]);
     REPORT.set(*learner.learned());
     SAVE_REQ.store(true, Ordering::Release);
+    // The SOH's resistance baselines go too (`soc::aging`).
+    crate::soc::soh::RESISTANCE_RESET.store(true, Ordering::Release);
     true
 }
 /// The record was read at start-up (the persist task): the CAN task may

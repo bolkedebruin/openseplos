@@ -104,6 +104,11 @@ pub struct CapacityTracker {
     span_temp: (i16, i16),
     /// That span of the last accepted estimate (`soc::soh` qualifies it).
     pub last_span_temp: (i16, i16),
+    /// The SOC between the two anchors of the last accepted estimate, ‰
+    /// (`soc::soh` weighs it by this).
+    pub last_span_permille: i16,
+    /// A full anchor was taken in the last update (`soc::step` arms on it).
+    pub full_anchor: bool,
 }
 
 impl CapacityTracker {
@@ -124,7 +129,14 @@ impl CapacityTracker {
             full_ms: 0,
             span_temp: (i16::MAX, i16::MIN),
             last_span_temp: (i16::MAX, i16::MIN),
+            last_span_permille: 0,
+            full_anchor: false,
         }
+    }
+
+    /// The charge counted so far, µAh (only differences mean something).
+    pub fn charge_uah(&self) -> i64 {
+        self.charge_uah
     }
 
     /// The pack's temperature now (0.1 °C), for the span of the next
@@ -167,11 +179,13 @@ impl CapacityTracker {
         // load dip near the end of bulk took the anchor early, and it stayed
         // (latched until a discharge) for the next estimate.
         let mut new_estimate = None;
+        self.full_anchor = false;
         let tail_ma = self.nominal_mah / 20;
         if cell_voltage_mv >= FULL_ANCHOR_MV && current_ma > 0 && current_ma < tail_ma {
             self.full_ms = self.full_ms.saturating_add(dt_ms);
             if !self.at_full && self.full_ms >= FULL_HOLD_MS {
                 self.at_full = true;
+                self.full_anchor = true;
                 let full = Anchor { soc_permille: 1000, charge_uah: self.charge_uah };
                 if let Some(prev) = self.last_anchor {
                     new_estimate = self.try_estimate(prev, full);
@@ -245,6 +259,7 @@ impl CapacityTracker {
         // EMA filter
         self.last_estimate_mah = estimated_mah;
         self.last_span_temp = self.span_temp;
+        self.last_span_permille = delta_soc;
         self.capacity_mah = ((self.capacity_mah as i64 * (1000 - EMA_WEIGHT) as i64
             + estimated_mah as i64 * EMA_WEIGHT as i64)
             / 1000) as i32;

@@ -24,7 +24,9 @@ use crate::soc::capacity::{AnchorState, CapacityTracker};
 use crate::config::types::BmsRuntimeState;
 use crate::soc::ekf::SocEkf;
 use crate::soc::learn::{self, DrainLearner, Record};
+use crate::soc::aging::{self, ResistanceIn};
 use crate::soc::soh::{self, Soh};
+use crate::soc::step::{self, StepTracker};
 
 /// What one [`SocSystem::update`] gives.
 #[derive(Clone, Copy, Debug)]
@@ -56,9 +58,23 @@ pub struct SocSystem {
     pub learn: DrainLearner,
     /// The SOH from the measured capacity (`soc::soh`).
     pub soh: Soh,
-    /// A capacity estimate (mAh) and its span's temperatures, for the SOH
-    /// at the next [`Self::health`].
-    soh_pending: Option<(i32, (i16, i16))>,
+    /// A capacity estimate (mAh), its span's temperatures and its SOC
+    /// span (‰), for the SOH at the next [`Self::health`].
+    soh_pending: Option<(i32, (i16, i16), i16)>,
+    /// The plateau step (`soc::step`) and its last event, for the SOH at
+    /// the next [`Self::health`].
+    pub step: StepTracker,
+    pub step_pending: Option<step::Event>,
+    /// No step samples now (`charge::ccl::learning_paused`, a stale AFE):
+    /// the task sets it before [`Self::update`].
+    pub paused: bool,
+    /// The resistance growth's run state (`soc::aging`; the baselines are
+    /// in the SOH's features).
+    pub growth: aging::Growth,
+    /// The features record was restored at this start (confidence bit 8),
+    /// and the calendar clock's time at its last save.
+    f_restored: bool,
+    cal_saved_at: u32,
     /// The cells-full latch (runtime+0xDE bit4) at the last update.
     latched: bool,
     /// Something learned changed since the last [`Self::take_save`].
@@ -76,6 +92,12 @@ impl SocSystem {
             learn: DrainLearner::new(),
             soh: Soh::new((nominal_capacity_mah / 10).clamp(0, u16::MAX as i32) as u16),
             soh_pending: None,
+            step: StepTracker::new(),
+            step_pending: None,
+            paused: false,
+            growth: aging::Growth::new(),
+            f_restored: false,
+            cal_saved_at: 0,
             latched: false,
             save: false,
         }
@@ -126,7 +148,23 @@ impl SocSystem {
         let learned = self.capacity.update_counted(current_ma, counted_ua, cell_voltage_mv, rest_ocv, dt_ms);
         if let Some(capacity_mah) = learned {
             self.ekf.params.capacity_mah = capacity_mah;
-            self.soh_pending = Some((self.capacity.last_estimate_mah, self.capacity.last_span_temp));
+            self.soh_pending = Some((self.capacity.last_estimate_mah, self.capacity.last_span_temp, self.capacity.last_span_permille));
+        }
+        // The plateau step, on the same count and the EKF's open-circuit
+        // voltage.
+        let si = step::Input {
+            full_anchor: self.capacity.full_anchor,
+            cell_mv: cell_voltage_mv,
+            charge_uah: self.capacity.charge_uah(),
+            current_ma,
+            ocv_mv: self.ekf.rest_ocv_mv(cell_voltage_mv, current_ma),
+            temp_01c,
+            dt_ms,
+            paused: self.paused,
+            nominal_mah: self.capacity_nominal_mah(),
+        };
+        if let Some(e) = self.step.update(&si) {
+            self.step_pending = Some(e);
         }
         if learned.is_some() || core::mem::take(&mut self.learn.changed) {
             self.save = true;
@@ -197,26 +235,75 @@ impl SocSystem {
         self.ekf.params.drain_ma = self.learn.drain_ma;
     }
 
-    /// The SOH record read at start-up (`soc::soh`): in force if it is for
-    /// this rated capacity.
-    pub fn restore_soh(&mut self, rec: Option<&Soh>) -> soh::Restore {
+    /// The SOH records read at start-up (`soc::soh`: v1, features): in
+    /// force if they are for this rated capacity; what was found of each.
+    pub fn restore_soh(&mut self, rec: Option<&Soh>, f: Option<&(u16, soh::Features)>) -> (soh::Restore, soh::Restore) {
         let (s, kind) = Soh::restored(rec, self.soh.rated_ah100);
         self.soh = s;
-        kind
+        let fk = self.soh.with_features(f);
+        self.f_restored = fk == soh::Restore::Restored;
+        self.cal_saved_at = self.soh.f.cal.at;
+        (kind, fk)
+    }
+
+    /// Forget the capacity estimate of the last [`Self::update`] before the
+    /// SOH takes it (a replay: an estimate across a recording gap).
+    pub fn drop_estimate(&mut self) {
+        self.soh_pending = None;
+    }
+
+    /// The resistance as the charge limit's model and the learner report
+    /// it (`soc::aging::ResistanceIn`), before [`Self::health`]: a band
+    /// newly believed takes its baseline.
+    pub fn resistance(&mut self, r: &ResistanceIn) {
+        if self.growth.update(&mut self.soh.f.band_base, r) {
+            self.soh.f_changed = true;
+        }
+    }
+
+    /// The learned resistances were forgotten (Modbus 0xA00B): so are the
+    /// baselines.
+    pub fn reset_resistance(&mut self) {
+        self.growth.reset(&mut self.soh.f.band_base);
+        self.soh.f_changed = true;
+    }
+
+    /// "In service since" (days since 2000, 0 unset; Modbus 0xA0DE).
+    pub fn in_service(&mut self, days: u16) {
+        self.soh.f.cal.in_service = days;
+        self.soh.f_changed = true;
     }
 
     /// The SOH after the last [`Self::update`], at RTC time `now` (s since
     /// 2000, None: not known), with the cycle count (rt+0x0E,
-    /// [`soh::equivalent_cycles`]) for the cycle model: a new capacity
-    /// estimate goes in (qualified or not), the measured SOH moves toward
-    /// its target.
+    /// [`soh::equivalent_cycles`]) for the model: a new capacity estimate
+    /// goes in (qualified or not), a step result or abort, the calendar
+    /// clock counts, the measured SOH moves toward its target.
     pub fn health(&mut self, now: Option<u32>, cycles: u16) -> soh::Report {
         let nominal = self.capacity_nominal_mah();
-        if let Some((mah, (t_min, t_max))) = self.soh_pending.take() {
-            self.soh.estimate(mah, nominal, t_min, t_max, now);
+        let model = soh::model(soh::cycle_model(cycles), aging::calendar_loss(self.soh.f.cal.age_eff_mh()));
+        if let Some((mah, (t_min, t_max), span)) = self.soh_pending.take() {
+            self.soh.estimate(mah, nominal, t_min, t_max, span, now);
+        }
+        match self.step_pending.take() {
+            Some(step::Event::Done(d)) => self.soh.step_done(&d, now, model),
+            Some(step::Event::Aborted(_)) => self.soh.step_aborted(),
+            None => {}
+        }
+        if let Some(t) = now {
+            let cal = &mut self.soh.f.cal;
+            if cal.advance(t, self.ekf.temp_01c, self.ekf.state.soc_permille) && cal.at.wrapping_sub(self.cal_saved_at) >= 86_400 {
+                self.cal_saved_at = cal.at;
+                self.soh.f_changed = true;
+            }
         }
         self.soh.tick(now);
-        soh::Report::new(&self.soh, cycles, now)
+        let mut r = soh::Report::new(&self.soh, cycles, now);
+        r.growth = self.growth.report(&self.soh.f.band_base);
+        r.rising_cells = self.growth.now.rising_cells;
+        r.step = soh::StepNow { phase: self.step.phase as u8, depth: self.step.depth().clamp(0, u16::MAX as i32) as u16, aborted: self.step.aborted };
+        r.confidence = self.soh.confidence(now, r.growth.summary, r.rising_cells, self.f_restored);
+        r
     }
 
     /// The rated capacity the SOH is relative to, mAh.
@@ -224,9 +311,9 @@ impl SocSystem {
         self.soh.rated_ah100 as i32 * 10
     }
 
-    /// The SOH record changed: save it.
-    pub fn take_soh_save(&mut self) -> bool {
-        core::mem::take(&mut self.soh.changed)
+    /// The SOH records changed: save them (v1, features).
+    pub fn take_soh_save(&mut self) -> (bool, bool) {
+        (core::mem::take(&mut self.soh.changed), core::mem::take(&mut self.soh.f_changed))
     }
 
     /// Something learned changed (or a clean record was consumed): save the
@@ -381,12 +468,13 @@ mod hal_task {
             }
         });
 
-        // The SOH record `main` read (`soc::soh`); a failed read: nothing
+        // The SOH records `main` read (`soc::soh`); a failed read: nothing
         // saved this run.
         let soh_loaded = match crate::soc::soh::take_restore() {
-            Some(rec) => {
-                let kind = sys.restore_soh(rec.as_ref());
+            Some((rec, f)) => {
+                let (kind, fkind) = sys.restore_soh(rec.as_ref(), f.as_ref());
                 crate::soc::soh::RESTORED.store(kind as u8, core::sync::atomic::Ordering::Release);
+                crate::soc::soh::RESTORED_F.store(fkind as u8, core::sync::atomic::Ordering::Release);
                 true
             }
             None => false,
@@ -424,10 +512,35 @@ mod hal_task {
             if sys.take_save() && restored {
                 crate::soc::learn::SAVE_REQ.store(true, core::sync::atomic::Ordering::Release);
             }
-            if sys.take_soh_save() && soh_loaded {
+            let (v1, f) = sys.take_soh_save();
+            if v1 && soh_loaded {
                 crate::soc::soh::SAVE_REQ.store(true, core::sync::atomic::Ordering::Release);
             }
+            if f && soh_loaded {
+                crate::soc::soh::SAVE_F_REQ.store(true, core::sync::atomic::Ordering::Release);
+            }
         }
+    }
+
+    /// What the SOH needs from outside the SOC task, before its step: the
+    /// resistance the charge limit believes (`charge::ccl::REPORT`, the
+    /// learner's `balance_learn::REPORT`), a reset of it (Modbus 0xA00B),
+    /// "in service since" (0xA0DE, at most today).
+    fn health_inputs(sys: &mut SocSystem, now: Option<u32>) {
+        use core::sync::atomic::Ordering;
+        if crate::soc::soh::RESISTANCE_RESET.swap(false, Ordering::AcqRel) {
+            sys.reset_resistance();
+        }
+        let req = crate::soc::soh::IN_SERVICE_REQ.swap(0, Ordering::AcqRel);
+        if req != 0 {
+            let days = req as u16;
+            if now.is_none_or(|t| days as u32 <= t / 86_400) {
+                sys.in_service(days);
+            }
+        }
+        let l = crate::outputs::balance_learn::REPORT.with(|l| (l.r_abs_seq, l.r_abs_fresh, l.r_abs_count));
+        let r = crate::charge::ccl::REPORT.with(|w| crate::soc::aging::resistance_in(w, l.0, l.1, l.2));
+        sys.resistance(&r);
     }
 
     /// One 200 ms step of the SOC task.
@@ -450,6 +563,9 @@ mod hal_task {
             defmt::info!("SOC from OCV after a config reload: {}mV → {}‰", avg_mv, sys.ekf.state.soc_permille);
         }
         sys.cells_full({ runtime.shutdown_flags } & crate::config::status_bits::shutdown::CELLS_FULL != 0);
+        // The plateau step takes no samples while the resistance learning
+        // would not (a failure, a protection, a stale AFE).
+        sys.paused = crate::measure::afe::STALE.load(core::sync::atomic::Ordering::Relaxed) || crate::charge::ccl::learning_paused(runtime);
         let result = sys.update(current_ma, avg_mv, temp_01c, 200);
         POLARIZATION.store(polarization_word(&sys.ekf, current_ma), core::sync::atomic::Ordering::Relaxed);
 
@@ -463,9 +579,22 @@ mod hal_task {
         runtime.cycles = cycles;
         let qualified = sys.soh.qualified;
         let now = crate::storage::full_charge::epoch_secs(&crate::storage::rtc::TIME.load());
+        health_inputs(sys, now);
+        let step_ev = sys.step_pending;
         let health = sys.health(now, cycles);
         runtime.soh_permille = health.soh;
         crate::soc::soh::REPORT.set(health);
+        match step_ev {
+            Some(crate::soc::step::Event::Done(d)) => defmt::info!(
+                "SOH step: Q_top {} permille at {} 0.1C, {} 0.1A; capacity target {} permille",
+                d.q_top,
+                d.temp_01c,
+                d.current_da,
+                sys.soh.target_raw().map_or(0, |t| t.0)
+            ),
+            Some(crate::soc::step::Event::Aborted(why)) => defmt::info!("SOH step: run aborted ({})", why as u8),
+            None => {}
+        }
 
         if result.capacity_updated {
             defmt::info!(
@@ -706,7 +835,7 @@ mod tests {
         assert_eq!((sys.capacity.estimate_count, r.state.rejected, r.state.qualified), (1, 1, 0));
         assert_eq!(sys.capacity.last_span_temp.0, 120);
         assert_eq!((r.soh, r.source), (1000, Source::CycleModel));
-        assert!(sys.take_soh_save(), "a rejected estimate is counted and saved");
+        assert_eq!(sys.take_soh_save(), (true, false), "a rejected estimate is counted and saved");
         for k in 0..3 {
             let r = soh_run(&mut sys, 250, 250, 1_000_000 + k * 86_400);
             assert_eq!(r.state.qualified, k as u16 + 1);
@@ -718,11 +847,82 @@ mod tests {
         // A restart: the record restores it; another rating does not.
         let rec = crate::soc::soh::Soh::decode(&sys.soh.encode(3)).unwrap();
         let mut b = SocSystem::new(200_000);
-        assert_eq!(b.restore_soh(Some(&rec)), crate::soc::soh::Restore::Restored);
+        assert_eq!(b.restore_soh(Some(&rec), None).0, crate::soc::soh::Restore::Restored);
         assert_eq!(b.health(None, 0).soh, r.soh);
         let mut c = SocSystem::new(280_000);
-        assert_eq!(c.restore_soh(Some(&rec)), crate::soc::soh::Restore::OtherRating);
+        assert_eq!(c.restore_soh(Some(&rec), None).0, crate::soc::soh::Restore::OtherRating);
         assert_eq!(c.health(None, 0).source, Source::CycleModel);
+    }
+
+    /// The plateau step end to end, on a simulated pack whose capacity
+    /// fades by loss of lithium (`Q_low` 191 Ah stays, `Q_top` 99 -> 90 ->
+    /// 81 Ah) while its resistance grows (x1.0, x1.15, x1.3 of the EKF's
+    /// R0): a charge with a CV tail, a discharge at 10 A to 40 %, a rest,
+    /// 5 s passes. Every discharge gives a `Q_top` within 10 ‰ of the
+    /// truth, and the capacity the SOH moves toward follows the fade
+    /// within 10 ‰ once the 7 kept are from the same level.
+    #[test]
+    fn step_follows_fade_end_to_end() {
+        use crate::soc::ekf::{ocv_from_soc_permille, ocv_to_soc_permille};
+        use crate::soc::step::{Event, STEP_MV};
+        const Q_LOW: f64 = 191.0;
+        let at = ocv_to_soc_permille(STEP_MV) as f64;
+        // The rest voltage by the charge left (Ah): the table, stretched
+        // so that it crosses STEP_MV with Q_LOW left.
+        let ocv = |left: f64, q_top: f64| {
+            let soc = if left <= Q_LOW { at * left / Q_LOW } else { at + (1000.0 - at) * ((left - Q_LOW) / q_top).min(1.0) };
+            ocv_from_soc_permille(soc as i16) as f64
+        };
+        let mut sys = SocSystem::new(290_000);
+        sys.init_from_soc(400, 250);
+        let mut t = 1_000_000u32;
+        let mut results = 0;
+        for (q_top, r_mult) in [(99.0, 1.0), (90.0, 1.15), (81.0, 1.3)] {
+            let cap = Q_LOW + q_top;
+            let mut left = 0.4 * cap;
+            let mut pass = |sys: &mut SocSystem, left: &mut f64, ma: i32, cell: Option<f64>| -> Option<Event> {
+                *left += ma as f64 / 1000.0 * 5.0 / 3600.0;
+                let hyst = if ma > 0 { 8.0 } else if ma < 0 { -8.0 } else { 0.0 };
+                let v = cell.unwrap_or(ocv(*left, q_top) + hyst + 0.48 * r_mult * ma as f64 / 1000.0);
+                sys.update(ma, v.round() as i16, 250, 5000);
+                t += 5;
+                let e = sys.step_pending;
+                sys.health(Some(t), 0);
+                e
+            };
+            for _cycle in 0..7 {
+                // Bulk at 40 A to 1 Ah short of full, then the CV tail at
+                // 3.5 V and 8 A, a rest.
+                while left < cap - 1.0 {
+                    pass(&mut sys, &mut left, 40_000, None);
+                }
+                while left < cap {
+                    pass(&mut sys, &mut left, 8_000, Some(3500.0));
+                }
+                for _ in 0..120 {
+                    pass(&mut sys, &mut left, 0, None);
+                }
+                // 10 A down to 40 % of the capacity.
+                let mut got = None;
+                while left > 0.4 * cap {
+                    if let Some(e) = pass(&mut sys, &mut left, -10_000, None) {
+                        got = Some(e);
+                    }
+                }
+                let Some(Event::Done(d)) = got else { panic!("Q_top {q_top}: {got:?}") };
+                let truth = q_top / 0.29;
+                assert!((d.q_top as f64 - truth).abs() <= 10.0, "Q_top {q_top} Ah, R x{r_mult}: {} ‰ vs {truth:.0}", d.q_top);
+                results += 1;
+                for _ in 0..720 {
+                    pass(&mut sys, &mut left, 0, None);
+                }
+            }
+            let (c, src) = sys.soh.target_raw().unwrap();
+            let truth = cap / 0.29;
+            assert_eq!(src, crate::soc::soh::Source::Step);
+            assert!((c as f64 - truth).abs() <= 10.0, "capacity {cap} Ah: target {c} ‰ vs {truth:.0}");
+        }
+        assert_eq!((results, sys.step.completed, sys.soh.f.steps_done), (21, 21, 21));
     }
 
     #[test]
