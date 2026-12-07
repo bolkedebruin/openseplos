@@ -28,7 +28,9 @@
 //! | 17 | 2256..2264 | the balancing record, copy 1's trailer |
 //! | 18 | 2384..2432 | the SOH record (`soc::soh`), copy 0 |
 //! | 19 | 2512..2560 | the SOH record, copy 1 |
-//! | 0 (104..128), 20-511 | | free |
+//! | 20, 21 | 2640..2688, 2768..2816 | the SOH's features record (`soc::soh::Features`), copy 0, in two pieces |
+//! | 22, 23 | 2896..2944, 3024..3072 | the SOH's features record, copy 1 |
+//! | 0 (104..128), 24-511 | | free |
 //!
 //!   A record never crosses a page, and no page holds both copies of one
 //!   (a write cut short in a page, or a chip that rewrites the whole page,
@@ -580,6 +582,9 @@ mod tests {
             p.push(("settings", k, settings::COPY_ADDRS[k], settings::COPY_LEN));
             p.push(("soc learn", k, learn::COPY_ADDRS[k], learn::RECORD_LEN));
             p.push(("soh", k, crate::soc::soh::COPY_ADDRS[k], crate::soc::soh::RECORD_LEN));
+            for (i, a) in crate::soc::soh::F_COPY_ADDRS[k].iter().enumerate() {
+                p.push(("soh features", k, *a, (crate::soc::soh::F_LEN - i * TAIL).min(TAIL)));
+            }
             p.push(("ccl", k, ccl::COPY_ADDRS[k], ccl::RECORD_LEN));
             p.push(("bank", k, bank_store::SLOT_ADDRS[k], bank_store::RECORD_LEN));
             for (i, a) in bl::COPY_ADDRS[k].iter().enumerate() {
@@ -590,6 +595,7 @@ mod tests {
         assert_eq!(learn::COPY_ADDRS[0], 7 * 128 + 80, "older builds' SOC learning");
         assert_eq!(ccl::COPY_ADDRS[0], 8 * 128 + 80, "older builds' charge limit");
         assert_eq!(bl::COPY_ADDRS[0][..4], [208, 336, 464, 592], "older builds' balancing");
+        assert_eq!(crate::soc::soh::COPY_ADDRS, [2384, 2512], "older builds' SOH");
         for &(r, k, a, n) in &p {
             let at = a as usize % SLOT_BYTES as usize;
             assert!(at >= RECORD_BYTES && at + n <= SLOT_BYTES as usize, "{r} copy {k} at {a}");

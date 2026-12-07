@@ -26,14 +26,46 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   (`src/comms/modbus/REGISTERS.md`, "State of health"). A new two-copy
   EEPROM record keeps them (history slots 18 and 19); a pack updated from
   2.0.0 starts with the cycle model.
+- The state of health measures the capacity a second way, from the
+  plateau step (`src/soc/SOH.md`, `src/IMPROVEMENTS.md` 11): the charge
+  from a full charge with a CV tail to the step between the two discharge
+  plateaus (`Q_top`, corrected to 25 °C) plus the charge below it (`Q_low`,
+  calibrated by capacity estimates spanning 50 % or more). With three step
+  results the SOH moves toward `Q_low` + the median `Q_top`; the capacity
+  estimates' median is weighted by their SOC span squared. Until something
+  is measured the model has a calendar term too: 2 % x √(effective age in
+  years), the age counted by the RTC, faster warm and full. The SOH still
+  goes wherever it went, within 50-100 %, at most 2 % down or 1 % up a
+  month.
+- Resistance growth per 5 °C band: the balancing learner's average-cell
+  resistance now over its value when the charge limit first believed the
+  band (the baseline; cleared by 0xA00B), and their mean, flagged at 130 %.
+  Reported apart, never in the SOH. The learner scales each window to its
+  band's centre temperature (5 % per °C) before the band's median: the
+  charge limit's input moves with it (`src/charge/CCL_TESTPLAN.md`,
+  "2026-12-07": -0.4 % of the charge allowed over 300 h of batlog, no limit
+  exceeded).
+- New registers at Modbus FC04 0xA0C0 (0x30 words): the capacity the SOH
+  moves toward, `Q_top`, `Q_low`, the step runs, the model and its parts,
+  the resistance growth per band and its baselines, a confidence word;
+  0xA0DE (FC10) sets "in service since" for the calendar model
+  (`src/comms/modbus/REGISTERS.md`, "State of health: its parts"). 0xA052
+  gains the source 2 (the plateau step). A new two-copy EEPROM record keeps
+  the new state (history slots 20-23); a pack updated from a build before
+  it keeps its measured SOH and starts the step empty.
 
-**Tools.** `osettings.py --learned` shows the state of health; batlog
-reads 0xA050 and publishes "SOH source", "Capacity, measured" and "SOH
-capacity estimates" to Home Assistant ("Cycles" is the equivalent full
-cycles now; a development build's "Equivalent full cycles" sensor is
-removed).
+**Tools.** `osettings.py --learned` shows the state of health and its
+parts (0xA0C0); `osettings.py --in-service YYYY-MM-DD` sets the service
+date. batlog reads 0xA050 and 0xA0C0 and publishes "SOH source" (the
+model, the anchor estimates or the plateau step), "Capacity, measured",
+"SOH capacity estimates", "SOH confidence", "Capacity target", "Plateau
+step Q_top", "Resistance growth" and "SOH model" to Home Assistant
+("Cycles" is the equivalent full cycles now; a development build's
+"Equivalent full cycles" sensor is removed).
 `cargo soc-replay` reports every capacity estimate with its temperature
-and the SOH it gives (`--discharged-ah`, `--gap-s`).
+and the SOH it gives (`--discharged-ah`, `--gap-s`), every plateau-step
+run, the rings, the fused capacity and a fit of `Q_top` on temperature and
+current (`--step-mv`, `--step-debug`, `--drop-gap-estimates`).
 
 ## 2.0.0
 

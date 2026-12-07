@@ -14,7 +14,9 @@
 //!   relative resistance): in the same windows, the slope of the sum of
 //!   the cells against current with a time trend (the charge the current
 //!   moves), when the current does not just follow time; per 5 °C band of
-//!   the cells' mean temperature, the median of its last 9 windows (LFP
+//!   the cells' mean temperature, the median of its last 9 windows, each
+//!   scaled to the band's centre temperature (5 % per °C, `normalized`;
+//!   since 2026-12-07, `src/soc/SOH.md`) (LFP
 //!   resistance falls with temperature: on the development pack 0.96 mΩ at 13 °C,
 //!   0.64 mΩ at 18 °C, batlog 24-28 Nov 2026). It covers the minutes after
 //!   a current change, not only the instant step;
@@ -114,6 +116,25 @@ const T_BAND_DECI_C: i16 = 50;
 /// (r² of current against time at most this): a ramp cannot tell the
 /// resistance from the charge it moves (batlog 24-28 Nov: 7 of 154 windows).
 const R_ABS_MAX_TREND_R2: f32 = 0.5;
+/// A window's resistance is scaled to its band's centre temperature by
+/// this much per °C (1 + this x (T - centre), within the band; LFP's
+/// resistance falls ~5 % per °C near 12 °C: Ea 35 kJ/mol at 285 K, the
+/// development pack's windows fit 33-47 kJ/mol). Before 2026-12-07 the
+/// windows went into the band's median as measured, so the median moved
+/// with where in the band the season put the cells (up to +-12 % across 5
+/// °C); now it is the centre's value. Within +-2.5 °C the result hardly
+/// depends on the activation energy (`src/soc/SOH.md`).
+const R_PER_C: f32 = 0.05;
+
+/// `r` (µΩ) measured at `deci_c`, at its band's centre ([`R_PER_C`]); the
+/// open bands (below 5 °C, from 35 °C) are scaled only from their edge.
+fn normalized(r: f32, deci_c: i16) -> f32 {
+    let b = t_band(deci_c) as i16;
+    let lo = b * T_BAND_DECI_C;
+    let d = deci_c.clamp(lo, lo + T_BAND_DECI_C) - (lo + T_BAND_DECI_C / 2);
+    r * (1.0 + R_PER_C * d as f32 / 10.0)
+}
+
 /// A window's value outside this (µΩ) is not believed (the development pack's
 /// windows: 570..1330).
 const R_ABS_RANGE_UOHM: (f32, f32) = (100.0, 5000.0);
@@ -635,8 +656,9 @@ impl Learner {
                     *r = r.saturating_add(1);
                 }
                 Err(None) => {}
-                Ok((r, temp)) => {
+                Ok((r_raw, temp)) => {
                     let b = t_band(temp);
+                    let r = normalized(r_raw, temp);
                     let k = self.abs_kept[b] % R_KEEP;
                     self.abs_hist[b][k] = round(r) as i16;
                     self.abs_kept[b] += 1;
@@ -657,7 +679,7 @@ impl Learner {
                     l.r_abs_seq[b] = l.r_abs_seq[b].wrapping_add(1);
                     l.r_abs_fresh[b] = l.r_abs_fresh[b].saturating_add(1);
                     l.r_abs_windows = l.r_abs_windows.saturating_add(1);
-                    l.r_abs_last_uohm = round(r) as u16;
+                    l.r_abs_last_uohm = round(r_raw) as u16;
                     l.r_abs_last_deci_c = temp;
                 }
             }
@@ -911,6 +933,16 @@ mod tests {
         assert_eq!((d.r_windows, d.r_uohm[7], d.r_abs_windows, d.r_abs_uohm), (10, 148, 0, [0; T_BANDS]));
     }
 
+    /// To the band's centre, 5 % per °C; the open bands from their edge.
+    #[test]
+    fn normalized_to_the_band_centre() {
+        assert_eq!(normalized(1000.0, 125), 1000.0);
+        assert_eq!(normalized(1000.0, 145), 1100.0);
+        assert_eq!(normalized(1000.0, 100), 875.0);
+        assert_eq!(normalized(1000.0, -100), 875.0, "below 5 °C: from 0 °C");
+        assert_eq!(normalized(1000.0, 500), 1125.0, "from 35 °C: from 40 °C");
+    }
+
     #[test]
     fn temperature_bands() {
         assert_eq!([-100, 0, 49, 50, 130, 185, 349, 350, 600].map(t_band), [0, 0, 0, 1, 2, 3, 6, 7, 7]);
@@ -918,8 +950,9 @@ mod tests {
 
     /// Cells of 0.9 mΩ each (on 3300 mV) while the current swings, and a
     /// charge drift of 1 mV per 100 s on every cell that follows the
-    /// charge: the time trend keeps the drift out, so 900 µΩ in the 10-15
-    /// °C band; a window at 18.5 °C goes to its own band.
+    /// charge: the time trend keeps the drift out, so 900 µΩ at 13 °C,
+    /// 922.5 at the 10-15 °C band's centre (`normalized`); a window at
+    /// 18.5 °C goes to its own band.
     #[test]
     fn average_cell_resistance_per_temperature_band() {
         let mut l = learner();
@@ -937,7 +970,8 @@ mod tests {
         }
         let le = *l.learned();
         assert!(le.r_abs_windows >= 2, "{le:?}");
-        assert!((le.r_abs_uohm[2] as i32 - 900).abs() <= 15, "{:?}", le.r_abs_uohm);
+        assert!((le.r_abs_uohm[2] as i32 - 922).abs() <= 15, "{:?}", le.r_abs_uohm);
+        assert!((le.r_abs_last_uohm as i32 - 900).abs() <= 15, "the window as measured: {le:?}");
         assert_eq!((le.r_abs_count[2], le.r_abs_uohm[3]), (le.r_abs_windows as u8, 0));
         assert_eq!(le.r_abs_last_deci_c, 130);
         for t in 1300..2000u32 {

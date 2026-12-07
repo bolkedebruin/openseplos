@@ -256,7 +256,7 @@ def soc_learned(w):
                 soc_capacity_estimates=w[10], soc_capacity_last_ah=round(w[11] / 100, 2) if w[11] else None)
 
 
-SOH_SOURCES = {0: "cycle model", 1: "measured"}
+SOH_SOURCES = {0: "model", 1: "anchor estimates", 2: "plateau step"}
 
 
 def soh(w):
@@ -272,6 +272,33 @@ def soh(w):
                 soh_last_ah=round(w[9] / 100, 2) if w[9] else None,
                 soh_last_temp=None if w[10] == 0x8000 else s16(w[10]) / 10,
                 soh_last_age_d=None if w[11] == 0xFFFF else w[11])
+
+
+SOH_LEVELS = {0: "model only", 1: "stale or scattered", 2: "consistent", 3: "two sources agree"}
+
+
+def soh_parts(w):
+    """FC04 0xA0C0 x 0x30 (soc::soh::Report::part, REGISTERS.md "State of
+    health: its parts"): the plateau step, Q_low, the model, the resistance
+    growth, the confidence."""
+    if w[0] != 1:
+        return {}
+    ah = lambda v: round(v / 100, 2) if v else None
+    c = w[0x1D]
+    return dict(soh_target_ah=ah(w[1]), soh_top_median_ah=ah(w[2]), soh_top_n=w[3],
+                soh_q_low_ah=ah(w[4]), soh_q_low_n=w[5] if w[4] else None,
+                soh_top_last_ah=ah(w[6]), soh_top_last_25c_ah=ah(w[7]),
+                soh_top_last_temp=None if w[8] == 0x8000 else s16(w[8]) / 10,
+                soh_top_last_a=w[9] / 10 if w[6] else None,
+                soh_top_last_age_d=None if w[0xA] == 0xFFFF else w[0xA],
+                soh_steps_done=w[0xB], soh_steps_aborted=w[0xC],
+                soh_model=w[0x14] / 10, soh_calendar=w[0x15] / 10, soh_cycle_loss=w[0x16] / 10,
+                soh_age_days=w[0x17],
+                soh_r_growth=w[0x18] / 10 if w[0x18] else None,
+                soh_r_band=None if w[0x19] == 0xFFFF else f"{5 * w[0x19]}-{5 * w[0x19] + 5} °C",
+                soh_r_now=w[0x1A] or None, soh_r_base=w[0x1B] or None, soh_r_rising_cells=w[0x1C],
+                soh_confidence=SOH_LEVELS.get(c & 3), soh_confidence_word=c,
+                soh_in_service=w[0x1E] or None)
 
 
 def learned(w):
@@ -474,6 +501,8 @@ class BmsHa:
             s.update(soc_learned(struct.unpack(">16H", d)))
         elif fc == 4 and reg == 0xA050 and n == 0x10 and len(d) == 32:
             s.update(soh(struct.unpack(">16H", d)))
+        elif fc == 4 and reg == 0xA0C0 and n == 0x30 and len(d) == 0x60:
+            s.update(soh_parts(struct.unpack(">48H", d)))
         elif fc == 4 and reg == 0xA150 and n == 0x10 and len(d) == 32:
             s.update(learned_bands(struct.unpack(">16H", d)))
             s["learn_r_abs_now"] = r_abs_now(s)
@@ -679,6 +708,47 @@ class BmsHa:
             json_attributes_topic=st,
             json_attributes_template="{{ {'not_qualified_temperature': value_json.soh_estimates_cold "
                                      "| default(none)} | tojson }}")
+        # The state of health's parts (FC04 0xA0C0): how sure it is, the
+        # capacity it moves toward (its source: "SOH source" above, now also
+        # "plateau step"), the last plateau-step result, the resistance
+        # growth, the model.
+        pub("sensor", "soh_confidence", "SOH confidence", icon="mdi:check-decagram", vt=O("soh_confidence"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'word': value_json.soh_confidence_word | default(none), "
+                                     "'steps_completed': value_json.soh_steps_done | default(none), "
+                                     "'steps_aborted': value_json.soh_steps_aborted | default(none)} | tojson }}")
+        pub("sensor", "soh_target_ah", "Capacity target", unit_of_measurement="Ah",
+            state_class="measurement", icon="mdi:battery-sync", suggested_display_precision=1,
+            vt=O("soh_target_ah"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'source': value_json.soh_source | default(none), "
+                                     "'q_low_ah': value_json.soh_q_low_ah | default(none), "
+                                     "'q_low_calibrations': value_json.soh_q_low_n | default(none), "
+                                     "'q_top_median_ah': value_json.soh_top_median_ah | default(none), "
+                                     "'q_top_kept': value_json.soh_top_n | default(none)} | tojson }}")
+        pub("sensor", "soh_top_last_25c_ah", "Plateau step Q_top", unit_of_measurement="Ah",
+            state_class="measurement", icon="mdi:stairs-down", suggested_display_precision=1,
+            vt=O("soh_top_last_25c_ah"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'as_measured_ah': value_json.soh_top_last_ah | default(none), "
+                                     "'temperature_c': value_json.soh_top_last_temp | default(none), "
+                                     "'current_a': value_json.soh_top_last_a | default(none), "
+                                     "'age_days': value_json.soh_top_last_age_d | default(none)} | tojson }}")
+        pub("sensor", "soh_r_growth", "Resistance growth", unit_of_measurement="%",
+            state_class="measurement", icon="mdi:omega", suggested_display_precision=1,
+            vt=O("soh_r_growth"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'band': value_json.soh_r_band | default(none), "
+                                     "'now_uohm': value_json.soh_r_now | default(none), "
+                                     "'baseline_uohm': value_json.soh_r_base | default(none), "
+                                     "'cells_rising': value_json.soh_r_rising_cells | default(none)} | tojson }}")
+        pub("sensor", "soh_model", "SOH model", unit_of_measurement="%", state_class="measurement",
+            icon="mdi:chart-bell-curve", suggested_display_precision=1, vt=O("soh_model"),
+            json_attributes_topic=st,
+            json_attributes_template="{{ {'calendar_loss': value_json.soh_calendar | default(none), "
+                                     "'cycle_loss': value_json.soh_cycle_loss | default(none), "
+                                     "'effective_age_days': value_json.soh_age_days | default(none), "
+                                     "'in_service_day': value_json.soh_in_service | default(none)} | tojson }}")
         # "Equivalent full cycles" (0xA05C) retired: the cycle count
         # ("Cycles", 0x1007) is the same number since the firmware counts
         # equivalent full cycles; an empty retained config removes it.

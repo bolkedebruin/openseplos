@@ -246,9 +246,10 @@ SLOW = [(4, 0x1700, 51), (4, 0x1300, 106), (1, 0x1400, 80)]
 # 0xA00C (the firmware version, since 2.0.0; older builds read 0) on its own
 # too, so the settings read stays as it was for every build.
 # 0xA050 (the state of health: its source, the measured capacity, since
-# 2.1.0) on its own as well.
+# 2.1.0) on its own as well, and its parts 0xA0C0 (the plateau step, the
+# model, the resistance growth, the confidence; since 2.1.0).
 OPENSEPLOS = [(4, 0xA000, 6), (4, 0xA00C, 4), (4, 0xA100, 0x50), (4, 0xA150, 0x10), (4, 0xA040, 0x10),
-              (4, 0xA050, 0x10)]
+              (4, 0xA050, 0x10), (4, 0xA0C0, 0x30)]
 # The charge current limit and its limiters (0xA060, since 2026-12-06), every
 # CCL_S for the 48 h graphs; a build without it (exception 02) only every
 # OS_S, so it costs one short reply a minute.

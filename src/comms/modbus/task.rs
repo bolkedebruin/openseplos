@@ -492,6 +492,11 @@ pub fn execute_write_action(action: WriteAction, state: &SharedState) {
                     // resistances and the baselines in one step (it logs).
                     crate::charge::ccl::request_reset();
                 }
+                Write::InService(days) => {
+                    // The SOC task takes it (`soc::soh`), saved there.
+                    crate::soc::soh::IN_SERVICE_REQ.store(1 << 16 | days as u32, Ordering::Release);
+                    defmt::info!("SOH: in service since day {} (since 2000) over Modbus", days);
+                }
             }
         }
         WriteAction::Config { cfg, save } => ram.set_config(&cfg, save),

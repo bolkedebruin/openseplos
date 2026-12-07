@@ -59,7 +59,7 @@ V1.43l's unless marked V1.5D.
 | [8](#8-no-current-offset-calibration-in-the-count) | No current offset calibration in the count | SOC (Seplos) | Seplos | Replaced |
 | [9](#9-integer-truncation-adds-up-in-the-count) | Integer truncation adds up in the count | SOC (Seplos) | Seplos | Replaced |
 | [10](#10-undocumented-charge-rate-factor) | Undocumented charge rate factor | SOC (Seplos) | Seplos | Replaced |
-| [11](#11-crude-linear-aging-model) | Crude linear aging model (cycles, SOH) | SOC | Seplos | Fixed |
+| [11](#11-crude-linear-aging-model) | Crude linear aging model (cycles, SOH, resistance) | SOC | Seplos | Fixed |
 | [12](#12-faults-overwrite-the-soc) | Faults overwrite the SOC | SOC (Seplos) | Seplos | Replaced |
 | [13](#13-fixed-depth-dual-moving-average) | Fixed-depth dual moving average | SOC (Seplos) | Seplos | Replaced |
 | [14](#14-fragile-capacity-learning) | Fragile capacity learning | SOC (Seplos) | Seplos | Replaced |
@@ -232,56 +232,104 @@ discharge ("Total discharge capacity") ÷ the rated capacity, and the SOH is
 it never looks at what the pack holds. It is linear (no "knee" near 80 %),
 does not depend on temperature, has no calendar aging, and it reaches 80 %
 after 1600 full cycles, below any LFP datasheet. The 1.25 most likely
-counts a cycle per 80 % of the rated capacity discharged.
+counts a cycle per 80 % of the rated capacity discharged. Nothing reports
+the cells' resistance.
 
-**What OpenSeplos does.** The SOH is the pack's measured capacity over its
-rated capacity:
-- The measured capacity is the median of the last 7 qualified capacity
-  estimates. An estimate is the charge between two SOC anchors at least
-  30 % apart (a full charge, a rest low on the voltage curve: entry 14).
-  It qualifies when the mean cell temperature stayed between 15 and 45 °C
-  over its whole span: in the cold an LFP cell measures low (higher
-  resistance, slower relaxation; datasheets give 93-95 % of the capacity
-  at 10 °C, 97-99 % at 15 °C). The median ignores up to three bad
-  estimates of seven.
-- The SOH moves toward that median by at most 2 % down or 1 % up per 30
-  days (by the RTC), and stays within 50-100 %.
-- Until three qualified estimates exist (a new pack, a pack that rarely
-  rests at low SOC, a cold one), the SOH comes from a cycle model: 100 %
-  less 20 % per 3000 equivalent full cycles (discharged Ah ÷ rated Ah),
-  the low end of LFP cycle ratings. At the third estimate the SOH switches
-  to the median and is rate limited from then on.
-- The SOH goes where Seplos's went (BMS-Studio, CAN 0x355, the display, BLE,
-  the bank). The source, the measured capacity and the estimates are at
-  Modbus FC04 0xA050 (`tools/osettings.py --learned`, Home Assistant). The
-  learned state is kept in the EEPROM (two
-  copies); a pack with no record starts with the cycle model.
+**What OpenSeplos does.** The SOH is the capacity the pack holds over its
+rated capacity, measured two ways; resistance growth, a model and a
+confidence word are reported beside it. Method, evidence and citations:
+`soc/SOH.md`.
+- **The plateau step.** An LFP/graphite cell discharges on two plateaus
+  with a step between them (the graphite's stage transition, near 67 %
+  SOC). The charge from a full charge to that step, `Q_top`, is what loss
+  of lithium (the main fade mode of these cells) shortens; the charge below
+  it, `Q_low`, changes with loss of graphite only. The pack arms at the end
+  of a charge with a CV tail (the mean cell at 3.45 V or more while
+  charging below C/20, 30 s), bins the following discharge at 0.01-0.1C by
+  1 % of rated, and finds where the EKF's open-circuit voltage of the mean
+  cell crosses 3305 mV. A recharge of 1 %, a temperature outside 15-35 °C,
+  72 h or no step by 60 % deep end the run. `Q_top` is corrected to 25 °C
+  (2 ‰ of rated per °C) and the last 7 are kept.
+- **Anchor estimates.** As before: the charge between two SOC anchors at
+  least 30 % apart (a full charge, a rest low on the voltage curve: entry
+  14), taken when the mean cell temperature stayed within 15-45 °C over
+  the span (in the cold an LFP cell measures low). The last 7 are kept;
+  their median is weighted by the square of each estimate's SOC span, so a
+  90 % span counts 9 times a 30 % one.
+- **Fusion.** `Q_low` is an anchor estimate spanning 50 % or more less the
+  median `Q_top` (the last 5). Before the first one, a prior: the capacity
+  in force when the third `Q_top` came less their median, so the step
+  starts where the SOH stands. The capacity the SOH moves toward is `Q_low`
+  + the median `Q_top` with 3 step results, else the anchors' weighted
+  median with 3 estimates, else the model.
+- **Bounded.** The SOH starts at the first such capacity, then moves toward
+  it at most 2 % down or 1 % up per 30 days (by the RTC), within 50-100 %.
+- **The model**, until something is measured: 100 % less 20 % per 3000
+  equivalent full cycles and less a calendar term, 2 % × √(effective age in
+  years). The effective age advances hourly by the RTC, faster when warm
+  (×0.48 at 5 °C to ×1.89 at 45 °C) and full (×1.5 above 90 % SOC). It
+  counts from this build's first start; "in service since" (Modbus 0xA0DE,
+  `tools/osettings.py --in-service`) adds the days before.
+- **Resistance growth.** The balancing learner's average-cell resistance
+  per 5 °C band (entry 43's), each window now scaled to its band's centre
+  temperature, is the input; no second learner. When the charge limit's
+  model first believes a band, its value is the band's baseline; the growth
+  is the value now over the baseline, per band, and their mean weighted by
+  windows. It is flagged at 130 % (datasheets end a cell at 150 %). The
+  reset of the learned resistances (0xA00B, after a busbar repair) clears
+  the baselines. Growth is reported apart; it never moves the SOH.
+- **Confidence**: one word, the level (the model; measured but stale or
+  scattered; measured and consistent; both sources within 3 %) and flags
+  (the two sources more than 5 % apart, no step result in 90 days, growth
+  at 130 %, a cell's resistance rising, the record not restored).
+- **Where it goes.** The SOH goes where Seplos's went (BMS-Studio, CAN 0x355
+  in whole %, the display, BLE, the bank). Its source and the anchor
+  estimates are at Modbus FC04 0xA050; the target, `Q_top`, `Q_low`, the
+  step runs, the model, the resistance growth per band and the confidence
+  at FC04 0xA0C0 (`tools/osettings.py --learned`, Home Assistant: "SOH
+  source", "SOH confidence", "Capacity target", "Plateau step Q_top",
+  "Resistance growth", "SOH model"). The state is kept in the EEPROM in two
+  records of two copies each; a pack updated from a build before them
+  keeps its measured SOH and starts the step empty.
 - The cycle count ("Cycle times" in BMS-Studio, the display, BLE) is
   equivalent full cycles: discharged Ah ÷ rated Ah, whole cycles, at most
   65000. Cell datasheets rate cycle life in full cycles, so the number
-  compares with them directly. One function gives both the reported count
-  and the cycle model's input. The development pack shows 179 cycles where
+  compares with them directly. The development pack shows 179 cycles where
   Seplos showed 224.
 - Nothing else uses the SOH: the protection, the charge limits and the SOC
   do not change. The SOC estimator still counts with the moving average of
-  all estimates (entry 14).
+  all anchor estimates (entry 14). The band normalization does move the
+  charge limit's input (`charge/CCL_TESTPLAN.md`).
 
-On the development pack (290 Ah, about two years old; recordings July to
-December 2026) the capacity learning took 4 estimates, all between 17.6 and
-29.6 °C: 222.6, 299.6, 298.1 and 306.0 Ah. Two of them span recording gaps
-of 7 days and 16 hours, which the firmware would not have. The two clean
-ones say 103 % of rated; with fewer than three, the cycle model reports
-98.8 % (181 full cycles). Since November the pack sits at 12-15 °C and
-rarely below 50 % SOC: no estimate was taken in that time.
+On the development pack (290 Ah, about two years old; Home Assistant
+history July-November 2026) the step completed 9 runs of 44 started (35
+ended in the morning's recharge), `Q_top` at 25 °C 101.2 Ah with a spread
+of 3.0 Ah (1 % of rated); the anchors gave 4 estimates (two across
+recording gaps). The capacity the SOH moved toward: 298 Ah, then 304-306 Ah
+after one `Q_low` calibration; the SOH 100 % (capped). In the winter batlog
+(11-20 °C) one run started and stopped at 15 °C.
 
 **Still open.**
-- A pack that never rests low and full on the same cycle, or stays below
-  15 °C, keeps the cycle model or the SOH it has.
-- Over a restart the temperature span counts from the start: the part
-  before it is not known.
-- The model has no calendar aging and no knee.
+- That `Q_top` follows fade one for one is an inference: this pack showed
+  no fade, so the step's tracking is unvalidated on real data. If a cell's
+  end of discharge is limited by its LFP early in life, lithium loss first
+  shortens `Q_top` while the capacity holds; loss of graphite later shrinks
+  `Q_low`, which only the anchors see. The anchors and the slow slew are
+  the safeguard.
+- The temperature correction rests on 9-14 events over 16-26 °C,
+  confounded with the night load and the season (the replay's fit: 4.4 ‰
+  per °C against the 2 ‰ used).
+- A pack that never discharges past ~67 % between full charges, or never
+  ends a charge with a CV tail, gets no step results; one that never rests
+  low and full on the same cycle, or stays below 15 °C, gets no anchors.
+  It keeps the model or the SOH it has.
+- The mean cell's step measures the average cell, not the weakest one.
+- The calendar term is a middle value between published models 2× apart;
+  without "in service since" a pack's earlier life is not counted.
+- Resistance growth starts from the pack as OpenSeplos first learned it,
+  over a 600 s window that includes busbars.
 
-Code: `soc/soh.rs` (SOH, cycle count), `soc/system.rs` · Seplos: `update_cycles_and_soh()`
+Code: `soc/soh.rs` (SOH, fusion, records, cycle count), `soc/step.rs`, `soc/aging.rs`, `soc/system.rs`, `outputs/balance_learn.rs` · Seplos: `update_cycles_and_soh()`
 
 ### 12. Faults overwrite the SOC
 **Status:** Replaced · **Area:** SOC (Seplos) · **Origin:** Seplos
@@ -757,8 +805,9 @@ at 10-15 °C: about 120 mV at 100 A), so the current is cut with the cells
 far from full.
 
 **What OpenSeplos does.** In the default build:
-- The balancing learner measures each cell's resistance (per 5 °C band).
-  The value is used only once it passes its checks (enough windows in this
+- The balancing learner measures each cell's resistance (per 5 °C band;
+  since 2026-12-07 each window scaled to the band's centre temperature,
+  entry 11). The value is used only once it passes its checks (enough windows in this
   run, a plausible range, a small spread, agreement with the neighbouring
   band, no fast change, cells within ±50 %).
 - With a trusted resistance, DVCC applies the backstop and the

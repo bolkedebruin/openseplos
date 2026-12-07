@@ -67,6 +67,7 @@ commands) or 0xAA55 ("on"):
 | 0xA040, 0x10 | what the SOC estimator learned (below) | `openseplos.rs`, `src/soc/learn.rs` |
 | 0xA050, 0x10 | the state of health: its source, the measured capacity (below) | `openseplos.rs`, `src/soc/soh.rs` |
 | 0xA060, 0x48 | the charge current limit and its limiters (below) | `openseplos.rs`, `src/charge/ccl.rs` |
+| 0xA0C0, 0x30 | the state of health's parts: the plateau step, `Q_low`, the model, the resistance growth, the confidence (below) | `openseplos.rs`, `src/soc/soh.rs` |
 | 0xA100, 0x60 | balancing learned per pack (below) | `openseplos.rs`, `src/outputs/balance_learn.rs` |
 | 0xB000, 0x1B | bootloader update channel: status (below) | `src/platform/bl_update/` |
 | 0xC000-0xEFFF | the flash of pages 4-15 (the Rust bootloader's slots and their headers), raw byte order | `src/platform/bl_update/` |
@@ -345,9 +346,9 @@ number and CRC-32: the map in `src/storage/history.rs`), reader / writer
 | 0xA030-0xA03C | R/W | the bank's system block, below (bank mode only) |
 
 FC10 writes one register: 0xA000, 0xA003, 0xA006, 0xA007, 0xA008, 0xA009, 0xA00A,
-0xA00B, and in bank mode 0xA031-0xA03C (never over BLE: read only). Another address or count is exception 02; a value out of
+0xA00B, 0xA0DE ("in service since", below), and in bank mode 0xA031-0xA03C (never over BLE: read only). Another address or count is exception 02; a value out of
 bounds (0xA000 above 365, 0xA003 above 1, 0xA006 not 0 or the build's link, 0xA007
-not 0 or 2-16, 0xA008 not 192 or 1152, 0xA009 above 3, 0xA00A above 1, 0xA00B not 1, a block field the block would not take) is exception 03, which the RS485 ports do not send
+not 0 or 2-16, 0xA008 not 192 or 1152, 0xA009 above 3, 0xA00A above 1, 0xA00B not 1, 0xA0DE above 36524, a block field the block would not take) is exception 03, which the RS485 ports do not send
 (no reply, as C does for every exception 03); a block write while the last
 one still waits for the CAN task is exception 06.
 
@@ -465,15 +466,21 @@ only from a clean one at most 1 h old by the RTC. Without a valid record
 
 ## State of health (FC04 0xA050, Rust only)
 
-Read only (`src/soc/soh.rs`, IMPROVEMENTS.md 11). The SOH OpenSeplos
-reports (0x1006, CAN 0x355, the display, BLE, the bank) is the measured
-capacity over the rated capacity (cfg+0xB0): the median of the last 7
-qualified capacity estimates (the capacity learning's raw estimates, 0xA04B,
-taken with the mean cell temperature within 15-45 °C over the whole span
-between their two anchors), moving at most 2 % down or 1 % up per 30 days
-by the RTC, within 50-100 %. Until 3 qualified estimates exist, a cycle
-model: 100 % less 20 % per 3000 equivalent full cycles, the cycle count
-0x1007 (discharged Ah / rated Ah, from the discharge counter 0x1004).
+Read only (`src/soc/soh.rs`, `src/soc/SOH.md`, IMPROVEMENTS.md 11). The SOH
+OpenSeplos reports (0x1006, CAN 0x355, the display, BLE, the bank) is the
+measured capacity over the rated capacity (cfg+0xB0), moving at most 2 %
+down or 1 % up per 30 days by the RTC, within 50-100 %. The capacity it
+moves toward:
+- with 3 plateau-step results and a `Q_low` (0xA0C0 below): `Q_low` + the
+  median of the last 7 `Q_top`s (corrected to 25 °C);
+- else with 3 qualified estimates: their median, weighted by the square of
+  each estimate's SOC span (the capacity learning's raw estimates, 0xA04B,
+  taken with the mean cell temperature within 15-45 °C over the whole span
+  between their two anchors);
+- else none: the model, 100 % less 20 % per 3000 equivalent full cycles
+  (the cycle count 0x1007: discharged Ah / rated Ah, from the discharge
+  counter 0x1004) and less the calendar term (0xA0D5).
+
 Readers: `tools/osettings.py --learned`, batlog (`ha_bms.py`: "SOH source",
 "Capacity, measured", "SOH capacity estimates"). A read stays within
 0xA050..0xA05F. Older builds answer exception 02 (and report C's SOH).
@@ -482,10 +489,10 @@ Readers: `tools/osettings.py --learned`, batlog (`ha_bms.py`: "SOH source",
 |---|---|
 | 0xA050 | format (1) |
 | 0xA051 | the SOH reported, 0.1 % (as 0x1006) |
-| 0xA052 | its source: 0 the cycle model (fewer than 3 qualified estimates), 1 the measured capacity |
-| 0xA053 | the cycle model's SOH, 0.1 % |
+| 0xA052 | its source: 0 the model (nothing measured yet: cycles and calendar, 0xA0D4), 1 the anchor estimates (0xA055), 2 the plateau step and the anchors (`Q_low` + `Q_top`, 0xA0C1) |
+| 0xA053 | the cycle model's SOH, 0.1 % (cycles only; the model with the calendar term is 0xA0D4) |
 | 0xA054 | the measured SOH, 0.1 % (rate limited); 0 not yet |
-| 0xA055 | the measured capacity: the median of the qualified estimates kept, Ah x 100; 0 none (shown from the first; the SOH uses it from the third) |
+| 0xA055 | the anchor estimates' capacity: the median of the qualified estimates kept, weighted by their SOC span squared (an estimate stored before the spans were kept counts as 30 %), Ah x 100; 0 none (shown from the first; the SOH uses it from the third) |
 | 0xA056 | qualified estimates taken |
 | 0xA057 | qualified estimates in the median (0-7) |
 | 0xA058 | estimates not qualified (temperature) |
@@ -507,6 +514,85 @@ estimates kept (7 x u16, ‰ of rated); 0 to +40; +40 the save's sequence
 number, CRC-32 (IEEE) of bytes 0..44 at +44. Read at start-up before the
 tasks start; written when an estimate is taken (qualified or not) and when
 the measured SOH moves.
+
+## State of health: its parts (FC04 0xA0C0, Rust only)
+
+What the SOH (0xA050) is made of (`soc::soh::Report::part`; method and
+evidence in `src/soc/SOH.md`). Read only but for 0xA0DE. A read stays
+within 0xA0C0..0xA0EF; older builds answer exception 02. Capacities Ah x
+100 (0 none); ‰ of the rated capacity where it says so. Reader:
+`tools/osettings.py --learned`; batlog / Home Assistant ("SOH confidence",
+"Capacity source", "Capacity target", "Resistance growth", "SOH model",
+"Plateau step Q_top").
+
+**The plateau step** (`soc::step`): the charge from a full charge with a CV
+tail to the step between the two LFP/graphite discharge plateaus (the
+graphite's stage transition, ~67 % SOC), on a discharge at 0.01-0.1C,
+15-35 °C, without a recharge of 1 % in between: `Q_top`. Corrected to 25 °C
+by 2 ‰ of rated per °C. The capacity below the step, `Q_low`, from an
+anchor estimate spanning 50 % or more (its capacity less the median
+`Q_top`), before the first one a prior: the capacity in force when the
+third `Q_top` came less their median.
+
+| Register | Content |
+|---|---|
+| 0xA0C0 | format (1) |
+| 0xA0C1 | the capacity the SOH moves toward (before the 100 % cap), Ah x 100; 0 none (the model) |
+| 0xA0C2 | the median `Q_top` (at 25 °C), Ah x 100 |
+| 0xA0C3 | `Q_top`s kept (0-7; the step's capacity from 3) |
+| 0xA0C4 | `Q_low` in use, Ah x 100; 0 none |
+| 0xA0C5 | `Q_low`'s calibrations behind it (0-5); 0 with 0xA0C4 set: the prior |
+| 0xA0C6 | the last `Q_top` as measured, Ah x 100 |
+| 0xA0C7 | the same at 25 °C |
+| 0xA0C8 | its run's mean cell temperature, 0.1 °C, i16; 0x8000 none |
+| 0xA0C9 | its run's mean discharge current, 0.1 A |
+| 0xA0CA | whole days since it; 0xFFFF none (or no RTC time) |
+| 0xA0CB, 0xA0CC | step runs completed, aborted (kept in the EEPROM) |
+| 0xA0CD-0xA0D0 | runs aborted since the start: a recharge (1 % below the deepest point), the temperature (outside 15-35 °C), 72 h, no step by 60 % deep. A run counts from 15 % deep: a recharge before that (the daily case) is not one |
+| 0xA0D1 | the run now: 0 none, 1 armed (a full charge with a tail), 2 binning, 3 a step found, waiting for the next bins |
+| 0xA0D2 | its depth, ‰ of rated |
+| 0xA0D3 | the anchor estimates' weighted median (as 0xA055), Ah x 100 |
+| 0xA0D4 | the model SOH, ‰: the cycle model less the calendar term, at least 500 |
+| 0xA0D5 | the calendar term, ‰: 20 ‰ x √(effective age / 1 year) |
+| 0xA0D6 | the cycle model's loss, ‰ (1000 - 0xA053) |
+| 0xA0D7 | the effective age, days at 25 °C and below 60 % SOC (`soc::aging`: hours counted by the RTC, x 0.48 at 5 °C .. x 1.89 at 45 °C, x 1.15 at 60-90 % SOC, x 1.5 above; time while the BMS is off at most 92 days at once; and the days before the first count from 0xA0DE, at 0.84) |
+| 0xA0D8 | resistance growth: the average cell's resistance now over its baseline, ‰, the bands' mean weighted by their windows; 0 none |
+| 0xA0D9 | the band (0-7, 5 °C each, as 0xA06E) with the most windows among those; 0xFFFF none |
+| 0xA0DA, 0xA0DB | that band's resistance now and its baseline, µΩ |
+| 0xA0DC | cells whose relative resistance rose since first believed (as 0xA07B: a connection or a cell, not the pack's aging) |
+| 0xA0DD | confidence: bits 0-1 the level, 0 the model, 1 measured but stale (the last estimate of the source in use over 180 days ago) or scattered (half the interquartile range of its ring over 3 % of rated), 2 measured, recent and consistent, 3 the step and the anchors both there and within 3 %; bit 4 the step and the anchors more than 5 % apart; bit 5 no step result in 90 days; bit 6 resistance growth 1300 ‰ or more; bit 7 a cell's resistance rising; bit 8 the features record not restored at this start |
+| 0xA0DE | R/W: in service since, days since 2000-01-01 (0 not set; 0-36524; at most today, else not taken). Seeds the calendar model with the days before this build's first start. Saved in the features record |
+| 0xA0DF | what the start found of the features record: 0 the read failed (nothing saved this run), 1 none, 2 restored, 3 for another rated capacity (not used) |
+| 0xA0E0 + k | band k's resistance growth, ‰ (0 none: not Active, no baseline, or fewer than 9 windows since it) |
+| 0xA0E8 + k | band k's baseline, µΩ: the resistance in use when the band was first Active (0xA086 + k then); 0 none. Cleared with the learned resistances (0xA00B) |
+
+The resistance per band is `charge::ccl`'s (0xA086 + k): the learner's
+median of its last 9 windows, each scaled to the band's centre temperature
+(5 % per °C, `outputs::balance_learn`). Growth compares a band with itself
+only: the activation energy fitted on the development pack was 33-47 kJ/mol
+depending on the range and the window. 1000 ‰ is the pack as OpenSeplos
+first learned it, not as new; datasheets end a cell at 150 % of its initial
+resistance. Not in the SOH, not on CAN.
+
+**The features record** (two copies, each in two pieces: EEPROM
+2640..2688 + 2768..2816 and 2896..2944 + 3024..3072, the tails of history
+slots 20-23, the newer valid one used, `src/storage/copies.rs`; 96 bytes,
+little-endian): "SF", version 1, 0; +4 the rated capacity (Ah x 100); +6
+the `Q_top`s kept (low nibble) and their next slot (high nibble), +7 the
+same for `Q_low`; +8 the `Q_top`s (7 x u16, ‰ of rated at 25 °C); +22 the
+`Q_low`s (5 x u16, ‰); +32 their anchor estimates' spans (5 x u8, %); +37
+the prior `Q_low` (‰, 0 none); +39 the anchor estimates' spans (7 x u8, %,
+by the v1 record's ring slots); +46 runs completed, +48 aborted; +50 the
+last `Q_top` as measured (‰), +52 its temperature (0.1 °C, i16), +54 its
+current (0.1 A), +56 its RTC time (s since 2000); +60 the effective age
+counted (milli-hours), +64 the RTC time counted to, +68 in service since,
++70 the first count's day (days since 2000); +72 the resistance baselines
+(8 x u16, µΩ); +88 the save's sequence number, +92 CRC-32 (IEEE) of bytes
+0..92. Written when a `Q_top` or a `Q_low` is taken, an anchor estimate
+qualifies, a baseline is taken or cleared, "in service since" is written,
+and once a day for the calendar. A record for another rated capacity is
+not used. A pack updated from a build before it keeps its v1 record's
+measured SOH; the features start empty.
 
 ## Charge current limit (FC04 0xA060, Rust only)
 
