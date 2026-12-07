@@ -38,6 +38,7 @@ learn-replay = "run --release --example learn_replay --"
 ccl-replay = "run --release --example ccl_replay --"
 regs-equiv = "run --release --example regs_equiv --"
 bank-sim = "run --release --example bank_sim --"
+pack-sim = "run --release --example pack_sim --"
 # The firmware's builds add LLVM's inline threshold 40 (opt-level "s" alone
 # inlines more): 5.6 KB less flash, the same instruction count in the
 # emulator (single pack, 40 s). Here and not in [target] rustflags, so the

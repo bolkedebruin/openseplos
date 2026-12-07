@@ -1,4 +1,4 @@
-# Every push and pull request: the host tests, the firmware (default and
+# Every push and pull request: the host tests and the pack simulator, the firmware (default and
 # its variants, with the flash budget), the bootloader, the installer pack,
 # and the emulator's unit tests. The images uploaded here are built from an
 # unpatched cargo registry: patches/apply.sh (the emulator-only
@@ -39,6 +39,13 @@ jobs:
         run: cargo test-host
       - name: cargo test -p bootimage
         run: cargo test -p bootimage
+      # The firmware against a simulated pack (examples/pack_sim/README.md):
+      # the invariants catch deliberately broken loops, then 20 seeded runs
+      # of each scenario; fails on a violation that is not a known finding.
+      - name: Pack simulator
+        run: |
+          cargo pack-sim --self-test
+          cargo pack-sim 420
       # No `cargo fmt --check`: the tree is not rustfmt-formatted.
 
   firmware:
