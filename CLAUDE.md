@@ -50,8 +50,8 @@ codegen unit (`Cargo.toml`: at 2 the bank code no longer fits; the flash budget 
   Once applied, every later firmware build on that machine carries it, release images
   too. CI builds the images it uploads from an unpatched registry and patches only in
   the emulator job (`.github/workflows/ci.yml`, `integration.yml`).
-- Env (`.cargo/config.toml`): `DEFMT_LOG=info,openseplos::comms::modbus=debug` (the Modbus port counts at debug,
-  shown apart in HA), `EMBASSY_EXECUTOR_TASK_ARENA_SIZE=32768`. Don't set `DEFMT_LOG` in the shell for a flash build:
+- Env (`.cargo/config.toml`): `DEFMT_LOG=info,openseplos::comms::modbus=debug` and the bank modules at warn (the Modbus port counts at debug,
+  shown apart in HA; the bank's role and address are in its status, Modbus 0xA010), `EMBASSY_EXECUTOR_TASK_ARENA_SIZE=32768`. Don't set `DEFMT_LOG` in the shell for a flash build:
   it overrides the config. `LIBUNICORN_PATH` (default `emulator/engine/build/lib`): the emulator's engine,
   upstream Unicorn at a pinned commit plus the patch series in `emulator/engine/patches/` (TIM2-4 on the exact clock,
   the wake deadline, peripheral interrupts as levels, a settable CPUID, the clone's timer quirk as an option

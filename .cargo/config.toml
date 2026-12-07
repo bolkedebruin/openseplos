@@ -21,9 +21,11 @@ runner = "probe-rs run --chip STM32F105VC"
 
 [env]
 # Info, and the Modbus port counts and samples at debug (the HA view
-# shows debug lines apart). Don't set DEFMT_LOG in the shell for flash
-# builds: it overrides this.
-DEFMT_LOG = "info,openseplos::comms::modbus=debug"
+# shows debug lines apart). The bank modules at warn (about 1 KB of
+# flash): the role, the address and the system block are in the bank
+# status and the system block (Modbus 0xA010, 0xA030). Don't set DEFMT_LOG
+# in the shell for flash builds: it overrides this.
+DEFMT_LOG = "info,openseplos::comms::modbus=debug,openseplos::bank=warn,openseplos::comms::can::bank_task=warn,openseplos::comms::can::bank_rs485=warn,openseplos::comms::can::bank_can=warn"
 EMBASSY_EXECUTOR_TASK_ARENA_SIZE = "32768"
 # The patched Unicorn for the emulator runner (emulator/engine/build.sh:
 # Release, ARM only, the exact instruction clock, interrupts as levels). The
