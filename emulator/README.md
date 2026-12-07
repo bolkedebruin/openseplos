@@ -26,7 +26,9 @@ The integration tests and CI use it; nothing here needs a Seplos binary.
   (current), the RTC and the 24C512 EEPROM (`--eeprom` file), the BLE module
   (`ble_module.py`, AT commands then Modbus), the LCD on USART2, the
   parallel address chain (`gpio_chain.py`); a battery model (`BatteryModel`,
-  `scenarios.py`, `--scenario`), a CLI status line or a TUI (`--tui`).
+  `scenarios.py`, `--scenario`; with `--fet-current` its current flows only
+  through the MOSFETs the firmware has on), a CLI status line or a TUI
+  (`--tui`).
 - **Several boards**: `bridge/can_hub.py` runs boards in lock-step on one
   virtual CAN or RS485 bus (`can_hub_client.py` is the board side).
 
@@ -42,6 +44,7 @@ The integration tests and CI use it; nothing here needs a Seplos binary.
 | `bootstub/` | the boot stand-in for 0x08000000 and the flash-file builder |
 | `bridge/` | UART-to-TCP bridge, update tools, the CAN/RS485 hub, bank scenarios, a virtual Victron GX (`bridge/README.md`) |
 | `ci/boot_scenarios.py` | the boot and update paths, pass/fail |
+| `ci/fault_scenarios.py`, `ci/fault_probe.py`, `ci/fault_config.json` | the firmware's protections, pass/fail: battery scenarios and injected faults, checked from outside |
 | `test_*.py`, `bridge/test_*.py` | unit tests (no CPU, no firmware) |
 
 ## Setup
@@ -135,7 +138,7 @@ whatever runs there.)
 
 ```sh
 cd emulator
-uv run --no-sync python -m unittest discover -s . -p 'test_*.py'            # 94 tests, <1 s
+uv run --no-sync python -m unittest discover -s . -p 'test_*.py'            # 100 tests, <1 s
 cd bridge
 uv run --project .. --no-sync python -m unittest discover -s . -p 'test_*.py'   # 71 tests, ~2 s
 python3 test_serial_updater.py app.ehex     # fwupdate's serial mode over a pty, ~80 s
@@ -156,6 +159,51 @@ python3 emulator/ci/boot_scenarios.py [--out DIR] [--only direct,stub,stage0,dow
 | `download` | `bridge/fwupdate.py --enter-bootloader --verify` over the bridge: 0x1519, reset, slot A's download mode, RFL/WFE/WFD/WFG, the new application answers 0x1700 |
 | `slot` | `tools/blupdate.py --tcp ... send`: slot B written by the running firmware after slot A confirmed; the next power-on starts slot B |
 | `seplos` | local only, see below |
+
+### Fault scenarios
+
+The firmware's protections, pass/fail, with the release ELF (about 2 min
+on an M-series Mac, the scenarios in parallel; the keepalive scenario's
+640 s of guest time is most of it):
+
+```sh
+python3 emulator/ci/fault_scenarios.py [--out DIR] [--only NAME,..] [--jobs N] [--timeout S] [--list]
+```
+
+Each scenario is one emulator process, started directly, through
+`ci/fault_probe.py`: seplos_emu with a probe that writes what the board
+shows from outside as JSON lines in guest time (the gate pins, CAN2's
+frames, the status bits over Modbus FC01 0x1200 and the pack block FC04
+0x1000 on UART4 every 100 ms, the scenario's steps, the AFE's balance
+writes) and injects faults on a schedule: the AFE not acknowledging or
+answering with a bad CRC, the current sense not acknowledging, an NTC
+open or shorted, an output short (the PA9 comparator and its interrupt,
+no voltage at the output for the precharge), the inverter's keepalive
+(0x305) and its end. The config page is `ci/fault_config.json`, the
+firmware's factory defaults (`src/config/defaults.rs`), checked byte for
+byte first; the current flows only through closed MOSFETs
+(`--fet-current`). Victron protocol unless a scenario says Pylon. The
+runner checks the gate pins, the status bits, 0x351 / 0x35A (Pylon
+0x359 / 0x35C), the firmware's log lines, and the timing against the
+configured delays; a table at the end, the logs kept on a failure (or in
+`--out`).
+
+| Scenario | What it proves |
+|---|---|
+| `idle`, `charge`, `discharge`, `full_cycle` | no protection, failure or warning in the log; the FETs stay on (charging through the passive limiter at 100 A) |
+| `cell_ov` | cell 4 at 3650 mV: high alarm; at 3750 mV the charge FET opens (no delay counter), 0x35A HighCellVoltage, CCL 0; held at 3600 mV, released below 3400 mV |
+| `cell_uv`, `cell_uv_pylon` | cell 6 at 2400 mV: the discharge FET opens, latched at rest, released by a charge current; Pylon: 0x359 LowVoltage, 0x35C discharge enable |
+| `overcurrent_charge`, `overcurrent_discharge` | 150 A: the alarm at once, the limiter after 1.1 s (charge), the FET opens after 10.1 s, auto-release 60 s later |
+| `short_circuit` | -500 A: the 1 ms secondary discharge over-current opens PA10 after 300 ms, released 60 s later |
+| `output_short`, `output_short_precharge` | the PA9 interrupt: within 10 s of a precharge a short circuit at once; later back to precharge, which finds the output short |
+| `high_temp`, `low_temp` | 65 °C: both FETs open, released at 35 °C; -12 °C: charging blocked, discharging allowed, released at 10 °C |
+| `imbalance` | only cell 1 balances (the neighbour rule), written to the AFE; the cell-difference alarm |
+| `afe_nack_burst`, `afe_crc_burst` | 1 s without a good AFE read: retried, nothing stops |
+| `afe_outage` | 3.5 s of bad CRCs: stale after 2 s, CCL/DCL 0, back with the next good read; the FETs stay on |
+| `afe_fault` | the AFE gone: the AFE fault after ten 2 s restarts, failure and both FETs off 5.1 s later |
+| `ntc_open`, `ntc_short` | a cell / the power NTC reads +125 °C: over-temperature, the NTC failure 5.1 s after its mean leaves the range; cleared when it is back |
+| `current_sense_lost` | 1 s without current readings: both FETs off; back after 10 good readings |
+| `keepalive_loss` | the inverter's keepalive stops: 600 s later the comm loss, CCL/DCL halved |
 
 ### Engine parity
 

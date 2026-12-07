@@ -1,6 +1,7 @@
 # On pushes to main (merges) and by hand: the firmware and the bootloader
-# in the emulator (the boot and update paths), fwupdate's serial mode,
-# and short runs of the bank simulator and the regs-equiv harness.
+# in the emulator (the boot and update paths), fwupdate's serial mode, the
+# firmware's protections in the emulator (fault scenarios), and short runs
+# of the bank simulator and the regs-equiv harness.
 #
 # The firmware here is built for the emulator: patches/apply.sh patches
 # embassy-stm32 in this job's cargo registry (an emulator-only workaround;
@@ -25,7 +26,7 @@ env:
 
 jobs:
   emulator:
-    name: Boot and update paths in the emulator
+    name: Boot, update and fault scenarios in the emulator
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -66,6 +67,7 @@ jobs:
           cargo fetch
           patches/apply.sh
       - name: Build the firmware and the bootloader
+        id: build
         run: |
           env -u DEFMT_LOG cargo build-fw --release
           python3 tools/osbl/osbl.py build
@@ -75,12 +77,25 @@ jobs:
       - name: fwupdate serial mode
         working-directory: emulator/bridge
         run: python3 test_serial_updater.py ../../target/openseplos.ehex
+      # The protections (battery scenarios, injected sensor and bus faults),
+      # checked on the gate pins, Modbus, CAN and the log; also when a step
+      # above failed, as long as the firmware built.
+      - name: Fault scenarios
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 emulator/ci/fault_scenarios.py --out fault-logs
       - name: Upload the boot logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: boot-logs-${{ github.sha }}
           path: boot-logs/
+          if-no-files-found: ignore
+      - name: Upload the fault-scenario logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fault-logs-${{ github.sha }}
+          path: fault-logs/
           if-no-files-found: ignore
 
   simulations:

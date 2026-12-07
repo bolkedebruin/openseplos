@@ -110,6 +110,13 @@ class Scenario:
 # =============================================================================
 # Built-in scenarios
 # =============================================================================
+# The fault scenarios cross the firmware's factory thresholds with margin
+# and last past its delays (ci/fault_scenarios.py checks them): cell OV
+# above 3650 mV, released below 3400 mV; cell UV below 2700 mV, latched
+# until a charge current; charge / discharge over-current at 110 A for
+# more than 10 s; charge / discharge over-temperature above 55 / 60 °C;
+# charge under-temperature below -10 °C, discharge below -15 °C
+# (src/config/defaults.rs, src/alarms/).
 
 BUILTIN_SCENARIOS = {
     "idle": Scenario("Idle", [
@@ -155,6 +162,8 @@ BUILTIN_SCENARIOS = {
         ScenarioStep(5000, current_10ma=0,
                      cell_voltages=[3400]*3 + [3600] + [3400]*12,
                      label="Charge stopped, recovering"),
+        ScenarioStep(5000, current_10ma=0, cell_voltages=3350,
+                     label="Recovered, all cells 3350mV"),
     ]),
 
     "cell_uv": Scenario("Cell Under-Voltage", [
@@ -169,12 +178,15 @@ BUILTIN_SCENARIOS = {
         ScenarioStep(5000, current_10ma=0,
                      cell_voltages=[3200]*5 + [2600] + [3200]*10,
                      label="Discharge stopped, recovering"),
+        ScenarioStep(5000, current_10ma=2000,
+                     cell_voltages=[3200]*5 + [2900] + [3200]*10,
+                     label="Charging at 20A"),
     ]),
 
     "overcurrent_charge": Scenario("Charge Over-Current", [
         ScenarioStep(3000, current_10ma=5000, cell_voltages=3300,
                      label="Normal charge"),
-        ScenarioStep(5000, current_10ma=15000, cell_voltages=3300,
+        ScenarioStep(12000, current_10ma=15000, cell_voltages=3300,
                      label="OC! 150A charge"),
         ScenarioStep(5000, current_10ma=0, cell_voltages=3300,
                      label="Charge cut off"),
@@ -183,7 +195,7 @@ BUILTIN_SCENARIOS = {
     "overcurrent_discharge": Scenario("Discharge Over-Current", [
         ScenarioStep(3000, current_10ma=-5000, cell_voltages=3300,
                      label="Normal discharge"),
-        ScenarioStep(5000, current_10ma=-15000, cell_voltages=3300,
+        ScenarioStep(12000, current_10ma=-15000, cell_voltages=3300,
                      label="OC! -150A discharge"),
         ScenarioStep(5000, current_10ma=0, cell_voltages=3300,
                      label="Discharge cut off"),
@@ -192,14 +204,14 @@ BUILTIN_SCENARIOS = {
     "high_temp": Scenario("High Temperature", [
         ScenarioStep(3000, cell_temps=250, label="Normal 25°C"),
         ScenarioStep(3000, cell_temps=450, label="Rising to 45°C"),
-        ScenarioStep(5000, cell_temps=600, label="OT! 60°C"),
+        ScenarioStep(5000, cell_temps=650, label="OT! 65°C"),
         ScenarioStep(5000, cell_temps=350, label="Cooling to 35°C"),
     ]),
 
     "low_temp": Scenario("Low Temperature", [
         ScenarioStep(3000, cell_temps=250, label="Normal 25°C"),
         ScenarioStep(3000, cell_temps=50, label="Dropping to 5°C"),
-        ScenarioStep(5000, cell_temps=-100, label="UT! -10°C"),
+        ScenarioStep(5000, cell_temps=-120, label="UT! -12°C"),
         ScenarioStep(5000, cell_temps=100, label="Warming to 10°C"),
     ]),
 

@@ -1,0 +1,21 @@
+{
+    "_comment": "Config page for ci/fault_scenarios.py: the firmware's factory defaults (src/config/defaults.rs, C_FACTORY_PRIMARY), which the runner checks byte for byte before it runs; only the protocol entry (0xD0) is set per scenario. The emulator's built-in defaults differ from the factory page at 0x04/0x08 (pack high-alarm and OV recovery) and 0xDD (failure switches), set here.",
+    "can_protocol": "pylon",
+    "protection": {
+        "pack_ov_alarm_10mv": 5400,
+        "pack_ov_alarm2_10mv": 5400
+    },
+    "flag_dd": 111,
+    "battery": {
+        "cells_in_series": 16,
+        "cell_voltages_mv": [
+            3320, 3318, 3322, 3315, 3325, 3310, 3319, 3321,
+            3317, 3323, 3312, 3326, 3314, 3320, 3316, 3324
+        ],
+        "cell_temps_01c": [250, 252, 248, 251],
+        "mosfet_temp_01c": 280,
+        "ambient_temp_01c": 245,
+        "pack_current_10ma": 0,
+        "soc_permille": 800
+    }
+}

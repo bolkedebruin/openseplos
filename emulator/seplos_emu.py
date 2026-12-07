@@ -1479,8 +1479,11 @@ class I2CFuelGauge(I2CSlave):
       Register 2: raw voltage (u16, scaled to mV)
     """
 
-    def __init__(self, battery):
+    def __init__(self, battery, gate=None):
         self.battery = battery
+        # --fet-current: gate(current) -> the current that flows through
+        # the MOSFETs as the firmware drives them (SeplosEmulator.fet_current)
+        self.gate = gate
         self.reg_addr = 0
         self.read_buf = []
         self.read_idx = 0
@@ -1512,6 +1515,8 @@ class I2CFuelGauge(I2CSlave):
             # With default cal_factor=5000 and offset=0, raw passes through.
             # Pack current is in 10mA units; return as signed i16.
             raw = self.battery.pack_current  # 10mA units
+            if self.gate:
+                raw = self.gate(raw)
             raw = max(-32000, min(32000, raw))
             val = raw & 0xFFFF
         elif reg == 2:
@@ -2067,6 +2072,9 @@ CAN_PROTOCOLS = [
     "didu",             # 23 = website  –: DIDU CAN
 ]
 CAN_PROTOCOL_MAP = {name: idx for idx, name in enumerate(CAN_PROTOCOLS)}
+# Entry 5 is the Victron protocol in both firmwares (src/comms/can/victron.rs,
+# VICTRON_PROTOCOL_INDEX); "sma" is the website's name for it.
+CAN_PROTOCOL_MAP["victron"] = 5
 
 
 def build_flash_config(cfg_json):
@@ -2222,6 +2230,9 @@ def build_flash_config(cfg_json):
     buf[0xDA] = cfg_json.get("flag_da", 0x9B)
     buf[0xDB] = cfg_json.get("flag_db", 0x0F)
     buf[0xDC] = cfg_json.get("flag_dc", 0x03)
+    # cfg+0xDD, the failure switches (src/config/switches.rs `failure`): 0
+    # (all off) unless set; the factory default is 0x6F.
+    buf[0xDD] = cfg_json.get("flag_dd", 0x00)
 
     # NOTE: Firmware version is NOT in the config struct.
     # It's embedded in the firmware binary itself and reported via Modbus.
@@ -3291,6 +3302,24 @@ class SeplosEmulator:
             # Store for unregistered peripherals (read-back)
             self._periph_shadow[offset & ~3] = value
 
+    def fet_current(self, current):
+        """--fet-current: the scenario's pack current (10 mA, + = charge) as
+        it flows through the MOSFETs the firmware drives
+        (src/outputs/mosfet_drive.rs): a charge current needs the charge FET
+        (PA11) or the current limiter (PE13) on, a discharge current the
+        discharge FET (PA10) or the precharge FET (PD0); otherwise 0. The
+        other direction's FET may be off (its body diode conducts). The
+        limiter's and the precharge resistor's own limits are not modelled."""
+        def on(port, pin):
+            r = self.gpio[port].regs
+            cr = r.get(0, 0) | (r.get(4, 0) << 32)
+            return (cr >> (4 * pin)) & 3 != 0 and (r.get(0xC, 0) >> pin) & 1
+        if current > 0 and not (on("A", 11) or on("E", 13)):
+            return 0
+        if current < 0 and not (on("A", 10) or on("D", 0)):
+            return 0
+        return current
+
     def pack_address(self):
         """The firmware's pack address (runtime + 0x70): the Modbus slave
         address of UART4 and of the BLE link."""
@@ -3831,7 +3860,8 @@ class SeplosEmulator:
         log.info("Attached AFE (0x1A) to I2C Bus 2 (GPIOC)")
 
         # Attach fuel gauge to I2C Bus 3 (GPIOC, address 0x40)
-        self.fuel_gauge = I2CFuelGauge(self.battery)
+        self.fuel_gauge = I2CFuelGauge(self.battery,
+                                       gate=self.fet_current if getattr(self, "fet_gating", False) else None)
         self.i2c_bus3.attach(0x40, self.fuel_gauge)
         log.info("Attached Fuel Gauge (0x40) to I2C Bus 3 (GPIOC)")
 
@@ -4692,8 +4722,8 @@ def main():
                         help="RTC chip time at start (it runs on the guest clock; default: "
                              "unset, so the firmware writes its default time)")
     parser.add_argument("--protocol", "-p", default=None,
-                        choices=CAN_PROTOCOLS,
-                        help="CAN inverter protocol (overrides config)")
+                        choices=list(CAN_PROTOCOL_MAP),
+                        help="CAN inverter protocol (overrides config; victron = sma, entry 5)")
     parser.add_argument("--tui", action="store_true",
                         help="Rich terminal UI (requires textual)")
     parser.add_argument("--scenario", "-s", default=None,
@@ -4813,6 +4843,10 @@ def main():
     parser.add_argument("--stop-ms", type=float, default=None, metavar="MS",
                         help="End the run (exit code 0) once MS ms of guest time have passed "
                              "since power-on (over system resets): a fixed-length run for tests and CI")
+    parser.add_argument("--fet-current", action="store_true",
+                        help="The scenario's current flows only through the MOSFETs the firmware has on "
+                             "(charge: PA11 or PE13, discharge: PA10 or PD0); otherwise the current "
+                             "sense reads 0, as on a pack whose FETs opened")
     parser.add_argument("--chain", action="store_true",
                         help="CAN hub: PD3-PD6 on the pack chain's wires (the RJ45 pins 3, 4, 6 "
                              "between neighbours, the hub's pack_chain.py; gpio_chain.py)")
@@ -4842,6 +4876,7 @@ def main():
     SeplosEmulator.start_csr = args.reset_csr
     SeplosEmulator.stop_ms = args.stop_ms
     SeplosEmulator.clone_timer_ug = args.clone_timer_ug
+    SeplosEmulator.fet_gating = args.fet_current
     emu = SeplosEmulator(args.firmware, trace=args.trace, verbose=args.verbose,
                          config_path=args.config, bootloader=args.seplos_bootloader,
                          marker=not args.no_marker, fw_profile=args.fw_profile, flash=flash)
