@@ -172,8 +172,8 @@ python3 emulator/ci/fault_scenarios.py [--out DIR] [--only NAME,..] [--jobs N] [
 
 Each scenario is one emulator process, started directly, through
 `ci/fault_probe.py`: seplos_emu with a probe that writes what the board
-shows from outside as JSON lines in guest time (the gate pins, CAN2's
-frames, the status bits over Modbus FC01 0x1200 and the pack block FC04
+shows from outside as JSON lines in guest time (the gate pins, at the
+time of the firmware's GPIO write, CAN2's frames, the status bits over Modbus FC01 0x1200 and the pack block FC04
 0x1000 on UART4 every 100 ms, the scenario's steps, the AFE's balance
 writes) and injects faults on a schedule: the AFE not acknowledging or
 answering with a bad CRC, a cell reading frozen, the current sense not

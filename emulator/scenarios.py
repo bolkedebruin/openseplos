@@ -217,9 +217,16 @@ BUILTIN_SCENARIOS = {
 
     "imbalance": Scenario("Cell Imbalance", [
         ScenarioStep(3000, cell_voltages=3300, label="Balanced"),
+        # No cell at 3300 mV, so every cell's reading moves with the step:
+        # a cell held at exactly its "Balanced" value while the median moves
+        # 40 mV is what the firmware's break-line check looks for (a frozen
+        # reading, src/alarms/current.rs stuck_cells: 51 passes = 5.1 s),
+        # and a 5 s step ends on one side of that or the other depending on
+        # the AFE task's phase against the 100 ms pass. All below 3400 mV:
+        # no balancing before the severe step.
         ScenarioStep(5000,
-                     cell_voltages=[3400, 3380, 3360, 3340, 3320, 3300, 3280, 3260,
-                                    3240, 3220, 3200, 3180, 3160, 3140, 3120, 3100],
+                     cell_voltages=[3390, 3370, 3350, 3330, 3310, 3290, 3270, 3250,
+                                    3230, 3210, 3190, 3170, 3150, 3130, 3110, 3090],
                      label="Drifting apart (300mV spread)"),
         ScenarioStep(5000,
                      cell_voltages=[3500, 3450, 3400, 3350, 3300, 3250, 3200, 3150,

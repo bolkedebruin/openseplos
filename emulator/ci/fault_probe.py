@@ -11,7 +11,9 @@ ci/fault_scenarios.py runs it; it can be run by hand too:
 Events (one JSON object per line, "t" = guest ms since power-on):
 
   {"k": "pin", "pin": "PA10", "v": 0|1}    a MOSFET gate or output pin
-        changed (its output level; 0 while the pin is not an output):
+        changed (its output level; 0 while the pin is not an output), at
+        the guest time of the firmware's GPIO write (not at the end of the
+        batch, which can be milliseconds later while the firmware sleeps):
         PA10 discharge, PA11 charge, PD0 precharge, PB11 precharging,
         PE12 heater, PE13 current limiter, PE9 power hold, PD11 alarm,
         PC4 fault (CLAUDE.md, "Hardware")
@@ -222,11 +224,46 @@ def install_fault_hooks(seplos_emu):
     seplos_emu.BatteryModel.get_adc_values = get_adc_values
 
 
+def install_pin_hook(seplos_emu):
+    """The reported pins' changes at the time of the GPIO write: the probe
+    is polled only between batches of 10 000 instructions, and a batch in
+    which the firmware sleeps (WFI, the engine's clock skipping ahead) can
+    span several ms of guest time, so a pin seen at the batch's end can
+    have changed milliseconds earlier (an output-short handler's PA10 write
+    6 us after the PA9 edge was stamped 3 ms late). Only writes that can
+    change a reported pin rescan: CRL/CRH and ODR, and BSRR/BRR with one of
+    those pins' bits (not the bit-banged I2C on the same ports)."""
+    G = seplos_emu.GPIO
+    masks = {}
+    for port, pin in PINS:
+        masks[f"GPIO{port}"] = masks.get(f"GPIO{port}", 0) | (1 << pin)
+    orig = G.write
+
+    def write(self, offset, size, value):
+        orig(self, offset, size, value)
+        probe = STATE.get("probe")
+        m = masks.get(self.name)
+        if probe is None or m is None:
+            return
+        off = offset & ~3
+        if off == G.BSRR:
+            hit = value & m or (value >> 16) & m
+        elif off == G.BRR:
+            hit = value & m
+        else:
+            hit = off in (G.CRL, G.CRH, G.ODR)
+        if hit:
+            probe.scan_pins()
+
+    G.write = write
+
+
 class Probe:
     """In place of the PC port link (seplos_emu.ModbusDisplayLink): polled
     after every batch of guest instructions."""
 
     def __init__(self, usart, display, uc, mb_period, keepalive, **_):
+        STATE["probe"] = self
         self.uc = uc
         self.mb_period = mb_period
         self.keepalive = keepalive
@@ -243,12 +280,7 @@ class Probe:
         emu = STATE["emu"]
         t = now_ms()
         FAULTS.update()
-        for port, pin in PINS:
-            v = pin_level(emu, port, pin)
-            name = f"P{port}{pin}"
-            if self.pins.get(name) != v:
-                self.pins[name] = v
-                emit("pin", pin=name, v=v)
+        self.scan_pins()
         sc = emu.scenario_runner.active
         step = (sc.current_step, sc.steps[sc.current_step].label) if sc and sc.started else None
         if step and step != self.step:
@@ -264,6 +296,18 @@ class Probe:
                 self.ka_next = None
         self._modbus(t)
         STATE["out"].flush()
+
+    def scan_pins(self):
+        """A "pin" event for each reported pin whose level changed. Called
+        from the GPIO model's write (`install_pin_hook`), so the event has
+        the write's guest time, and after every batch."""
+        emu = STATE["emu"]
+        for port, pin in PINS:
+            v = pin_level(emu, port, pin)
+            name = f"P{port}{pin}"
+            if self.pins.get(name) != v:
+                self.pins[name] = v
+                emit("pin", pin=name, v=v)
 
     def _modbus(self, t):
         data = self.uc.ctl_uart_tx_pop(UART4)
@@ -337,6 +381,7 @@ def main():
 
     bxcan.BxCan._log_tx = log_tx
     install_fault_hooks(seplos_emu)
+    install_pin_hook(seplos_emu)
     seplos_emu.ModbusDisplayLink = lambda *a, **kw: Probe(*a, mb_period=mb_period, keepalive=keepalive, **kw)
     sys.argv = [sys.argv[0]] + argv
     try:

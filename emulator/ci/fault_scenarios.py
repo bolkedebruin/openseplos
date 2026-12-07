@@ -239,13 +239,21 @@ def no_vic_alarm(tr, start, end):
             expect(vic(d, item) != 1, f"Victron 0x35A alarm pair {item} at {ms(t)}: {d.hex()}")
 
 
+# The pins' events have the time of the GPIO write (ci/fault_probe.py), to
+# the us. One pass of the pin driver writes PE13 before PA11, as C does
+# (src/outputs/mosfet_drive.rs apply, C 0x0801058C): from the limiter back
+# to the charge FET both are low for the 1-2 us between the two writes.
+# The charge path is judged after the driver's writes have settled.
+SETTLE_MS = 0.05
+
+
 def fets_on(tr, start, end):
     """The discharge FET and the charge path (PA11, or PE13: the passive
     limiter, cfg+0xDA bit7) closed all through [start, end]."""
     expect(tr.pin_steady("PA10", 1, start, end), f"PA10 (discharge) not on through {ms(start)}..{ms(end)}")
     for tc, _ in [(start, None)] + tr.pins.get("PA11", []) + tr.pins.get("PE13", []):
         if start <= tc <= end:
-            expect(tr.charge_path(tc), f"charge path (PA11/PE13) open at {ms(tc)}")
+            expect(tr.charge_path(tc + SETTLE_MS), f"charge path (PA11/PE13) open at {ms(tc)}")
 
 
 def started(tr):
