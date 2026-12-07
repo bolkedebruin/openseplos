@@ -34,6 +34,11 @@ power-on, "to" may be omitted = to the end):
   afe_nack      the AFE (I2C 0x1A) does not acknowledge its address
   afe_crc       the AFE answers every read with a wrong CRC byte
   fg_nack       the fuel gauge (I2C 0x40) does not acknowledge
+  fg_offset:N   the fuel gauge's current reads N (10 mA units, signed) off
+                the current that flows: an offset the zero calibration
+                did not take out
+  afe_stuck:K   the AFE's reading of cell K (0-15) stays at its value when
+                the fault started (a frozen channel)
   ntc_open:N    ADC position N (0-3 cell NTCs 1-4, 4 ambient, 5 power
                 NTC as the firmware's scan reads them) at 4095 counts
   ntc_short:N   the same at 0 counts
@@ -143,6 +148,8 @@ def install_fault_hooks(seplos_emu):
     afe_resp = seplos_emu.I2CAFE._build_read_response
     afe_write = seplos_emu.I2CAFE.i2c_write
     fg_start = seplos_emu.I2CFuelGauge.i2c_start
+    fg_resp = seplos_emu.I2CFuelGauge._build_response
+    frozen = {}
     adc_values = seplos_emu.BatteryModel.get_adc_values
 
     def afe_i2c_start(self, is_read):
@@ -161,7 +168,23 @@ def install_fault_hooks(seplos_emu):
         return afe_write(self, byte)
 
     def afe_build(self):
-        afe_resp(self)
+        stuck = [int(n.partition(":")[2]) for n in FAULTS.active if n.startswith("afe_stuck:")]
+        for k in list(frozen):
+            if k not in stuck:
+                del frozen[k]
+        saved = None
+        if stuck and self.reg_addr == 0x4E:
+            # the frozen cells' values in place of the battery's for this read
+            saved = self.battery.cell_voltages
+            cells = [saved[i % len(saved)] for i in range(16)]
+            for k in stuck:
+                cells[k] = frozen.setdefault(k, cells[k])
+            self.battery.cell_voltages = cells
+        try:
+            afe_resp(self)
+        finally:
+            if saved is not None:
+                self.battery.cell_voltages = saved
         if FAULTS.on("afe_crc") and self.read_buf:
             self.read_buf[-1] ^= 0xFF   # the CRC byte
 
@@ -169,6 +192,14 @@ def install_fault_hooks(seplos_emu):
         if FAULTS.on("fg_nack"):
             return False
         return fg_start(self, is_read)
+
+    def fg_build(self):
+        fg_resp(self)
+        off = sum(int(n.partition(":")[2]) for n in FAULTS.active if n.startswith("fg_offset:"))
+        if off and self.reg_addr == 1 and len(self.read_buf) == 2:
+            raw = int.from_bytes(bytes(self.read_buf), "big", signed=True) + off
+            v = max(-32000, min(32000, raw)) & 0xFFFF
+            self.read_buf = [v >> 8, v & 0xFF]
 
     def get_adc_values(self):
         v = list(adc_values(self))
@@ -187,6 +218,7 @@ def install_fault_hooks(seplos_emu):
     seplos_emu.I2CAFE._build_read_response = afe_build
     seplos_emu.I2CAFE.i2c_write = afe_i2c_write
     seplos_emu.I2CFuelGauge.i2c_start = fg_i2c_start
+    seplos_emu.I2CFuelGauge._build_response = fg_build
     seplos_emu.BatteryModel.get_adc_values = get_adc_values
 
 

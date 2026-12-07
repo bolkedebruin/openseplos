@@ -176,13 +176,15 @@ shows from outside as JSON lines in guest time (the gate pins, CAN2's
 frames, the status bits over Modbus FC01 0x1200 and the pack block FC04
 0x1000 on UART4 every 100 ms, the scenario's steps, the AFE's balance
 writes) and injects faults on a schedule: the AFE not acknowledging or
-answering with a bad CRC, the current sense not acknowledging, an NTC
-open or shorted, an output short (the PA9 comparator and its interrupt,
+answering with a bad CRC, a cell reading frozen, the current sense not
+acknowledging or reading off by an offset, an NTC open or shorted, an output short (the PA9 comparator and its interrupt,
 no voltage at the output for the precharge), the inverter's keepalive
 (0x305) and its end. The config page is `ci/fault_config.json`, the
 firmware's factory defaults (`src/config/defaults.rs`), checked byte for
-byte first; the current flows only through closed MOSFETs
-(`--fet-current`). Victron protocol unless a scenario says Pylon. The
+byte first; the battery scenarios are `scenarios.py`'s and
+`ci/fault_battery.json`'s; the current flows only through closed MOSFETs
+(`--fet-current`), so a scenario's current is an inverter that ignores the
+limits. Victron protocol unless a scenario says Pylon. The
 runner checks the gate pins, the status bits, 0x351 / 0x35A (Pylon
 0x359 / 0x35C), the firmware's log lines, and the timing against the
 configured delays; a table at the end, the logs kept on a failure (or in
@@ -197,6 +199,9 @@ configured delays; a table at the end, the logs kept on a failure (or in
 | `short_circuit` | -500 A: the 1 ms secondary discharge over-current opens PA10 after 300 ms, released 60 s later |
 | `output_short`, `output_short_precharge` | the PA9 interrupt: within 10 s of a precharge a short circuit at once; later back to precharge, which finds the output short |
 | `high_temp`, `low_temp` | 65 °C: both FETs open, released at 35 °C; -12 °C: charging blocked, discharging allowed, released at 10 °C |
+| `cold_charge` | a 30 A charge at -5 °C, above the config's -10 °C protection: charging blocked below 0 °C (`src/IMPROVEMENTS.md` 50), held at +1 °C, released at +3 °C |
+| `offset_charge` | a 3 A charge the current sense reads as a 4 A discharge: the charge FET stays off in the start-up window; cell 4 at 3700 mV: OV protection, charge FET off in the discharging state, held while above 3650 mV, released below (`src/IMPROVEMENTS.md` 48) |
+| `stuck_cell` | cell 5's reading frozen while the others move 40 mV: the break-line failure 5.1 s later, both FETs off, CCL/DCL 0; cleared when the reading moves (`src/IMPROVEMENTS.md` 49) |
 | `imbalance` | only cell 1 balances (the neighbour rule), written to the AFE; the cell-difference alarm |
 | `afe_nack_burst`, `afe_crc_burst` | 1 s without a good AFE read: retried, nothing stops |
 | `afe_outage` | 3.5 s of bad CRCs: stale after 2 s, CCL/DCL 0, back with the next good read; the FETs stay on |

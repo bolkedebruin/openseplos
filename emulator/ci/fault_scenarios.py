@@ -47,6 +47,8 @@ EMU = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(EMU)
 CI = os.path.join(EMU, "ci")
 CONFIG = os.path.join(CI, "fault_config.json")
+# Battery scenarios beyond scenarios.py's built-in ones (--scenario-file)
+BATTERY = os.path.join(CI, "fault_battery.json")
 
 # ------------------------------------------------------------ the bits ---
 # runtime+0x58.. as FC01 0x1200 returns them (src/config/status_bits.rs)
@@ -64,7 +66,7 @@ S_SOC_LOW_PROT, S_CELL_DIFF_HIGH = 0x08, 0x10
 M_DSG_FET, M_CHG_FET, M_LIM_FET = 0x01, 0x02, 0x04
 M_CHG_FORCED_OFF, M_DSG_FORCED_OFF, M_STARTUP = 0x10, 0x20, 0x40
 B_BALANCING = 0x01
-F_NTC, F_AFE = 0x01, 0x02
+F_NTC, F_AFE, F_WIRE_BREAK = 0x01, 0x02, 0x20
 
 # Victron 0x35A items (pair numbers, src/comms/can/victron.rs `Item`)
 VIC_HIGH_CELL_V, VIC_LOW_V, VIC_HIGH_T, VIC_LOW_T = 1, 2, 3, 4
@@ -481,7 +483,8 @@ def chk_high_temp(tr, sc):
 
 
 def chk_low_temp(tr, sc):
-    """-12 °C: charge UT (< cfg+0x6C -10 °C) blocks charging; discharge UT
+    """-12 °C: charge UT (< cfg+0x6C -10 °C, and OpenSeplos's 0 °C floor,
+    src/alarms/temperature.rs) blocks charging; discharge UT
     (< cfg+0x7C -15 °C) is not reached, discharging stays allowed
     (src/alarms/temperature.rs); released above cfg+0x6A 0 °C (10 °C)."""
     started(tr)
@@ -500,6 +503,92 @@ def chk_low_temp(tr, sc):
     expect(t_on is not None and t_on - s3 <= TEMP_MS, f"PA11 on at {ms(t_on)}, 10 °C at {ms(s3)}")
     no_failure(tr)
     return f"PA11 off {ms(t_c - s2)} after -12 °C, PA10 on throughout, PA11 on {ms(t_on - s3)} after 10 °C"
+
+
+def chk_offset_charge(tr, sc):
+    """A 3 A charge that the current sense reads as a 4 A discharge (an
+    offset of -7 A): the pack state is discharging (src/protection/faults.rs
+    update_charge_state). Seplos keeps the charge MOSFET on then, also in the
+    start-up window, and a discharge current releases the cell OV protection
+    every pass, so the charge went on into a cell at 3700 mV. OpenSeplos
+    (src/IMPROVEMENTS.md 48): the charge MOSFET stays off in the start-up
+    window; the OV protection holds while the cell is above cfg+0x1A 3650 mV
+    and forces the charge MOSFET off in the discharging state too; below it
+    the discharge current releases it."""
+    started(tr)
+    t_start = tr.coil_first(lambda c: c["mos"] & M_STARTUP, 0)
+    t_c1 = tr.pin_edge("PA11", 1, 0)
+    expect(t_c1 is not None and t_c1 >= t_start - 250, f"PA11 on at {ms(t_c1)}, start-up complete at {ms(t_start)}")
+    t_dsg = tr.coil_first(lambda c: c["state"] == 0x01, 0)
+    expect(t_dsg is not None and t_dsg < tr.steps[1], "the pack state never discharging (the offset)")
+    s1, s2 = tr.steps[1], tr.steps[2]
+    # the cell filter's step limit at a few A (src/measure/cell_filter.rs):
+    # 300 mV take about 6 s
+    t_off = tr.pin_edge("PA11", 0, s1)
+    expect(t_off is not None and t_off - s1 <= 8000, f"PA11 off at {ms(t_off)}, cell 4 at 3700 mV at {ms(s1)}")
+    expect(not tr.pin("PE13", t_off + 1), "PE13 on during OV")
+    expect(tr.pin_steady("PA11", 0, t_off, s2), "PA11 back on while cell 4 is above the OV protection")
+    t_bit = tr.coil_first(lambda c: c["v"] & V_CELL_OV and c["mos"] & M_CHG_FORCED_OFF and c["state"] == 0x01, s1, s2)
+    expect(t_bit is not None, "no OV protection with the charge forced off in the discharging state")
+    for t, d in tr.frames(0x351, t_bit + 1000, s2):
+        expect(limits(d)[1] == 0, f"0x351 CCL {limits(d)[1]} during OV at {ms(t)}")
+    t_on = tr.pin_edge("PA11", 1, s2)
+    expect(t_on is not None and t_on - s2 <= 8000, f"PA11 not back on below 3650 mV (at {ms(t_on)})")
+    no_failure(tr)
+    return f"PA11 first on {ms(t_c1 - t_start)} after start-up, off {ms(t_off - s1)} after 3700 mV, on {ms(t_on - s2)} after 3600 mV"
+
+
+def chk_stuck_cell(tr, sc):
+    """Cell 5's reading frozen while the others move 40 mV: the
+    break-line failure (0x69 bit5, src/alarms/current.rs, STUCK_MOVE_MV 20
+    mV) after FAIL_DELAY (51 passes, 5.1 s); every failure opens both
+    MOSFETs and sets CCL/DCL 0. Cleared when the reading moves again.
+    Seplos has no such check (src/IMPROVEMENTS.md 49)."""
+    started(tr)
+    s1 = tr.steps[1]
+    f0, f1 = tr.faults[sc["faults"][0]["name"]]
+    no_protection(tr, STARTUP_MS, s1)
+    t_d, t_c = tr.pin_edge("PA10", 0, s1), tr.pin_edge("PA11", 0, s1)
+    expect(t_d is not None and 4800 <= t_d - s1 <= 6200, f"PA10 off at {ms(t_d)}, cells moved at {ms(s1)}")
+    # discharging, the charge FET stays on for the discharge current's sake
+    # until it stopped and the state is idle (src/IMPROVEMENTS.md 37)
+    expect(t_c is not None and 0 <= t_c - t_d <= 3500, f"PA11 off at {ms(t_c)}, PA10 at {ms(t_d)}")
+    t_bit = tr.coil_first(lambda c: c["fail"] & F_WIRE_BREAK, s1)
+    expect(t_bit is not None and abs(t_bit - t_d) <= 500, f"break-line failure bit at {ms(t_bit)}")
+    expect(tr.frame_first(0x35A, vic_alarm(VIC_INTERNAL), t_bit) is not None, "0x35A InternalFailure alarm")
+    t0 = tr.frame_first(0x351, lambda d: limits(d)[1:] == (0, 0), t_bit)
+    expect(t0 is not None and t0 < f1, f"0x351 CCL/DCL 0 at {ms(t0)}")
+    expect(tr.pin_steady("PA10", 0, t_d, f1), "PA10 back on while frozen")
+    t_clr = tr.coil_first(lambda c: c["fail"] == 0, f1)
+    expect(t_clr is not None and t_clr - f1 <= 1000, f"failure not cleared after the reading moved ({ms(t_clr)})")
+    t_on = tr.pin_edge("PA10", 1, f1)
+    expect(t_on is not None and t_on - f1 <= 2000, f"PA10 on at {ms(t_on)}, reading back at {ms(f1)}")
+    return f"FETs off {ms(t_d - s1)} after the cells moved, on {ms(t_on - f1)} after the reading did"
+
+
+def chk_cold_charge(tr, sc):
+    """A 30 A charge that goes on whatever the CCL says (the scenario's
+    current, gated only by the MOSFETs) into cells at -5 °C: the factory
+    config's charge UT protection is -10 °C, so Seplos charges. OpenSeplos's
+    floor (src/alarms/temperature.rs, src/IMPROVEMENTS.md 50): charge UT
+    below 0 °C, the charge MOSFET off; held at +1 °C, released above 2 °C."""
+    started(tr)
+    s1, s2, s3 = tr.steps[1], tr.steps[2], tr.steps[3]
+    no_protection(tr, STARTUP_MS, s1)
+    t_c = tr.pin_edge("PA11", 0, s1)
+    expect(t_c is not None and t_c - s1 <= TEMP_MS, f"PA11 off at {ms(t_c)}, -5 °C at {ms(s1)}")
+    expect(not tr.pin("PE13", t_c + 1), "PE13 (limiter) on below 0 °C")
+    expect(tr.coil_first(lambda c: c["t"] & T_CHG_UT and c["mos"] & M_CHG_FORCED_OFF, s1, s2) is not None,
+           "charge UT bit")
+    expect(tr.frame_first(0x35A, vic_alarm(VIC_LOW_CHG_T), s1, s2) is not None, "0x35A LowChargeTemperature alarm")
+    expect(tr.frame_first(0x351, lambda d: limits(d)[1] == 0, s1, s2) is not None, "0x351 CCL 0")
+    expect(not any(c["t"] & T_DSG_UT or c["mos"] & M_DSG_FORCED_OFF for c in tr.coils_in(STARTUP_MS, tr.end)),
+           "discharge UT or the discharge FET forced off")
+    expect(not tr.charge_path(s3 - 1) and tr.pin_steady("PA11", 0, t_c, s3), "the charge path back on at +1 °C")
+    t_on = tr.pin_edge("PA11", 1, s3)
+    expect(t_on is not None and t_on - s3 <= TEMP_MS, f"PA11 on at {ms(t_on)}, +3 °C at {ms(s3)}")
+    no_failure(tr)
+    return f"PA11 off {ms(t_c - s1)} after -5 °C, held at +1 °C, on {ms(t_on - s3)} after +3 °C"
 
 
 def chk_imbalance(tr, sc):
@@ -598,7 +687,10 @@ def chk_ntc(tr, sc):
     expect(tr.coil_first(lambda c: c[bits[0]] & bits[1] == bits[1], f0, f1) is not None,
            f"over-temperature bits {bits}")
     t_f = tr.coil_first(lambda c: c["fail"] & F_NTC, f0)
-    expect(t_f is not None and 8800 <= t_f - f0 <= 9600, f"NTC failure {ms(t_f and t_f - f0)} after the fault "
+    # 8.7 s: the first sample at 125 °C up to a pass (100 ms) earlier, by
+    # where the ADC task's read falls against the BMS pass (it moves with
+    # the passes' instruction count in the emulator)
+    expect(t_f is not None and 8700 <= t_f - f0 <= 9600, f"NTC failure {ms(t_f and t_f - f0)} after the fault "
            "(expected 3.8 s + 5.1 s)")
     expect(tr.frame_first(0x35A, vic_alarm(VIC_INTERNAL), t_f) is not None, "0x35A InternalFailure alarm")
     t_fc = tr.coil_first(lambda c: not c["fail"] & F_NTC, f1)
@@ -693,6 +785,14 @@ SCENARIOS = [
          what="65 °C: both FETs off, released at 35 °C"),
     dict(name="low_temp", scenario="low_temp", stop=25000, check=chk_low_temp,
          what="-12 °C: charging blocked, discharging allowed"),
+    dict(name="offset_charge", scenario="offset_charge", stop=24000, check=chk_offset_charge,
+         faults=[fault("fg_offset:-700", 0)],
+         what="3 A charge read as a 4 A discharge, cell 4 at 3700 mV: charge FET off, OV held"),
+    dict(name="stuck_cell", scenario="stuck_cell", stop=30000, check=chk_stuck_cell,
+         faults=[fault("afe_stuck:4", 6000, 22000)],
+         what="cell 5's reading frozen, the others move 40 mV: break-line failure, both FETs off"),
+    dict(name="cold_charge", scenario="cold_charge", stop=34000, check=chk_cold_charge,
+         what="30 A charge ignoring CCL at -5 °C (config UT -10 °C): charging blocked below 0 °C"),
     dict(name="imbalance", scenario="imbalance", stop=25000, check=chk_imbalance,
          what="balancing: cell 1 only, written to the AFE"),
     dict(name="afe_nack_burst", scenario="idle", stop=15000, check=chk_afe_burst,
@@ -744,7 +844,8 @@ def run_one(sc, a, out, env):
     if sc.get("keepalive"):
         cmd += ["--keepalive", "%d:%d" % sc["keepalive"]]
     cmd += [a.elf, "-v", "--eeprom", os.path.join(out, f"{name}.eeprom"), "--config", CONFIG,
-            "--fet-current", "-p", sc.get("protocol", "victron"), "--scenario", sc["scenario"],
+            "--fet-current", "-p", sc.get("protocol", "victron"), "--scenario-file", BATTERY,
+            "--scenario", sc["scenario"],
             "--stop-ms", str(sc["stop"])]
     t0 = time.time()
     try:

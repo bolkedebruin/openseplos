@@ -1,0 +1,35 @@
+{
+    "_comment": "Battery scenarios for ci/fault_scenarios.py (scenarios.py format, loaded with --scenario-file). Temperatures in 0.1 degC, currents in 10 mA (+ = charge), cell voltages in mV.",
+    "offset_charge": {
+        "steps": [
+            {"duration_ms": 8000, "current_10ma": 300, "cell_voltages": 3400, "cell_temps": 250, "soc_permille": 900,
+             "label": "3 A charge, the current sense reads 7 A low"},
+            {"duration_ms": 8000, "current_10ma": 300, "cell_voltages": [3400, 3400, 3400, 3700, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400],
+             "label": "Cell 4 at 3700 mV, still charging"},
+            {"duration_ms": 8000, "current_10ma": 300, "cell_voltages": [3400, 3400, 3400, 3600, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400, 3400],
+             "label": "Cell 4 at 3600 mV, below the OV protection"}
+        ]
+    },
+    "stuck_cell": {
+        "steps": [
+            {"duration_ms": 10000, "current_10ma": -2000, "cell_voltages": 3300, "cell_temps": 250, "soc_permille": 600,
+             "label": "20 A discharge, cells 3300 mV"},
+            {"duration_ms": 12000, "current_10ma": -2000, "cell_voltages": 3260,
+             "label": "Cells 3260 mV, cell 5's reading frozen at 3300"},
+            {"duration_ms": 8000, "current_10ma": -2000, "cell_voltages": 3260,
+             "label": "Cell 5 read again"}
+        ]
+    },
+    "cold_charge": {
+        "steps": [
+            {"duration_ms": 6000, "current_10ma": 3000, "cell_voltages": 3300, "cell_temps": 250, "soc_permille": 500,
+             "label": "30 A charge at 25 degC"},
+            {"duration_ms": 10000, "current_10ma": 3000, "cell_temps": -50,
+             "label": "-5 degC: above the config's -10 degC, below 0 degC"},
+            {"duration_ms": 8000, "current_10ma": 3000, "cell_temps": 10,
+             "label": "+1 degC: held"},
+            {"duration_ms": 10000, "current_10ma": 3000, "cell_temps": 30,
+             "label": "+3 degC: released"}
+        ]
+    }
+}
