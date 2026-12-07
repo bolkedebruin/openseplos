@@ -32,6 +32,17 @@ pub const DVCC_ABSORPTION_CELL_MV: u16 = 3500;
 /// development pack, just above its 2900 mV alarm).
 pub const DVCC_DCL_MARGIN_MV: u16 = 50;
 
+/// With "Under SOC protect" on, DCL reaches 0 this far
+/// (permille) above the SOC low protection and tapers from
+/// `dvcc::DCL_SOC_TAPER_PERMILLE` above that, so an inverter that follows
+/// DCL stops before the protection opens the discharge MOSFET
+/// (IMPROVEMENTS.md 51, pack_sim F1: on the LFP curve 2 % rests near 2.98 V, above the cell taper's
+/// 2750 mV zero, so the SOC protection came first). 1 % covers the
+/// inverter's lag (at 1C a pack loses 1 % in 36 s, and the DCL is a quarter
+/// of the maximum 1 % above the zero point) and a few permille of jitter
+/// in the SOC estimate.
+pub const DVCC_DCL_SOC_MARGIN_PERMILLE: u16 = 10;
+
 /// DVCC keeps every cell this far (mV) below the lower of the cell
 /// high-voltage alarm (cfg+0x16) and the point where C's charge curve
 /// reaches 0 A: the cell stop, where the backstop reaches 0 A. The alarm
@@ -140,6 +151,11 @@ pub fn dvcc_config(cfg: &BmsConfig, settings: &Settings) -> DvccConfig {
             cfg.discharge_temp_high_alarm, // cfg+0x70
             (-200, 650),
         ),
+        dcl_soc_zero_permille: if cfg.function_switches & crate::config::switches::function::SOC_LOW_PROTECTION != 0 {
+            { cfg.soc_low_protection }.saturating_add(DVCC_DCL_SOC_MARGIN_PERMILLE)
+        } else {
+            0
+        },
     }
 }
 
@@ -360,6 +376,59 @@ mod tests {
         assert!(got.max_cell_voltage_mv < d.cell_ovp_mv);
         assert_eq!(got.top_cell_target_mv, d.cell_stop_mv - 15, "0 does not turn the regulation off");
         assert!(got.float_cell_voltage_mv <= got.max_cell_voltage_mv);
+    }
+
+    /// pack_sim F1: with "Under SOC protect" on (the development pack: the
+    /// SOC low protection at 2 %, release 5 %), DVCC's DCL reaches 0 above
+    /// the protection, so an inverter that follows DCL never trips it; off
+    /// (the Seplos factory config), no SOC limit. The pack's own value
+    /// stays in bank mode (`apply_dvcc_block` does not touch it; the bank's
+    /// DCL is the lowest pack's, `bank::aggregate`).
+    #[test]
+    fn dcl_reaches_zero_above_the_soc_protection() {
+        use crate::charge::dvcc::{DvccInputs, DvccState, DCL_SOC_TAPER_PERMILLE, DCL_SOC_RELEASE_PERMILLE};
+        use crate::config::switches::function::SOC_LOW_PROTECTION;
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pack_config_page.bin");
+        let flash = std::fs::read(p).unwrap();
+        let real: BmsConfig = crate::shared::from_bytes(&flash[..core::mem::size_of::<BmsConfig>()]);
+        assert_ne!(real.function_switches & SOC_LOW_PROTECTION, 0);
+        let prot = { real.soc_low_protection };
+        let d = dvcc_config(&real, &Settings::DEFAULT);
+        let zero = prot + DVCC_DCL_SOC_MARGIN_PERMILLE;
+        assert_eq!(d.dcl_soc_zero_permille, zero);
+        let factory = BmsConfig::c_factory_default();
+        assert_eq!(factory.function_switches & SOC_LOW_PROTECTION, 0);
+        assert_eq!(dvcc_config(&factory, &Settings::DEFAULT).dcl_soc_zero_permille, 0);
+
+        // Cells well above the voltage taper, 25 °C: only the SOC limits.
+        let mut st = DvccState::new();
+        st.init(&d);
+        let max = d.max_discharge_current;
+        let dcl = |st: &mut DvccState, soc: u16, current_da: i16| {
+            let i = DvccInputs::from_feedback(3250, 3250, 250, 250, soc, &InverterFeedback::new()).with_pack(5200, current_da);
+            for _ in 0..120 {
+                st.update(&d, &i);
+            }
+            st.dcl
+        };
+        assert_eq!(dcl(&mut st, 500, 0), max);
+        assert_eq!(dcl(&mut st, zero + DCL_SOC_TAPER_PERMILLE, -100), max);
+        assert_eq!(dcl(&mut st, zero + DCL_SOC_TAPER_PERMILLE / 2, -100), max / 2);
+        assert_eq!(dcl(&mut st, zero + 1, -10), max / DCL_SOC_TAPER_PERMILLE);
+        assert_eq!(dcl(&mut st, zero, -10), 0);
+        // Below the zero point, and above the protection, DCL is 0.
+        assert_eq!(dcl(&mut st, prot, 0), 0);
+        // Held at 0 while the estimate creeps up at rest...
+        assert_eq!(dcl(&mut st, zero + DCL_SOC_RELEASE_PERMILLE - 1, 0), 0);
+        // ...until it is clearly back up, or the pack charges.
+        assert!(dcl(&mut st, zero + DCL_SOC_RELEASE_PERMILLE, 0) > 0);
+        assert_eq!(dcl(&mut st, zero, 0), 0);
+        assert!(dcl(&mut st, zero + 5, 50) > 0);
+
+        // Bank mode keeps the pack's own SOC zero point.
+        let mut got = d;
+        apply_dvcc_block(&mut got, &crate::bank::sysconfig::SystemBlock::defaults(1).fields);
+        assert_eq!(got.dcl_soc_zero_permille, zero);
     }
 
     /// A new bank's block from the pack's own DVCC config, put back over

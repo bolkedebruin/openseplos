@@ -121,6 +121,12 @@ pub struct DvccConfig {
     pub charge_temp_zero_dc: (i16, i16),
     /// The same for DCL (`temperature_discharge_derating`: -20 and 65 degC).
     pub discharge_temp_zero_dc: (i16, i16),
+    /// DCL reaches 0 at this SOC (permille) and tapers from
+    /// [`DCL_SOC_TAPER_PERMILLE`] above it; 0 disables it. Set above the
+    /// BMS's SOC low protection when that is on
+    /// (`comms::can::limits::dvcc_config`), so the inverter stops before
+    /// the discharge MOSFET opens.
+    pub dcl_soc_zero_permille: u16,
 }
 
 /// Why DVCC last went to float.
@@ -201,6 +207,7 @@ impl DvccConfig {
             full_charge_request_secs: 0,
             charge_temp_zero_dc: (0, 550),
             discharge_temp_zero_dc: (-200, 650),
+            dcl_soc_zero_permille: 0,
         }
     }
 }
@@ -276,6 +283,12 @@ pub const BALANCED_HYST_MV: u16 = 5;
 pub const LONG_ABSORPTION_SECS: u16 = 6 * 3600;
 /// Charge current (0.1 A) that ends the DCL hold at empty (`dcl_empty`).
 pub const DCL_EMPTY_CHARGE_DA: i16 = 20;
+/// The DCL taper above `DvccConfig::dcl_soc_zero_permille` (permille).
+pub const DCL_SOC_TAPER_PERMILLE: u16 = 40;
+/// Once the SOC reached the DCL zero point, DCL stays 0 until the SOC is
+/// this far above it (permille) or the pack charges: the estimate creeps up
+/// a few permille at rest as the cells recover.
+pub const DCL_SOC_RELEASE_PERMILLE: u16 = 20;
 /// SOC below which a due full charge re-bulks (permille).
 pub const FULL_DUE_REBULK_SOC: u16 = 980;
 
@@ -330,6 +343,8 @@ pub struct DvccState {
     /// DCL held at 0 after the lowest cell reached the DCL zero point,
     /// until it is back above the derating start or the pack charges.
     pub dcl_empty: bool,
+    /// The same for the SOC zero point (`DvccConfig::dcl_soc_zero_permille`).
+    pub dcl_soc_empty: bool,
     /// The phase CVL (absorption or float) in pack mV: it follows a
     /// re-bulk at once but goes down to float at `FLOAT_RAMP_MV_PER_S`.
     pub phase_cvl_mv: u32,
@@ -395,6 +410,7 @@ impl DvccState {
             manual_request: false,
             float_reason: FloatReason::None,
             dcl_empty: false,
+            dcl_soc_empty: false,
             phase_cvl_mv: 0,
             regulating: false,
             ccl_hold_secs: 0,
@@ -464,6 +480,7 @@ impl DvccState {
         self.manual_request = false;
         self.float_reason = FloatReason::None;
         self.dcl_empty = false;
+        self.dcl_soc_empty = false;
         self.phase_cvl_mv = self.cvl as u32 * 100;
         self.regulating = false;
         self.ccl_hold_secs = 0;
@@ -934,7 +951,23 @@ impl DvccState {
             max
         };
 
-        dcl_voltage.min(dcl_temp).min(dcl_soc).min(dcl_comm).min(max)
+        // 5. Above the BMS's SOC low protection (when it is on): 0 at the
+        // zero point, the full current DCL_SOC_TAPER_PERMILLE above it.
+        let zero = config.dcl_soc_zero_permille;
+        let dcl_soc_floor = if zero == 0 {
+            max
+        } else {
+            let soc = inputs.soc_permille;
+            if soc <= zero {
+                self.dcl_soc_empty = true;
+            } else if soc >= zero + DCL_SOC_RELEASE_PERMILLE || inputs.current_da > DCL_EMPTY_CHARGE_DA {
+                self.dcl_soc_empty = false;
+            }
+            let above = soc.saturating_sub(zero).min(DCL_SOC_TAPER_PERMILLE) as u32;
+            if self.dcl_soc_empty { 0 } else { (max as u32 * above / DCL_SOC_TAPER_PERMILLE as u32) as u16 }
+        };
+
+        dcl_voltage.min(dcl_temp).min(dcl_soc).min(dcl_comm).min(dcl_soc_floor).min(max)
     }
 }
 

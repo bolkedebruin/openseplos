@@ -395,6 +395,14 @@ corrupt one gives the backstop on the raw voltage or 0.
    cfg+0x70), full current 10 °C inside.
 3. SOC taper 0-10 %: off.
 4. Inverter keepalive lost: 50 %.
+5. With "Under SOC protect" on (the development pack: the SOC low
+   protection at 2 %): linear from 4 % above the protection plus 1 % to 0
+   at the protection plus 1 % (7 % to 3 % on the development pack),
+   held at 0 until the SOC is 2 % above that or the pack charges. On the
+   LFP curve 2 % rests near 2.98 V, above item 1's zero point, so without
+   it an inverter that followed DCL ran into the SOC protection, which
+   opens the discharge MOSFET under load (pack_sim F1,
+   `src/IMPROVEMENTS.md` 51). Off with the switch off (Seplos's defaults).
 
 ### DVL
 
