@@ -401,13 +401,13 @@ mod tests {
         for (k, mah) in [280_000, 282_000, 279_000].into_iter().enumerate() {
             s.estimate(mah, 290_000, 180, 230, Some(1000 + k as u32));
         }
-        REPORT.set(Report::new(&s, 5213, 29_000, Some(1000 + 86_400)));
+        REPORT.set(Report::new(&s, crate::soc::soh::equivalent_cycles(5213, 29_000), Some(1000 + 86_400)));
         RESTORED.store(2, Ordering::Relaxed);
         let mut d = [0u8; 32];
         assert_eq!(read(0xA050, 0x10, &mut d), Ok(32));
         let w = |k: usize| u16::from_be_bytes([d[2 * k], d[2 * k + 1]]);
         assert_eq!((0..16).map(w).collect::<Vec<_>>(), [
-            1, 965, 1, 988, 965, 27_985, 3, 3, 0, 27_898, 180, 0, 179, 0, 0, 2
+            1, 965, 1, 988, 965, 27_985, 3, 3, 0, 27_898, 180, 0, 0, 0, 0, 2
         ]);
         assert_eq!(read(0xA05F, 2, &mut d), Err(ILLEGAL_DATA_ADDRESS));
         assert_eq!(read(0xA04F, 2, &mut d), Err(ILLEGAL_DATA_ADDRESS));

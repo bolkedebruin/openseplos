@@ -1,6 +1,7 @@
 //! Total-discharge counter, runtime+0x08 (BMS-Studio "total discharge
-//! capacity", 10 Ah units), from which cycles (rt+0x0E) and SOH (rt+0x0C)
-//! follow (`soc::aging`, C 0x0800D448, run by the SOC task).
+//! capacity", 10 Ah units), from which the cycles (rt+0x0E, equivalent full
+//! cycles; C 0x0800D448 counts 1.25 x those) and the cycle model's SOH
+//! follow (`soc::soh`, run by the SOC task).
 //!
 //! As C **V1.5D**, the firmware on the development pack (coulomb tick 0x0800F290,
 //! counter 0x0800F48E..0x0800F4CA, aging 0x0800D7BC; V1.43l 0x0800F0F6, the

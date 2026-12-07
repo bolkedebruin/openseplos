@@ -348,7 +348,8 @@ fn main() {
             }
             let total_10ah = (discharged_ah / 10.0).clamp(0.0, 65_535.0) as u16;
             let qualified = sys.soh.qualified;
-            soh_report = sys.health(Some((t - UNIX_2000) as u32), total_10ah);
+            let cycles = openseplos::soc::soh::equivalent_cycles(total_10ah, rated_ah100);
+            soh_report = sys.health(Some((t - UNIX_2000) as u32), cycles);
             if r.capacity_updated {
                 let (tmin, tmax) = sys.capacity.last_span_temp;
                 let q = sys.soh.qualified != qualified;
@@ -568,9 +569,10 @@ fn main() {
         let r = &soh_report;
         let st = &r.state;
         eprintln!(
-            "SOH: {:.1} % ({:?}); cycle model {:.1} % at {} equivalent full cycles ({:.0} Ah discharged, C's cycles {}); measured {}",
-            r.soh as f64 / 10.0, r.source, r.cycle_model as f64 / 10.0, r.cycles, discharged_ah,
-            openseplos::soc::aging::cycles_and_soh((discharged_ah / 10.0) as u16, rated_ah100).cycles,
+            "SOH: {:.1} % ({:?}); cycle model {:.1} % at {} cycles (equivalent full, {:.0} Ah discharged); measured {}",
+            r.soh as f64 / 10.0, r.source, r.cycle_model as f64 / 10.0,
+            openseplos::soc::soh::equivalent_cycles((discharged_ah / 10.0).clamp(0.0, 65_535.0) as u16, rated_ah100),
+            discharged_ah,
             if st.measured != 0 { format!("{:.1} %", st.measured as f64 / 10.0) } else { "not yet".into() }
         );
         eprintln!(

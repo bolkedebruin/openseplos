@@ -55,7 +55,7 @@ commands) or 0xAA55 ("on"):
 
 | Registers | Content | Rust |
 |---|---|---|
-| 0x1000, 18 | pack: voltage, current, capacities, discharge counter, SOC, SOH, cycles, cell and temperature summary, current limits (runtime+0x00..0x23). The SOH (0x1006) is OpenSeplos's, from the measured capacity (0xA050 below; C: 100 % less 0.1 % per 10 cycles); the cycles (0x1007) are C's: 1.25 x discharged Ah / rated Ah | `registers.rs` |
+| 0x1000, 18 | pack: voltage, current, capacities, discharge counter, SOC, SOH, cycles, cell and temperature summary, current limits (runtime+0x00..0x23). The SOH (0x1006) is OpenSeplos's, from the measured capacity (0xA050 below; C: 100 % less 0.1 % per 10 cycles); the cycles (0x1007, BMS-Studio "Cycle times") are OpenSeplos's too: equivalent full cycles, discharged Ah (0x1004 x 10) / rated Ah (cfg+0xB0), whole cycles (rounded down), at most 65000 (`soc::soh::equivalent_cycles`). Deliberately not C's (`cycles_and_soh` 0x0800D448, V1.5D 0x0800D7BC: 1.25 x that, a cycle per 80 % of rated; the development pack 224 against 179). The same number reaches the system block (0x2000/0x2100), the display and BLE | `registers.rs` |
 | 0x1100, 26 | 16 cell voltages, 8 cell temperatures, ambient, MOSFET (runtime+0x24..0x57) | `registers.rs` |
 | 0x1300, 0x6A | the config (cfg+0x00..0xD3); 0x1359/0x135A are the live full / remaining capacity (C 0x08012022) | `registers.rs`, `handler.rs` |
 | 0x1500, 4 | the clock (below) | `handler.rs` |
@@ -472,10 +472,10 @@ qualified capacity estimates (the capacity learning's raw estimates, 0xA04B,
 taken with the mean cell temperature within 15-45 °C over the whole span
 between their two anchors), moving at most 2 % down or 1 % up per 30 days
 by the RTC, within 50-100 %. Until 3 qualified estimates exist, a cycle
-model: 100 % less 20 % per 3000 equivalent full cycles (discharged Ah /
-rated Ah, from C's discharge counter 0x1004). Readers: `tools/osettings.py
---learned`, batlog (`ha_bms.py`: "SOH source", "Capacity, measured", "SOH
-capacity estimates", "Equivalent full cycles"). A read stays within
+model: 100 % less 20 % per 3000 equivalent full cycles, the cycle count
+0x1007 (discharged Ah / rated Ah, from the discharge counter 0x1004).
+Readers: `tools/osettings.py --learned`, batlog (`ha_bms.py`: "SOH source",
+"Capacity, measured", "SOH capacity estimates"). A read stays within
 0xA050..0xA05F. Older builds answer exception 02 (and report C's SOH).
 
 | Register | Content |
@@ -492,8 +492,7 @@ capacity estimates", "Equivalent full cycles"). A read stays within
 | 0xA059 | the last qualified estimate, Ah x 100; 0 none |
 | 0xA05A | the lowest mean cell temperature over its span, 0.1 °C, i16; 0x8000 none |
 | 0xA05B | whole days since it; 0xFFFF none (or no RTC time) |
-| 0xA05C | equivalent full cycles (discharged Ah / rated Ah; C's cycles 0x1007 are 1.25 x this) |
-| 0xA05D, 0xA05E | 0 |
+| 0xA05C, 0xA05D, 0xA05E | 0 (reserved). 0xA05C held the equivalent full cycles until they became the cycle count 0x1007: the same number twice. A fraction of a cycle there would add nothing either: 0x1004 (the counter, 10 Ah) and the rated capacity (0x1358, Ah x 100) give the exact quotient |
 | 0xA05F | what the start found in the EEPROM: 0 the read failed (nothing saved this run), 1 no record (nothing learned yet: the first start of a build with it), 2 the record, 3 a record for another rated capacity (not used: starts again) |
 
 **The record** (two copies, EEPROM 2384..2432 and 2512..2560, the tails of

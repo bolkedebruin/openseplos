@@ -173,7 +173,7 @@ src/
 ├── power/               ← key (start-up, button), shutdown (off states, power-off)
 ├── outputs/             ← mosfet_drive, balance, led, alarm_outputs
 ├── charge/              ← dvcc, derating, cells_full
-├── soc/                 ← ekf, system, capacity, aging, discharge_counter
+├── soc/                 ← ekf, system, capacity, learn, soh, discharge_counter
 ├── comms/
 │   ├── can/             ← task, pylon, victron, frames, limits; PROTOCOLS.md, VICTRON_*.md
 │   ├── modbus/          ← rtu, handler, registers, system, pcs, crc, task; REGISTERS.md

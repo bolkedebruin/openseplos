@@ -257,8 +257,9 @@ impl BmsProcessor {
         // The rest cell voltage for Modbus 0x2900 (C 0x0800F0C0, the same
         // SOC pass).
         crate::comms::modbus::system::track_rest_voltage(r.rt.current_flow, r.rt.avg_cell_voltage);
-        // Total-discharge counter rt+0x08 -> cycles rt+0x0E, SOH rt+0x0C
-        // (V1.5D 0x0800F48E, the same SOC protection pass). A Modbus clear
+        // Total-discharge counter rt+0x08 (V1.5D 0x0800F48E, the same SOC
+        // protection pass); the SOC task makes the cycles rt+0x0E and the
+        // SOH rt+0x0C of it (`soc::soh`). A Modbus clear
         // first; the RTC block is then saved at once.
         if self.discharge.take_clear(&mut r) {
             crate::storage::history::SAVE_REQ.store(true, Ordering::Release);
