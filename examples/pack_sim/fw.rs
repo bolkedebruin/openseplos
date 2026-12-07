@@ -45,6 +45,7 @@ pub fn reset_globals() {
     openseplos::measure::afe::STALE.store(false, Ordering::Release);
     openseplos::measure::afe::READY.store(false, Ordering::Release);
     openseplos::measure::current::GAUGE_FAILED.store(false, Ordering::Release);
+    openseplos::soc::system::ESTIMATED.store(false, Ordering::Release);
     ACROSS_FET_RAW.store(0, Ordering::Release);
     SHARED.on_glitch();
     // Drop a pending interrupt event.
@@ -101,6 +102,12 @@ impl Firmware {
         openseplos::config::apply::apply_config_changes(&mut cfg, &mut rt);
         rt.full_capacity_ah100 = full_ah100;
         rt.remaining_capacity_ah100 = remaining_ah100;
+        // `main.rs` (`restore_from_rtc`): the SOC from the record, which
+        // then counts as an estimate.
+        if let Some(soc) = soc_from_record(full_ah100, remaining_ah100) {
+            rt.soc_permille = soc;
+            openseplos::soc::system::ESTIMATED.store(true, Ordering::Release);
+        }
         let mut bms = Box::new(BmsProcessor::new());
         // The persist task's restore with an empty EEPROM.
         bms.learner().restore(None);

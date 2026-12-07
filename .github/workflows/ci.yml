@@ -45,7 +45,7 @@ jobs:
       - name: Pack simulator
         run: |
           cargo pack-sim --self-test
-          cargo pack-sim 420
+          cargo pack-sim 440
       # No `cargo fmt --check`: the tree is not rustfmt-formatted.
 
   firmware:

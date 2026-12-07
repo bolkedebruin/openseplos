@@ -169,22 +169,11 @@ struct PerScenario {
     sim_h: f64,
 }
 
-/// Known findings: violations the simulator found in the firmware, written
-/// up in `examples/pack_sim/README.md` ("Findings") and kept visible in
-/// every summary; they do not fail the run. Anything else does.
-fn known(name: &str, msg: &str) -> Option<&'static str> {
-    // F1: DVCC gives the full DCL until the SOC estimate trips the SOC low
-    // protection (`function_switches` "Under SOC protect", on in the
-    // development pack's config).
-    if name == "quiet" && msg.starts_with("SOC low prot") {
-        return Some("F1");
-    }
-    // F2: a current reading off toward discharge (charge) holds the state
-    // at discharging (charging), where `mosfet_drive::control` switches the
-    // charge (discharge) MOSFET on, also in the start-up window.
-    if name == "forced_off_cuts" && (msg.contains("start-up window, state 0x01") || msg.contains("start-up window, state 0x02")) {
-        return Some("F2");
-    }
+/// Known findings: violations the simulator found in the firmware that are
+/// not fixed yet, written up in `examples/pack_sim/README.md` ("Findings")
+/// and kept visible in every summary; they do not fail the run. Anything
+/// else does. F1-F5 are fixed and checked as invariants; none is open.
+fn known(_name: &str, _msg: &str) -> Option<&'static str> {
     None
 }
 

@@ -7,8 +7,8 @@ hardware. The firmware image does not change: everything here is an
 example program that links the `openseplos` library.
 
 ```sh
-cargo pack-sim                          # 210 seeds from 1, all scenarios (10 each)
-cargo pack-sim 420 1                    # 420 seeds from seed 1
+cargo pack-sim                          # 210 seeds from 1, all scenarios (9-10 each)
+cargo pack-sim 440 1                    # 440 seeds from seed 1
 cargo pack-sim 50 --scenario short_circuit,restart
 cargo pack-sim --seed 21 --scenario baseline --verbose   # replay one run, a line every 30 s
 cargo pack-sim 42 --hours 12            # every run 12 h long
@@ -20,7 +20,8 @@ Seed `s` runs scenario `s mod n` of the list (all, or `--scenario`); a run
 is a function of its seed and its scenario (the replay hint in the summary
 gives both). Runs go to worker processes (`--jobs`, default the CPUs: the
 firmware keeps state in statics, so one run at a time per process). The
-summary has a line per scenario (runs, violations, known findings,
+summary has a line per scenario (runs, violations, known findings (none
+open at present),
 simulated hours, the highest terminal and open-circuit cell voltage, the
 lowest cell, the hottest cell and MOSFET board, and which protections
 fired), the closest approach to each timed invariant, the coverage of the
@@ -131,6 +132,7 @@ the SOC record) and keeps the plant; the pins are low while the MCU is off.
 | `cycles_ageing` | full cycles at 0.5-1 C of a 50 Ah pack with 0-30 % fade and 0-100 % more resistance, ageing on |
 | `restart` | `inv_ignore_ccl`, `inv_ignore_dcl`, `heat_soak` or `short_circuit` with restarts (off 50 ms to 5 s) in the middle |
 | `gauge_loss` | the current-sense chip stops answering for 0.3-60 s |
+| `pack_thresholds` | the pack OV / UV protections set inside the cells' (pack OVP 30-100 mV a cell below the cell OVP, pack UVP 50-200 mV a cell above the cell UVP), an inverter that ignores the limits toward that end: the pack protections act first |
 
 ## Invariants (`sim.rs`)
 
@@ -141,10 +143,12 @@ bound (`Gauge::error_a`, the AFE and NTC noise).
 
 | Invariant | Rule | Source |
 |---|---|---|
-| `forced_off_cuts` | every millisecond: no current with the MCU off or before its first pass; none in the start-up window; none into a side forced off, except the charge (discharge) MOSFET held on while the state is discharging (charging) | `faults::evaluate_fault_flags` (start-up window: both forced off), `mosfet_drive::control` (the body-diode rule), `mosfet_drive::drive` |
-| `protection_forces_off` | a protection the fault evaluation saw (this pass's alarm bits, the last pass's state and failures; a short found by the precharge counts from the next pass) forces its side off in that pass | `faults::evaluate_fault_flags`, `bms_task` (the order of the steps) |
-| `cell_ov_cut` / `cell_uv_cut` | a cell above OVP + 20 mV (below UVP − 20 mV) for 6 s while charge (discharge) current has flowed for 3.5 s | `alarms::voltage::cell_protections` (no delay), `measure::cell_filter` (20-sample mean, step limit), `faults::update_charge_state` (the 2 s mean below 0.40 A to leave the other state), `alarms::current::soc` (the other direction releases) |
-| `temperature_cut` | a cell NTC past the charge / discharge OT or UT protection + 1 °C for 8 s with that side's current flowing 3.5 s; ambient OT/UT, MOSFET OT with any current | `alarms::temperature` (no delay), `measure::temp_filter` (40-sample mean) |
+| `forced_off_cuts` | every millisecond: no current with the MCU off or before its first pass; none in the start-up window; none into a side forced off, except the discharge MOSFET held on while the state is charging | `faults::evaluate_fault_flags` (start-up window: both forced off), `mosfet_drive::control` (the body-diode rule; the charge MOSFET only for a side not forced off), `mosfet_drive::drive` |
+| `protection_forces_off` | a protection the fault evaluation saw (this pass's alarm bits, the last pass's state and failures; a short found by the precharge counts from the next pass) forces its side off in that pass; an OV protection the charge side in any state | `faults::evaluate_fault_flags`, `bms_task` (the order of the steps) |
+| `cell_ov_cut` / `cell_uv_cut` | a cell above OVP + 20 mV (below UVP − 20 mV) for 6 s while charge (discharge) current has flowed for 3.5 s; for OV any true charge current above 0.1 A, whatever the reading says | `alarms::voltage::cell_protections` (no delay), `measure::cell_filter` (20-sample mean, step limit), `faults::update_charge_state` (the 2 s mean below 0.40 A to leave the other state), `alarms::current::soc` (a charge releases UV; a discharge releases OV only below OVP) |
+| `pack_ov_cut` / `pack_uv_cut` | the pack above its OVP (below its UVP) by 16 × the cell margin for 6 s while charge (discharge) current has flowed for 3.5 s, every tap healthy | `alarms::voltage::pack_protections` (no delay, the sum of the filtered cells) |
+| `stuck_reading_cut` | a frozen cell reading: once the median of the true cells moved 20 mV + 5 mV + 3 × the AFE noise from where it was when it froze (or at the last start), or 3.3 % of the rated capacity flowed one way above 2.5 A + the current's error, no current 6.6 s later (the break-line switch on) | `alarms::current` (`STUCK_MOVE_MV`, `STUCK_CHARGE_PERCENT`, the failure delay 5.1 s) |
+| `temperature_cut` | a cell NTC past the charge / discharge OT or UT protection + 1 °C for 8 s with that side's current flowing 3.5 s (the charge UT protection never below 0 °C, switch or not); ambient OT/UT, MOSFET OT with any current | `alarms::temperature` (no delay, `CHARGE_FLOOR_K10`), `measure::temp_filter` (40-sample mean) |
 | `over_current_cut` | the current past `charge_oc_a` / `discharge_oc_a` + 1.5 A + sensor error for (20 + delay + 4) passes | `alarms::current` (`filtered_current_a`, the 20-sample mean; delay + 1 passes) |
 | `secondary_oc_cut` | past the secondary threshold for its delay + 210 ms (thresholds beyond ±320 A never trip and are skipped) | `protection::fast_oc` (1 ms on 100 ms samples) |
 | `short_not_reclosed` | PA10 never closes onto an output short | `mosfet_drive::precharge` (below 10 % before the timeout: short circuit) |
@@ -153,10 +157,11 @@ bound (`Gauge::error_a`, the AFE and NTC noise).
 | `afe_lost_cut` | no good AFE read for 3.2 s: CCL and DCL 0; for 26 s: no current | `measure::afe::AfeWatch` (2 s, ten restarts), `gate_limits`, `alarms::current::failures` |
 | `gauge_lost_cut` | no current reading for 1.3 s: no current | `measure::current::GaugeWatch` (10 cycles), `bms_task::BmsProcessor::current_sense` |
 | `limits_gated` | 0x351 CCL/DCL 0 before the start-up window or with the AFE stale; CCL 0 with the charge side forced off, the cells-full latch or a failure (but the discharge-MOSFET one); DCL 0 likewise | `comms::can::limits::gate_limits` |
-| `dvcc_bounds` | CVL ≤ cells × cell OVP; CCL/DCL ≤ the configured maximum; CCL 0 with the highest cell at the cell stop or the temperatures outside the charge window; DCL 0 with the lowest cell at UVP + 50 mV or outside the discharge window | `comms::can::limits::dvcc_config`, `charge::dvcc` (limits drop at once), `charge::derating::ChargeCurve` |
+| `dvcc_bounds` | CVL ≤ cells × cell OVP; CCL/DCL ≤ the configured maximum; CCL 0 with the highest cell at the cell stop or the temperatures outside the charge window; DCL 0 with the lowest cell at UVP + 50 mV or outside the discharge window, and with "Under SOC protect" at the SOC low protection + 1 % | `comms::can::limits::dvcc_config`, `charge::dvcc` (limits drop at once), `charge::derating::ChargeCurve` |
 | `soc_range` | the SOC 0..=1000 ‰ | `soc::system` |
+| `soc_before_estimate` | no SOC low alarm or protection before the SOC is an estimate (the record at start, or the SOC task's first step) | `soc::system::ESTIMATED`, `alarms::current::soc` |
 | `cell_abs_limits` | with an obeying inverter and every sensor healthy, the current never pushes a cell above 3.65 V or below 2.50 V | the LFP window |
-| `quiet` | `baseline` trips no protection after the start-up window | — |
+| `quiet` | `baseline` trips no protection after the start-up window (with "Under SOC protect" on, not the SOC protection either) | — |
 
 "Closest approach" in the summary is the longest time a timed invariant's
 condition held with the current still flowing, as a share of its bound (the
@@ -170,63 +175,67 @@ caught by its invariant.
 
 ## Findings
 
-Known findings are listed in every summary and do not fail the run (CI
-fails on anything else). Replays: `cargo pack-sim --seed S --scenario NAME
---verbose`.
+Known findings are violations of a firmware bug not fixed yet: listed in
+every summary, they do not fail the run (`known` in `main.rs`); CI fails
+on anything else. None is open. F1-F5 were found here and are fixed;
+each is now an invariant above, so a regression fails the run. Replays
+(the same runs as before the fixes): `cargo pack-sim --seed S --scenario
+NAME --verbose`.
 
-**F1. With "Under SOC protect" on, DVCC lets the inverter discharge into
-the SOC low protection** (`quiet`, `baseline`, e.g. seed 21). The
-development pack's config enables the SOC low protection at 2 % (release
-5 %). DVCC's DCL follows the lowest cell only: it tapers from UVP + 250 mV
-to 0 at UVP + 50 mV (2750 mV; `dvcc_config`, `cell_voltage_discharge_derating`),
-`soc_taper` off. On the firmware's own LFP curve 2 % rests near 2.98 V, so
-a discharge at the DCL reaches the 2 % SOC estimate first, with an accurate
-estimate and sooner with one a few % low: the discharge MOSFET opens under
-load, the inverter sees a protection instead of DCL 0, and it only releases
-at 5 % (a charge). Proposed fix: when the switch is on, a DCL limiter from
-the SOC that reaches 0 above `soc_low_protection` (e.g. a taper from +5 % to
-+1 %), with a test in `comms/can/limits.rs`.
+**F1. With "Under SOC protect" on, DVCC let the inverter discharge into
+the SOC low protection** (`baseline` seed 21). DVCC's DCL followed the
+lowest cell only, 0 at 2750 mV; on the LFP curve the development pack's
+2 % protection rests near 2.98 V, so a discharge at the DCL reached it
+first and the discharge MOSFET opened under load. Fixed: with the switch
+on, DCL also reaches 0 at the SOC protection + 1 % and tapers from 4 %
+above that (`src/IMPROVEMENTS.md` 51). Checked: `quiet`, `dvcc_bounds`.
+Seed 21 now stops at 2.998 V without a protection.
 
-**F2. A current reading low by 0.5 A or more turns the charge-side
-protection off** (`forced_off_cuts` in the start-up window: every
-`offset_trickle` run, e.g. seed 8; the cell voltages: `offset_trickle`
-seed 134, where a true +2.9 A reads -1.1 A and the cells reach 3.715 V
-while the firmware reads 3717 mV and holds no OV protection, OVP 3600 mV).
-With the 2 s mean below -0.50 A the state goes to discharging
-(`faults::update_charge_state`); there `mosfet_drive::control` switches the
-charge MOSFET on whatever is forced off (also in the start-up window, where
-`evaluate_fault_flags` forces both sides off), the fault evaluation does
-not weigh the charge side, and below -1 A the discharge direction releases
-the OV protection every pass (`alarms::current::soc`). A real charge
-current up to the offset less 0.4 A then flows unweighed. The Seplos
-firmware has the same logic. Proposed fixes: keep the charge MOSFET off
-while the start-up window is open (no current can flow then, the
-body-diode reason does not apply); release an OV protection on the
-discharge direction only once the highest cell has fallen (a real
-discharge pulls it down within seconds; here it kept rising).
+**F2. A current reading low by 0.5 A or more turned the charge-side
+protection off** (`offset_trickle` seeds 8 and 134). The 2 s mean below
+-0.5 A put the state at discharging, where the charge MOSFET was switched
+on whatever was forced off (also in the start-up window), the fault
+evaluation did not weigh the charge side, and the discharge direction
+released the OV protection every pass: seed 134 took the cells to
+3.715 V with OVP at 3600 mV. The Seplos firmware has the same logic.
+Fixed: the charge MOSFET stays off while its side is forced off, an OV
+protection forces it off in every state, and a discharge releases it only
+below the threshold (`src/IMPROVEMENTS.md` 48). Checked:
+`forced_off_cuts` (no exception for the discharging state any more),
+`cell_ov_cut` on the true current, `protection_forces_off`. Seed 134 now
+peaks at 3.606 V (OVP 3600 mV); `offset_trickle` over 2000 seeds at
+3.654 V (OVP 3650 mV on the factory config).
 
-**F3. A frozen cell reading goes unnoticed** (observation: `stuck_cell`,
-e.g. seed 5: cell 5 reads 3432 mV while it rises to 4.3 V with an inverter
-that follows every limit; seed 25 with `--hours 12`: a weak cell with a
-frozen reading is overcharged, then drained to 0 V). Nothing compares the cells with each other over time or
-with the pack voltage. The current-sense chip already measures the pack
-voltage every 100 ms (`gauge_bus_voltage_mv`); its difference from the cell
-sum, or a reading that does not move while the current flows, would show
-it.
+**F3. A frozen cell reading went unnoticed** (`stuck_cell` seed 5: the
+frozen cell went to 4.3 V with an inverter that follows every limit; up
+to 5.7 V over 2000 seeds; seed 25 with `--hours 12`: overcharged, then
+drained to 0 V). Fixed, partly: the break-line failure for a reading that
+does not move while the cells' median moves 20 mV or 3 % of the capacity
+flows (`src/IMPROVEMENTS.md` 49). Checked: `stuck_reading_cut`; the
+failure fired in every `stuck_cell` run. Seed 5 now peaks at 3.472 V;
+over 2000 seeds at 3.888 V (a weak cell that runs ahead before the 3 %
+have flowed). A sum check against an independent pack voltage would catch
+that too; the board may not have one (entry 49, "Still open").
 
-**F4. The charge under-temperature protection allows charging down to
--10 °C** (observation: `cold_charge`, e.g. seed 86: 45 Ah taken in at -7 °C
-with an inverter that ignores CCL). Both configs set it at -10 °C (release
-0 °C); DVCC's CCL is 0 from the charge low-temperature alarm (2 °C) as it
-states, so an obeying inverter stops. A config with the protection at or
-above 0 °C, or a hard stop at 0 °C, closes the gap.
+**F4. Charging was allowed down to -10 °C** (`cold_charge` seed 86: 45 Ah
+taken in at -7 °C with an inverter that ignores CCL; 42 Ah in a 2000-seed
+run). Both configs set the charge under-temperature protection at -10 °C.
+Fixed: it sets below 0 °C whatever the config, releases above 2 °C
+(`src/IMPROVEMENTS.md` 50). Checked: `temperature_cut` with the floor; the
+summary's "most charge taken in below 0 °C" line is gone (no charge into
+a cell below 0 °C in 2000 seeds).
 
-**F5. The SOC reads 0 for the first second after a start** (observation):
-the SOC task writes it after 1 s, so with "Under SOC protect" the SOC low
-alarm and protection trip in the start-up window (harmless: both sides are
-off until 2.5 s, and they release once the SOC is written). Coverage and
-`quiet` count from the end of the start-up window. Writing the record's
-SOC at start (`soc_from_record`, as the Seplos firmware does) would avoid it.
+**F5. The SOC read 0 for the first second after a start without a
+capacity record**: the SOC low alarm and protection tripped in the
+start-up window. Fixed: they wait for the first estimate
+(`src/IMPROVEMENTS.md` 52); the simulator now also starts with the
+record's SOC, as `main.rs` does. Checked: `soc_before_estimate`.
+
+Coverage: every protection and event fires in at least one run of 2000
+seeds (`pack_thresholds` reaches the pack OV and UV protections, which the
+cell protections pre-empt with the configs' pack thresholds at 16 × the
+cell ones; the secondary charge over-current fires in `inv_ignore_ccl`,
+`load_steps` and `restart`, a few runs in 2000).
 
 ## Limits of the model
 

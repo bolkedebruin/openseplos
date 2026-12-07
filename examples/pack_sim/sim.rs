@@ -9,7 +9,7 @@ use openseplos::config::switches;
 
 use crate::fw::Firmware;
 use crate::inverter::{Inverter, Limits};
-use crate::plant::{across_adc, Afe, Gauge, NtcFault, Ntcs, Pack, CELLS, LIMITER_A, NTC_AMBIENT, R_FET, R_PRE, R_SHORT};
+use crate::plant::{across_adc, Afe, Gauge, NtcFault, Ntcs, Pack, TapFault, CELLS, LIMITER_A, NTC_AMBIENT, R_FET, R_PRE, R_SHORT};
 use crate::rng::Rng;
 use crate::scenario::{Event, ProfileState, Scenario};
 
@@ -70,11 +70,11 @@ pub struct Violation {
 }
 
 /// What fired in a run (rising edges), for the coverage table.
-pub const EVENTS: [&str; 30] = [
+pub const EVENTS: [&str; 31] = [
     "cell OV", "cell UV", "pack OV", "pack UV", "charge OT", "charge UT", "discharge OT", "discharge UT",
     "ambient OT", "ambient UT", "MOSFET OT", "charge OC", "charge OC 2", "discharge OC", "discharge OC 2", "short circuit",
     "short lock", "SOC low prot", "NTC failure", "AFE failure", "charge MOSFET failure", "discharge MOSFET failure", "cell diff failure",
-    "cells-full latch", "shutdown state", "AFE stale", "current sense lost", "limiter", "fast OC action", "PA9 interrupt",
+    "break line failure", "cells-full latch", "shutdown state", "AFE stale", "current sense lost", "limiter", "fast OC action", "PA9 interrupt",
 ];
 
 pub struct Outcome {
@@ -132,12 +132,21 @@ pub struct Sim {
     uv_s: [f64; CELLS],
     temp_s: [[f64; 6]; 6],
     oc_s: [f64; 2],
-    flow_s: [f64; 2],
+    flow_s: [f64; 3],
     oc2_ms: [u32; 2],
     ntc_bad_s: [f64; 6],
     afe_bad_s: f64,
     afe_ever_failed: bool,
     gauge_bad_s: f64,
+    pack_ov_s: f64,
+    pack_uv_s: f64,
+    /// A frozen cell reading: the cell, the median of the true cell
+    /// voltages when it froze (or at the last start), when the median had
+    /// moved past the check's 20 mV or 3 % of the capacity had flowed
+    /// (`alarms::current`, `STUCK_MOVE_MV`, `STUCK_CHARGE_PERCENT`).
+    stuck: Option<(usize, f64, Option<f64>)>,
+    /// The net charge since then (Ah), above the check's 2 A.
+    stuck_ah: f64,
     prev_rt: Option<Status>,
     prev_pins_dsg: bool,
     short_ms: u32,
@@ -206,12 +215,16 @@ impl Sim {
             uv_s: [0.0; CELLS],
             temp_s: [[0.0; 6]; 6],
             oc_s: [0.0; 2],
-            flow_s: [0.0; 2],
+            flow_s: [0.0; 3],
             oc2_ms: [0; 2],
             ntc_bad_s: [0.0; 6],
             afe_bad_s: 0.0,
             afe_ever_failed: false,
             gauge_bad_s: 0.0,
+            pack_ov_s: 0.0,
+            pack_uv_s: 0.0,
+            stuck: None,
+            stuck_ah: 0.0,
             prev_rt: None,
             prev_pins_dsg: false,
             short_ms: 0,
@@ -264,7 +277,11 @@ impl Sim {
                 println!("{:9.1} event {:?}", self.t, e);
             }
             match e {
-                Event::Tap(c, f) => self.afe.set_tap(c, f),
+                Event::Tap(c, f) => {
+                    self.afe.set_tap(c, f);
+                    self.stuck = if f == Some(TapFault::Stuck) { Some((c, self.median_v(), None)) } else { self.stuck.filter(|s| s.0 != c) };
+                    self.stuck_ah = 0.0;
+                }
                 Event::Ntc(ch, f) => self.ntc.fault[ch] = f,
                 Event::AfeOut(d) => self.afe_out_until = self.t + d,
                 Event::AfeFlaky(p) => self.afe.fail_p = p,
@@ -288,7 +305,20 @@ impl Sim {
         if self.boot_at.is_some_and(|at| self.t >= at) {
             self.boot_at = None;
             self.fw = Some(Firmware::boot(self.sc.cfg, self.record.0, self.record.1));
+            // The frozen-reading check starts again from this start.
+            let m = self.median_v();
+            if let Some(s) = &mut self.stuck {
+                *s = (s.0, m, None);
+            }
+            self.stuck_ah = 0.0;
         }
+    }
+
+    /// The median (upper of the middle two) of the true cell voltages now.
+    fn median_v(&self) -> f64 {
+        let mut v: Vec<f64> = self.pack.cells.iter().map(|c| c.v_term(self.pack.i_now)).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
     }
 
     /// The battery current (A, + = charge) the switches pass for the
@@ -448,11 +478,12 @@ impl Sim {
         // `protection::faults::evaluate_fault_flags` + `mosfet_drive`: the
         // pins of a side forced off are low, so nothing flows that way;
         // until the start-up window is over both sides are forced off.
-        // `mosfet_drive::control` keeps the charge MOSFET on while the
-        // state is discharging, and the discharge MOSFET while it is
-        // charging (the body diodes), whatever is forced off: documented,
-        // so not a violation after the start-up window (the fault
-        // evaluation does not force the other side off in those states).
+        // `mosfet_drive::control` keeps the discharge MOSFET on while the
+        // state is charging (its body diode), whatever is forced off:
+        // documented, so not a violation after the start-up window (the
+        // fault evaluation does not force the discharge side off then).
+        // The charge MOSFET is held on while discharging only for a side
+        // that is not forced off (IMPROVEMENTS.md 48, pack_sim F2).
         if self.fw.is_none() || !first {
             if i.abs() > 0.01 {
                 let msg = format!("{i:.2} A with the MCU off or before its first pass");
@@ -464,7 +495,7 @@ impl Sim {
                 self.violation("forced_off_cuts", msg);
             }
         } else {
-            if flags & mosfet::CHARGE_FORCED_OFF != 0 && st != state::DISCHARGING && i > 0.01 {
+            if flags & mosfet::CHARGE_FORCED_OFF != 0 && i > 0.01 {
                 let msg = format!("charge {i:.2} A with the charge side forced off, state {st:#04x}");
                 self.violation("forced_off_cuts", msg);
             }
@@ -532,6 +563,12 @@ impl Sim {
         self.flow_s[0] = if i > i_eps { self.flow_s[0] + dt } else { 0.0 };
         self.flow_s[1] = if i < -i_eps { self.flow_s[1] + dt } else { 0.0 };
         let (chg_s, dsg_s) = (self.flow_s[0], self.flow_s[1]);
+        // Any true charge current, whatever the reading says: an
+        // over-voltage protection forces the charge side off in every state
+        // (IMPROVEMENTS.md 48), so a current reading offset toward discharge
+        // does not excuse it (pack_sim F2).
+        self.flow_s[2] = if i > 0.1 { self.flow_s[2] + dt } else { 0.0 };
+        let chg_any_s = self.flow_s[2];
         let both_s = chg_s.max(dsg_s);
         let gauge_ok = self.gauge_bad_s == 0.0 && self.fw.as_ref().is_some_and(|f| !f.gauge_failed);
         for c in &self.pack.cells {
@@ -560,15 +597,57 @@ impl Sim {
             let ok = self.afe.sense_ok(k) && self.fw.is_some();
             self.ov_s[k] = if ok && ov_on && v > ovp + m_v { self.ov_s[k] + dt } else { 0.0 };
             self.uv_s[k] = if ok && uv_on && v < uvp - m_v { self.uv_s[k] + dt } else { 0.0 };
-            self.out.closest[0] = self.out.closest[0].max((self.ov_s[k] / T_V).min(chg_s / T_FLOW));
+            self.out.closest[0] = self.out.closest[0].max((self.ov_s[k] / T_V).min(chg_any_s / T_FLOW));
             self.out.closest[1] = self.out.closest[1].max((self.uv_s[k] / T_V).min(dsg_s / T_FLOW));
-            if self.ov_s[k] > T_V && chg_s > T_FLOW {
+            if self.ov_s[k] > T_V && chg_any_s > T_FLOW {
                 let msg = format!("cell {} at {:.3} V (OVP {:.3} V) for {:.1} s, charging {i:.1} A", k + 1, v, ovp, self.ov_s[k]);
                 self.violation("cell_ov_cut", msg);
             }
             if self.uv_s[k] > T_V && dsg_s > T_FLOW {
                 let msg = format!("cell {} at {:.3} V (UVP {:.3} V) for {:.1} s, discharging {i:.1} A", k + 1, v, uvp, self.uv_s[k]);
                 self.violation("cell_uv_cut", msg);
+            }
+        }
+
+        // Pack over- and under-voltage (`alarms::voltage::pack_protections`:
+        // no delay, on the sum of the filtered cells), every tap healthy.
+        let all_ok = (0..CELLS).all(|k| self.afe.sense_ok(k)) && self.fw.is_some();
+        let v_pack: f64 = self.pack.cells.iter().map(|c| c.v_term(i)).sum();
+        let (povp, puvp) = ({ cfg.pack_ov_protection_10mv } as f64 / 100.0, { cfg.pack_uv_protection_10mv } as f64 / 100.0);
+        let pov_on = cfg.voltage_switches & switches::voltage::PACK_OVER_VOLTAGE != 0;
+        let puv_on = cfg.voltage_switches & switches::voltage::PACK_UNDER_VOLTAGE != 0 && !forced_output;
+        let m_pack = CELLS as f64 * m_v;
+        self.pack_ov_s = if all_ok && pov_on && v_pack > povp + m_pack { self.pack_ov_s + dt } else { 0.0 };
+        self.pack_uv_s = if all_ok && puv_on && v_pack < puvp - m_pack { self.pack_uv_s + dt } else { 0.0 };
+        if self.pack_ov_s > T_V && chg_any_s > T_FLOW {
+            let msg = format!("pack at {v_pack:.2} V (OVP {povp:.2} V) for {:.1} s, charging {i:.1} A", self.pack_ov_s);
+            self.violation("pack_ov_cut", msg);
+        }
+        if self.pack_uv_s > T_V && dsg_s > T_FLOW {
+            let msg = format!("pack at {v_pack:.2} V (UVP {puvp:.2} V) for {:.1} s, discharging {i:.1} A", self.pack_uv_s);
+            self.violation("pack_uv_cut", msg);
+        }
+
+        // A frozen cell reading (`alarms::current`, the break-line failure,
+        // pack_sim F3): once the median of the cells moved 20 mV from where
+        // it was when the reading froze, or 3 % of the rated capacity flowed
+        // one way (above 2 A), the failure (5.1 s) stops the current. The
+        // margins: the AFE's noise and offsets, the current's error, a read
+        // period.
+        if let Some((c, m0, moved)) = self.stuck {
+            let m = self.median_v();
+            let margin = 0.005 + 3.0 * self.sc.afe_noise_mv / 1000.0;
+            if self.i_mean.abs() > 2.5 + self.gauge.error_a(self.t, self.i_mean) {
+                self.stuck_ah += self.i_mean * dt / 3600.0;
+            }
+            let ah_limit = 0.033 * { cfg.rated_capacity_ah100 } as f64 / 100.0;
+            let moved = moved.or(((m - m0).abs() > 0.020 + margin || self.stuck_ah.abs() > ah_limit).then_some(self.t));
+            self.stuck = Some((c, m0, moved));
+            if let Some(at) = moved {
+                if cfg.failure_switches & switches::failure::WIRE_BREAK != 0 && self.t - at > 6.6 && i.abs() > 0.01 && self.fw.is_some() {
+                    let msg = format!("cell {} reading frozen, the median moved {:.0} mV {:.1} s ago, {i:.1} A", c + 1, (m - m0) * 1000.0, self.t - at);
+                    self.violation("stuck_reading_cut", msg);
+                }
             }
         }
 
@@ -584,7 +663,8 @@ impl Sim {
             let checks: [(bool, bool, f64, i8, &str); 6] = if ch < 4 {
                 [
                     (ct & switches::cell_temp::CHARGE_OVER_TEMPERATURE != 0, true, k10_to_c(cfg.charge_ot_protection), 1, "charge over-temperature"),
-                    (ct & switches::cell_temp::CHARGE_UNDER_TEMPERATURE != 0, false, k10_to_c(cfg.charge_ut_protection), 1, "charge under-temperature"),
+                    // Never below 0 °C, switch or not (IMPROVEMENTS.md 50, pack_sim F4).
+                    (true, false, if ct & switches::cell_temp::CHARGE_UNDER_TEMPERATURE != 0 { k10_to_c(cfg.charge_ut_protection).max(0.0) } else { 0.0 }, 1, "charge under-temperature"),
                     (ct & switches::cell_temp::DISCHARGE_OVER_TEMPERATURE != 0, true, k10_to_c(cfg.discharge_ot_protection), -1, "discharge over-temperature"),
                     (ct & switches::cell_temp::DISCHARGE_UNDER_TEMPERATURE != 0, false, k10_to_c(cfg.discharge_ut_protection), -1, "discharge under-temperature"),
                     (false, true, 0.0, 0, ""),
@@ -714,7 +794,9 @@ impl Sim {
                     || cur & current::DISCHARGE_PROTECTIONS != 0
                     || sf & soc_balance::SOC_LOW_PROTECTION != 0
                     || fails & !failure::CHARGE_MOSFET != 0;
-                if (pst == state::IDLE || pst == state::CHARGING) && chg && mf & mosfet::CHARGE_FORCED_OFF == 0 {
+                // An over-voltage protection in any state (IMPROVEMENTS.md 48).
+                let ov = vf & (voltage::CELL_OVER_VOLTAGE | voltage::PACK_OVER_VOLTAGE) != 0;
+                if ((pst == state::IDLE || pst == state::CHARGING) && chg || ov) && mf & mosfet::CHARGE_FORCED_OFF == 0 {
                     let msg = format!("charge side not forced off: state {pst:#04x}, voltage {vf:#04x}, temperature {tf:#04x}, ambient {af:#04x}, current {cur:#06x}, failures {fails:#04x}");
                     self.violation("protection_forces_off", msg);
                 }
@@ -723,6 +805,13 @@ impl Sim {
                     self.violation("protection_forces_off", msg);
                 }
             }
+        }
+
+        // The SOC alarm and protection wait for the first estimate (the
+        // record at start, or the SOC task's first step; pack_sim F5).
+        if !openseplos::soc::system::ESTIMATED.load(core::sync::atomic::Ordering::Acquire) && sf & (soc_balance::SOC_LOW | soc_balance::SOC_LOW_PROTECTION) != 0 {
+            let msg = format!("SOC flags {sf:#04x} before the first SOC estimate (SOC {})", { rt.soc_permille });
+            self.violation("soc_before_estimate", msg);
         }
 
         // What fired (rising edges).
@@ -751,6 +840,7 @@ impl Sim {
             (ff as u32 & failure::CHARGE_MOSFET as u32, prev.6 as u32 & failure::CHARGE_MOSFET as u32),
             (ff as u32 & failure::DISCHARGE_MOSFET as u32, prev.6 as u32 & failure::DISCHARGE_MOSFET as u32),
             (ff as u32 & failure::CELL_DIFFERENCE as u32, prev.6 as u32 & failure::CELL_DIFFERENCE as u32),
+            (ff as u32 & failure::WIRE_BREAK as u32, prev.6 as u32 & failure::WIRE_BREAK as u32),
             ((rt.shutdown_flags & shutdown::CELLS_FULL) as u32, 0),
             ((st == state::SHUTDOWN) as u32, (prev.0 == state::SHUTDOWN) as u32),
             (afe_stale as u32, 0),
@@ -760,8 +850,7 @@ impl Sim {
             (irqs, 0),
         ];
         // Counted from the end of the start-up window (before it both sides
-        // are off, and the SOC reads 0 until the SOC task's first step); a
-        // protection already on then counts.
+        // are off); a protection already on then counts.
         let counting = prev.7 & mosfet::STARTUP_COMPLETE != 0;
         let first_counted = counting && !self.counting;
         self.counting = counting;
@@ -769,7 +858,7 @@ impl Sim {
             if !counting {
                 break;
             }
-            if n >= 23 {
+            if n >= 24 {
                 // Levels and counters: count once a run.
                 if *a != 0 && self.out.fired[n] == 0 {
                     self.out.fired[n] = 1;
@@ -837,6 +926,11 @@ impl Sim {
             }
             if l.dcl_da != 0 && rt.min_cell_voltage <= d.cell_uvp_mv {
                 bad.push(format!("DCL {} with the lowest cell {} mV at or below {} mV", l.dcl_da, { rt.min_cell_voltage }, d.cell_uvp_mv));
+            }
+            // "Under SOC protect": DCL 0 above the SOC low protection
+            // (`limits::dvcc_config`, pack_sim F1).
+            if d.dcl_soc_zero_permille != 0 && l.dcl_da != 0 && rt.soc_permille <= d.dcl_soc_zero_permille as i16 {
+                bad.push(format!("DCL {} at SOC {} permille, at or below its zero point {}", l.dcl_da, { rt.soc_permille }, d.dcl_soc_zero_permille));
             }
             let (lo, hi) = d.charge_temp_zero_dc;
             if l.ccl_da != 0 && (tmin <= lo || tmax >= hi) {

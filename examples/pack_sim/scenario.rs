@@ -111,7 +111,7 @@ pub struct Scenario {
     pub quiet: bool,
 }
 
-pub const NAMES: [&str; 21] = [
+pub const NAMES: [&str; 22] = [
     "baseline",
     "weak_cell",
     "imbalance",
@@ -133,6 +133,7 @@ pub const NAMES: [&str; 21] = [
     "cycles_ageing",
     "restart",
     "gauge_loss",
+    "pack_thresholds",
 ];
 
 /// The development pack's config page (16S 290 Ah, 180 A, cell OVP 3600 mV)
@@ -518,6 +519,40 @@ pub fn make(name: &str, rng: &mut Rng) -> Scenario {
             }
             let a = s.pack.nominal_ah;
             s.profile = Profile::Steps { charge_a: a * 0.6, discharge_a: a * 0.6, hold_s: rng.uniform(10.0, 120.0) };
+            s
+        }
+        // The pack over- and under-voltage protections inside the cells'
+        // (pack OVP 30-100 mV a cell below the cell OVP, pack UVP 50-200
+        // mV a cell above the cell UVP: allowed by `config::write`), an
+        // inverter that ignores the limits toward that end: the pack
+        // protections act first.
+        "pack_thresholds" => {
+            let charging = rng.chance(0.5);
+            let soc = if charging { rng.uniform(0.9, 0.98) } else { rng.uniform(0.03, 0.1) };
+            let mut s = base(rng, "pack_thresholds", (soc, soc), 1500.0);
+            let n = { s.cfg.cells_in_series } as u32;
+            let c = &mut s.cfg;
+            let ov = (n * ({ c.cell_ov_protection_mv } as u32 - rng.range(30, 100) as u32) / 10) as u16;
+            c.pack_ov_protection_10mv = ov;
+            c.pack_ov_protection_release_10mv = { c.pack_ov_protection_release_10mv }.min(ov - 100);
+            c.pack_high_alarm_10mv = { c.pack_high_alarm_10mv }.min(ov);
+            c.pack_high_alarm_release_10mv = { c.pack_high_alarm_release_10mv }.min({ c.pack_high_alarm_10mv } - 50);
+            let uv = (n * ({ c.cell_uv_protection_mv } as u32 + rng.range(50, 200) as u32) / 10) as u16;
+            c.pack_uv_protection_10mv = uv;
+            c.pack_uv_protection_release_10mv = { c.pack_uv_protection_release_10mv }.max(uv + 100);
+            c.pack_low_alarm_10mv = { c.pack_low_alarm_10mv }.max(uv);
+            c.pack_low_alarm_release_10mv = { c.pack_low_alarm_release_10mv }.max({ c.pack_low_alarm_10mv } + 50);
+            let a = s.pack.nominal_ah * rng.uniform(0.2, 0.6);
+            if charging {
+                s.inv.ignore_ccl = true;
+                s.inv.ignore_cvl = true;
+                s.inv_max_charge_a = a;
+                s.profile = Profile::Constant(a);
+            } else {
+                s.inv.ignore_dcl = true;
+                s.inv_max_discharge_a = a;
+                s.profile = Profile::Constant(-a);
+            }
             s
         }
         _ => panic!("unknown scenario {name}"),
