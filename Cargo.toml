@@ -103,7 +103,10 @@ opt-level = "s"
 # One codegen unit also makes binaries stable across unrelated changes.
 # Flash headroom: TODO.md, "Flash budget".
 [profile.release]
-opt-level = "s"
+# FLASH_STUDY.md (2026-12-07): "z" with LLVM's machine outliner off (the
+# build-fw alias) is 10.9 KB smaller than "s"; emulator, 60 s single pack:
+# -0.6 % executed instructions; 4-pack RS485 bank: +0.9 %.
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 

@@ -43,7 +43,7 @@ pack-sim = "run --release --example pack_sim --"
 # inlines more): 5.6 KB less flash, the same instruction count in the
 # emulator (single pack, 40 s). Here and not in [target] rustflags, so the
 # bootloader's builds (bootloader/) stay as they are.
-build-fw = "build --features hal --target thumbv7m-none-eabi --config target.thumbv7m-none-eabi.rustflags=['-C','llvm-args=-inline-threshold=40']"
-run-fw = "run --features hal --target thumbv7m-none-eabi --config target.thumbv7m-none-eabi.rustflags=['-C','llvm-args=-inline-threshold=40']"
+build-fw = "build --features hal --target thumbv7m-none-eabi --config target.thumbv7m-none-eabi.rustflags=['-C','llvm-args=-inline-threshold=40','-C','llvm-args=-enable-machine-outliner=never']"
+run-fw = "run --features hal --target thumbv7m-none-eabi --config target.thumbv7m-none-eabi.rustflags=['-C','llvm-args=-inline-threshold=40','-C','llvm-args=-enable-machine-outliner=never']"
 check-fw = "check --features hal --target thumbv7m-none-eabi"
 
