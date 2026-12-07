@@ -177,7 +177,7 @@ Flash starts at `0x08008000` (32K bootloader before it) and must end before `0x0
 - `src/comms/can/VICTRON_GX.md`: every CAN frame a Victron GX decodes (from Venus OS v3.85)
 - `src/config/TYPES_AUDIT.md`: config/runtime struct layout audit
 - `TODO.md`: open work and the multi-pack plan (current scope: one pack)
-- `src/IMPROVEMENTS.md`: bugs found in the C firmware and in OpenSeplos's own code, and the deliberate differences from C: an index with each entry's status (Fixed, Partly fixed, Open, Deliberate difference, Replaced), then per entry what C does, what OpenSeplos does, what is still open. Entry numbers are stable (cited as "IMPROVEMENTS.md N"); new entries take the next number
+- `src/IMPROVEMENTS.md`: bugs found in the Seplos firmware ("Seplos" there: the original C firmware) and in OpenSeplos's own code, and the deliberate differences from it: an index with each entry's status (Fixed, Partly fixed, Open, Deliberate difference, Replaced), then per entry what Seplos does, what OpenSeplos does, what is still open, and a reference line naming the Seplos functions (descriptive names, no raw addresses; a new name goes in the table at the end with its V1.43l address). Entry numbers are stable (cited as "IMPROVEMENTS.md N"); new entries take the next number
 - `firmware/`: files from your own board (`firmware/README.md`: the stock bootloader for the emulator and the
   bootloader tests; the `.data` section and dispatch table `tools/decompress_data.py` extracts from your own C image)
 - `testdata/`: test fixtures (`pack_config_page.bin`: the development pack's config page, 0x0803E000, 228 bytes)
