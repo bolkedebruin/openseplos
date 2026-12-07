@@ -336,6 +336,40 @@ cut the recorded current where `raw` and `C` did not only from a highest
 cell of 3528 mV (primed; causal never), above the top-cell target; the
 0.3 Ah cut in the tables is at the very top, where the backstop cut it
 too.
+## 2026-12-07: each window scaled to its band's centre temperature
+
+`outputs::balance_learn` scales each window's average-cell resistance to
+its band's centre temperature (5 % per °C, within the band) before it
+enters the band's median (for the SOH's resistance growth, `src/soc/SOH.md`).
+The band's median, the charge limit's input, moves with it. Replay of the
+batlog 23 Nov - 6 Dec 2026 (300 h, 672 Ah charged, 11 charges of 5 Ah or
+more), before / after:
+
+| | before | after |
+|---|---|---|
+| `learn-replay`: 10-15 °C (161 windows) | 1189 µΩ ± 85 | 1272 µΩ ± 78 |
+| `learn-replay`: 15-20 °C (34 windows) | 896 µΩ ± 83 | 802 µΩ ± 77 |
+| causal: `all` allowed, Ah | 48 868 | 48 699 (-0.35 %) |
+| causal: extra / cut Ah, over@top, >C@top | 7.5 / 0.3, 0, 180 | 7.5 / 0.3, 0, 180 |
+| causal: what bound `all`, min (configured, SoP) | 5632, 9236 | 8060, 6785 |
+| causal: charging below 3400 mV, `all` / `raw` lowest, 5th pct | 0.60 / 0.71 | 0.59 / 0.69 |
+| primed: `all` allowed, Ah | 48 446 | 48 243 (-0.4 %) |
+| primed: extra / cut Ah, over@top, >C@top | 8.0 / 0.3, 0, 68 | 8.7 / 0.3, 0, 53 |
+| primed: charging below 3400 mV, `all` / `raw` lowest, 5th pct | 0.48 / 0.70 | 0.45 / 0.68 |
+| least room above the recorded current below 3400 mV | 72.1 A | 69.4 A |
+| `all` cut the recorded current (where `raw` and C did not) from | 3528 mV (primed) | 3524 mV (primed) |
+
+Per charge (causal, `all` allowed Ah): 2: 872 -> 877, 3: 774 -> 751, 4: 858
+-> 849, 5: 474 -> 472, 8: 326 -> 310, 9: 648 -> 655, 10: 109 -> 117, 11: 966
+-> 1057; 1, 6 and 7 unchanged. The windows of this winter sat at the warm
+edge of 10-15 °C and the cold edge of 15-20 °C: the colder band reads 7 %
+higher, the warmer 10 % lower, and the state of power follows (lower in the
+cold band, higher in the warm one). Criteria 1, 3 and 9 hold as before:
+over@top 0 for every variant but `C`, comp >= raw in every charge, the
+backstop untouched. `cargo test-host` (the charge limit's scenarios
+included) passes unchanged but for the learner's own expected value (900
+µΩ at 13 °C is 922 at the band's centre).
+
 ## Not covered yet
 
 - The pack itself (closed loop with the real MultiPlus and cells); a summer
