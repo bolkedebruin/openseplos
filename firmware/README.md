@@ -1,10 +1,8 @@
-# firmware/: local-only Seplos files
+# firmware/: files from your own board
 
-This folder holds files that belong to Seplos (or to the board maker), or
-that are derived from them. **None of them are in the repository, and none
-may ever be committed**: `.gitignore` ignores everything here except this
-README. Get them from your own board or from your own copy of Seplos's
-firmware download.
+This folder is for the stock bootloader and C images of your own board (or
+from the firmware download for it), and files derived from them.
+`.gitignore` ignores everything here except this README.
 
 The firmware, the bootloader and the host tests build and run without any of
 them. A few tests, tools and the emulator need them; without the file they

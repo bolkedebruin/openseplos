@@ -861,7 +861,7 @@ executor busy), or that the PC holds, is passed.
 - **The listen after a start.** A pack sends nothing, no claim, no
   heartbeat, for 5 s after it starts (`rs485::LISTEN_MS`; its address
   listen is at least as long): longer than the bootloader's pause between
-  two data packets (about 1 s) and fake_updater's retry pause (a 3 s
+  two data packets (about 1 s) and fwupdate's retry pause (a 3 s
   timeout and 1.5 s; rs485-hub saw a claim after a 2.5 s listen land in
   it), so a pack that starts during another's update hears it before its
   first burst could garble it.
@@ -985,7 +985,7 @@ inverter gets the master's own limits).
 Modbus addresses in bank mode (`comms::modbus::bus`): each pack answers
 its bank address (1-16), none answers 0; BLE keeps rt+0x70.
 
-**Updating one pack inside a bank** (UpdateBMS, `fake_updater.py --addr`):
+**Updating one pack inside a bank** (UpdateBMS, `fwupdate.py --addr`):
 1. The PC may hush the banks first (FC10 0x1518 = 0 to address 0), then
    writes FC10 0x1519 to the pack's bank address, at the bus baud. Every
    pack's bus watch sees it (or the pack's echo): the whole bank goes

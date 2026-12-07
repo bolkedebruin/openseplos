@@ -329,7 +329,7 @@ mod hal {
     /// Before a deliberate reset: wait until UART4 (RS485-1) has sent the
     /// last reply byte (USART SR.TC), at most ~50 ms. The DMA write returns
     /// when the last byte is in the transmitter, not on the wire; UpdateBMS
-    /// and fake_updater wait for the 0x1519 / 0x1518 echo.
+    /// and fwupdate wait for the 0x1519 / 0x1518 echo.
     pub fn wait_uart4_sent() {
         for _ in 0..crate::cycles_us(50_000) / 8 {
             if pac::UART4.sr().read().tc() {

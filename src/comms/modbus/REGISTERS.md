@@ -571,7 +571,7 @@ UART4 opens, in force from the next start; every pack on one bus needs the
 same. **Safe mode always runs 19200** (it does not read the setting), so a
 wrong setting cannot lock the PC out of a pack in trouble. The ways back
 to 19200: safe mode, and the Seplos bootloader, fixed at 19200 (its 1 s window at every
-start, `fake_updater.py --catch`). UpdateBMS talks 19200 only: it updates a
+start, `fwupdate.py --catch`). UpdateBMS talks 19200 only: it updates a
 pack at 115200 only through the bootloader's window.
 
 **Address:**
@@ -587,9 +587,9 @@ pack at 115200 only through the bootloader's window.
   answers rt+0x70 (0) at 19200.
 
 **Updating a pack in a bank:** FC10 0x1519 to its bank address. UpdateBMS
-and `fake_updater.py` send it to 0, which bank mode ignores: until
-`fake_updater.py` takes an address, send 0x1518 (reset) to the bank address
-and catch the bootloader's window (`fake_updater.py --catch`; at 19200, the
+and `fwupdate.py` send it to 0, which bank mode ignores: until
+`fwupdate.py` takes an address, send 0x1518 (reset) to the bank address
+and catch the bootloader's window (`fwupdate.py --catch`; at 19200, the
 bootloader's baud, whatever 0xA008 says).
 The other packs see 0x1519 / 0x1518 to any address and the bootloader's
 frames (or, at 115200, the noise they make) and keep their bank frames off

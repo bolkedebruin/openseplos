@@ -112,7 +112,7 @@ transceivers make it), each receiver decoding it at its own baud: a node at
 another baud hears garbage. The model for the PC port's bus.
 
 PC tools on the RS485 bus (--pc SPEC, pc_nodes.py; add_pc): batlog, a
-BMS-Studio read burst, an UpdateBMS session (fake_updater.py's code), on
+BMS-Studio read burst, an UpdateBMS session (fwupdate.py's code), on
 bus time; each reports its requests' success and latencies (status, and
 the runner's report).
 

@@ -22,7 +22,7 @@ stays contiguous: UpdateBMS packs data bytes in file order and would not
 notice an address gap.
 
 Flash the result like any Seplos update (UpdateBMS, or
-emulator/bridge/fake_updater.py). Trigger: FC10 0x1519 = 0xA55A, sent
+emulator/bridge/fwupdate.py). Trigger: FC10 0x1519 = 0xA55A, sent
 like UpdateBMS's 0x55AA frame (see can_boot.py --enter).
 """
 import hashlib

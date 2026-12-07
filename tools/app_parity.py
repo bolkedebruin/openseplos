@@ -48,7 +48,7 @@ differ by design only in 0xA008, which no BMS-Studio request reads.
 
 Needs: emulator/ (seplos_emu.py + .venv, emulator/README.md), the engine
 emulator/engine/build.sh builds (LIBUNICORN_PATH), emulator/bridge/emu_bridge.py,
-and from your own board (not in the repository): firmware/seplos_bootloader.bin
+and from your own board: firmware/seplos_bootloader.bin
 and the C image firmware/48200_APP_V1.43l.hex (--c). Override with
 SEPLOS_EMU_DIR, LIBUNICORN_PATH, SEPLOS_BRIDGE_PY.
 """

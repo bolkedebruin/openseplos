@@ -5,7 +5,7 @@ __pycache__/
 # The emulator's board state from `cargo run-fw` (EEPROM file, BLE module settings)
 /eeprom.bin
 /eeprom.bin.ble.json
-# Seplos files and what is derived from them: local only, never committed
+# Files from your own board (firmware/README.md)
 # (firmware/README.md). Only the README is tracked there.
 /firmware/*
 !/firmware/README.md

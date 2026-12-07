@@ -138,7 +138,7 @@ cd emulator
 uv run --no-sync python -m unittest discover -s . -p 'test_*.py'            # 94 tests, <1 s
 cd bridge
 uv run --project .. --no-sync python -m unittest discover -s . -p 'test_*.py'   # 71 tests, ~2 s
-python3 test_serial_updater.py app.ehex     # fake_updater's serial mode over a pty, ~80 s
+python3 test_serial_updater.py app.ehex     # fwupdate's serial mode over a pty, ~80 s
 ```
 
 The boot and update paths, with the release ELF and `osbl.py build` done
@@ -153,7 +153,7 @@ python3 emulator/ci/boot_scenarios.py [--out DIR] [--only direct,stub,stage0,dow
 | `direct` | the application starts from its own vector table and runs (CAN frames) |
 | `stub` | the stand-in starts it with the Seplos contract; the same CAN frames as `direct` |
 | `stage0` | stand-in, window, stage 0, slot A, application (the installed state) |
-| `download` | `bridge/fake_updater.py --enter-bootloader --verify` over the bridge: 0x1519, reset, slot A's download mode, RFL/WFE/WFD/WFG, the new application answers 0x1700 |
+| `download` | `bridge/fwupdate.py --enter-bootloader --verify` over the bridge: 0x1519, reset, slot A's download mode, RFL/WFE/WFD/WFG, the new application answers 0x1700 |
 | `slot` | `tools/blupdate.py --tcp ... send`: slot B written by the running firmware after slot A confirmed; the next power-on starts slot B |
 | `seplos` | local only, see below |
 

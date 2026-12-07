@@ -41,7 +41,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
       emulator's RTC now models the lock (old build: writes dropped).
 - [x] 3 failed starts erased the marker (bootloader: PE9 off after 60 s,
       hang) -> safe mode (outputs off, RS485-1 Modbus only).
-- [x] `fake_updater --reset-first` sent 0xB002 only -> falls back to
+- [x] `fwupdate --reset-first` sent 0xB002 only -> falls back to
       0x1518 = 0x55AA; packets must be 16-byte aligned; `tools/mkimage.py`.
       Emulator: Rust reset remotely, caught by a (test) boot window,
       reflashed from a mkimage image, Rust answers.
@@ -74,7 +74,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
   RTN 0-6), with its own "::::" frames and RFL/WFE/WFD/WFG commands:
   most likely the board maker's (XZH-ElecTech) own IAP. No read command
   is known. The real update client is ready on the RS485 host
-  (`fake_updater.py --serial /dev/ttyUSB0`, with the emulator).
+  (`fwupdate.py --serial /dev/ttyUSB0`, with the emulator).
 - [x] **ST ROM bootloader** as a second way in. Closed 2026-11-27: the
   board's ROM is not ST's ("Real-board facts" below), so this way in does
   not exist here; the 0xA55A patch refuses it, as designed. The plan was
@@ -98,7 +98,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
   modified image (then flash the original back); leaving the ROM needs
   Go or a power cycle (no reset button); the GX must be off the bus.
 - **Real bootloader, seen on 2026-11-24** (V1.42d -> V1.5D over RS485-1 with
-  `fake_updater.py`, byte log): after the 0x1519 echo it answered RFL at
+  `fwupdate.py`, byte log): after the 0x1519 echo it answered RFL at
   the first poll (< 1 s), packet size **2048**; WFE, 50 x 2048-byte WFD in
   56 s, WFG. After WFG an RFL at +30 ms got no answer and the application
   answered Modbus at +0.53 s: no listening window after that reset. Not
@@ -113,7 +113,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
   back on can0 with the same limits. 0x1519 = 0xA55A not sent yet. The
   original image (`48200_APP_V1.5D.ehex`) is kept outside the repository.
 - [x] **Real-board facts** (2026-11-25, diagnostic C build, `tools/c_rombl/peek.py`;
-      the dump is not in the repository; its config page is `testdata/pack_config_page.bin`):
+      its config page is `testdata/pack_config_page.bin`):
   - chip: DEV_ID 0x418 but Cortex-M4 r0p1 and a non-ST ROM (reset vector
     0x1FFFB165): a clone, so the ST ROM bootloader over CAN is out (the
     0xA55A patch refuses, as designed). RDP off, no WRP, software watchdog.
@@ -143,7 +143,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
       Shown: Rust before `reset_core_state` is deaf (12800 baud) and stalls
       (PRIMASK); with the initial SP at 0x20010000 the bootloader faults in
       its jump (it pops 16 bytes from the app's stack): both fixed. A full
-      update C -> Rust with fake_updater works (0x1519, reset, download
+      update C -> Rust with fwupdate works (0x1519, reset, download
       mode, 64 x WFD, WFG, jump, Rust answers).
 - [x] **Recovery from a crashing firmware** (done: the boot window below is
       installed and its catch tested on the pack; Rust's safe mode after 3
@@ -157,7 +157,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
       the board): main's call to the marker check (0x080017AA) goes to 44
       bytes at 0x08001C00 that run the bootloader's own frame loop for
       1000 ms; a CRC-checked RFL (state byte 0x20000006) keeps it in download
-      mode, otherwise the original check and jump. `fake_updater.py --catch`
+      mode, otherwise the original check and jump. `fwupdate.py --catch`
       sends RFL from the start. Emulator (3-tick test build, the emulator's
       SysTick is far too slow): normal boot with Modbus traffic, a hanging
       firmware stays hung, the same firmware caught and replaced by Rust,
@@ -186,7 +186,7 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
       ran that C build until OpenSeplos; the window stays in the
       bootloader. `install.py restore` puts the original page back (it
       needs the installer build running). To use the window: stop batlog, run
-      `fake_updater.py <image> --serial /dev/ttyUSB0 --catch 60`, then
+      `fwupdate.py <image> --serial /dev/ttyUSB0 --catch 60`, then
       power-cycle the BMS; while the installer build runs, `--reset-first`
       resets it remotely instead. **Catch tested on the pack** (2026-11-25
       ~17:05 UTC): remote reset, caught after 0.2 s, the same build
@@ -1077,7 +1077,7 @@ Each layer gates the next.
      app_parity against C is unchanged.
 3. **Bench:** 2–3 spare BMS 3.0 boards, not the development pack.
    - Power from a resistor-ladder cell simulator.
-   - Flash over RS485 (`fake_updater`).
+   - Flash over RS485 (`fwupdate`).
    - A USB-CAN adapter with `candump` logging everything, CAN error counters
      included.
    - A separate Venus OS device, not the production GX.
@@ -1248,7 +1248,7 @@ Layers 1 and 2 don't depend on the transport and can start before step 0.
       the bank on UART4 shared with the PC tools (bank byte link 1,
       `osettings.py --bank rs485 [--bank-slots N]`, at the UART4 baud);
       DESIGN.md, "The RS485 link". Frames begin with a reserved Modbus
-      address (0xFA); a pack listens 5 s after its start (fake_updater's
+      address (0xFA); a pack listens 5 s after its start (fwupdate's
       retry pause); an update pauses the link (the updated pack leaves and
       rejoins; the master's own values stay fresh, the others' frozen up
       to 5 min); two packs on one address separate within a round or two;
@@ -1350,7 +1350,7 @@ Layers 1 and 2 don't depend on the transport and can start before step 0.
          stretch the bit-banged I2C), the next read fine.
       5. [x] Flash the normal build (2026-12-02, main 703b6d2 with the SOC
          learning): the first application download through the Rust
-         bootloader on the pack. `fake_updater.py --enter-bootloader
+         bootloader on the pack. `fwupdate.py --enter-bootloader
          --verify` unchanged: RFL answered at once, 98 WFD in 110.7 s, WFG,
          "started by the Rust bootloader in slot 0 (window 0, after a
          download 1)"; config identical (cfg+0xDA 0x9F kept); the GX normal.
@@ -1362,7 +1362,7 @@ Layers 1 and 2 don't depend on the transport and can start before step 0.
       address. On a bus shared by several packs (emulator, bridge README
       "Bank updates: known hazards"):
       (a) a pack restarting during another pack's transfer answers a WFD
-      in its window and garbles the target's reply; `fake_updater.py`
+      in its window and garbles the target's reply; `fwupdate.py`
       retries the packet (bridge 9f7a91c), and the update completes;
       (b) a pack restarting within 2 s of the 0x1519 echo (the tool sends
       RFL only then, never after the target answered) is caught: both
@@ -1375,7 +1375,7 @@ Layers 1 and 2 don't depend on the transport and can start before step 0.
       safe mode); and in the window answer only an RFL whose address is
       this pack's, silent on everything else. UpdateBMS talks to address 0,
       which bank mode ignores: a pack in a bank is updated with
-      `fake_updater.py --addr N --quiet-bank`, or with bank mode off.
+      `fwupdate.py --addr N --quiet-bank`, or with bank mode off.
 - [ ] **The 1 ms check from a timer interrupt** (considered 2026-12-02, not
       now): C runs it from TIM2's interrupt; Rust's `one_ms_task` is a
       Ticker, up to about 3 ms late behind other tasks' bit-bang I2C waits

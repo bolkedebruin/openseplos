@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn known_frames() {
-        // RFL as UpdateBMS / fake_updater sends it (bootloader_emu.build).
+        // RFL as UpdateBMS / fwupdate sends it (bootloader_emu.build).
         let rfl = frame(b"RFL", 0, &[]);
         assert_eq!(rfl, b"::::RFL\x00\x00\x00\x00\xFF\x1C\r\r\r\r");
         // The Seplos reply to RFL: 'B' with 0x0800.

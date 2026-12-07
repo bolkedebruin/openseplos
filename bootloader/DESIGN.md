@@ -19,7 +19,7 @@ another pack's update is caught and follows the transfer (`TODO.md`, "The
 boot window on a shared bus"). It checks nothing but the "BOOT" word before
 it jumps, its WFD writes anywhere (itself included), and a packet smaller
 than a page wipes its neighbours. The Rust bootloader fixes these without
-touching what works: UpdateBMS and `fake_updater.py` run unchanged, and the
+touching what works: UpdateBMS and `fwupdate.py` run unchanged, and the
 C firmware V1.43l starts through it exactly as through the Seplos one.
 
 ## Layout
@@ -442,7 +442,7 @@ All runs from whole flash files (`osbl.py flash`), C V1.43l unless named.
   (C) and 300 s (OpenSeplos): the same distinct frames on both paths (one
   extra OpenSeplos start-up sample, limits 0 at +280 ms, a console
   sampling artefact).
-- **Update** (unchanged `fake_updater.py`, `emu_bridge`): 0x1519 -> C
+- **Update** (unchanged `fwupdate.py`, `emu_bridge`): 0x1519 -> C
   erases the marker -> software reset (no window) -> download mode ->
   RFL/WFE/50 WFD/WFG -> V1.5D answers 0x1700. With flash timing, WFD
   replies came late and were resent: the session recognised them as
@@ -507,7 +507,7 @@ from this branch with the trailer and its claim.
 - **A hanging trial slot** (a 1.1.0 build with a loop after UART4's init):
   stage 0 -> slot B, IWDG; reset at 26.28 s; stage 0 -> slot A (B: failed
   its trial) -> the application.
-- **Application updates through slot B** (`fake_updater.py`, unchanged):
+- **Application updates through slot B** (`fwupdate.py`, unchanged):
   OpenSeplos -> OpenSeplos; OpenSeplos -> C V1.43l (WFG, one reset without
   the watchdog, C answers 0x1700 and runs 105 s); C -> OpenSeplos (C's
   0x1519).

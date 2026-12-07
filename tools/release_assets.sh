@@ -165,7 +165,7 @@ PREV="$(git describe --tags --abbrev=0 --match 'v*.*.*' HEAD^ 2>/dev/null || tru
     echo "| File | What |"
     echo "|---|---|"
     echo "| \`openseplos-installer-$VERSION.zip\` | **Start here** for a pack that runs the Seplos firmware: the installer pack (\`install_openseplos.py\`, its README, the images, the bootloader, the ELFs, its own SHA256SUMS). Moves the pack to OpenSeplos and the OpenSeplos bootloader over RS485. |"
-    echo "| \`openseplos-$VERSION.ehex\` | The firmware update image (default build: the DVCC limits, bank link on RS485), for the Seplos bootloader protocol (UpdateBMS, \`fake_updater.py\`) on a pack that runs OpenSeplos. |"
+    echo "| \`openseplos-$VERSION.ehex\` | The firmware update image (default build: the DVCC limits, bank link on RS485), for the Seplos bootloader protocol (UpdateBMS, \`fwupdate.py\`) on a pack that runs OpenSeplos. |"
     echo "| \`openseplos-$VERSION-bank-can.ehex\` | The same with the bank's pack-to-pack link on CAN2 instead of RS485. |"
     echo "| \`openseplos-$VERSION-c-limits.ehex\` | The same sending the C firmware's CVL/CCL/DCL (parity runs). |"
     echo "| \`openseplos-$VERSION*.elf\` | The ELF of each image: keep the one you flash, the firmware's log (\`tools/rust_log.py\`, Home Assistant) is decoded with it. |"

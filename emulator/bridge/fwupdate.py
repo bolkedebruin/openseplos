@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""PC side of a Seplos firmware update, as UpdateBMS.exe does it
-(decompiled BootLoader/MainWindow.xaml.cs DownLoad_Click), for testing the
-emulated bootloader without Windows.
+"""Firmware update over the BMS bootloader protocol (the one UpdateBMS.exe
+speaks: decompiled BootLoader/MainWindow.xaml.cs DownLoad_Click), for a
+real pack over RS485 or the emulator over TCP.
 
 Emulator (TCP): it listens; start the emulator bridge (emu_bridge.py)
 with --bridge 127.0.0.1:<port>:
 
-    python3 fake_updater.py firmware.ehex [--port 9600] [--verify] [--readback]
+    python3 fwupdate.py firmware.ehex [--port 9600] [--verify] [--readback]
 
 Real BMS (serial, stdlib only, e.g. a USB-RS485 adapter on
 RS485-1; stop batlog first, it polls the same port):
 
-    python3 fake_updater.py --serial /dev/ttyUSB0 --probe
-    python3 fake_updater.py firmware.ehex --serial /dev/ttyUSB0 --enter-bootloader [--verify]
+    python3 fwupdate.py --serial /dev/ttyUSB0 --probe
+    python3 fwupdate.py firmware.ehex --serial /dev/ttyUSB0 --enter-bootloader [--verify]
 
 --probe             send one RFL and report whether a bootloader answers
                     (with --single-pack only, see below).

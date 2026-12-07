@@ -1,5 +1,5 @@
 # On pushes to main (merges) and by hand: the firmware and the bootloader
-# in the emulator (the boot and update paths), fake_updater's serial mode,
+# in the emulator (the boot and update paths), fwupdate's serial mode,
 # and short runs of the bank simulator and the regs-equiv harness.
 #
 # The firmware here is built for the emulator: patches/apply.sh patches
@@ -72,7 +72,7 @@ jobs:
           python3 tools/mkimage.py target/thumbv7m-none-eabi/release/openseplos target/openseplos.ehex
       - name: Boot scenarios
         run: python3 emulator/ci/boot_scenarios.py --out boot-logs
-      - name: fake_updater serial mode
+      - name: fwupdate serial mode
         working-directory: emulator/bridge
         run: python3 test_serial_updater.py ../../target/openseplos.ehex
       - name: Upload the boot logs

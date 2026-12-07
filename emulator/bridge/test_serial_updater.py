@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check fake_updater.py's serial mode against the emulated bootloader over
+"""Check fwupdate.py's serial mode against the emulated bootloader over
 a pseudo-terminal, without hardware:
 
     python3 test_serial_updater.py firmware.ehex
@@ -13,7 +13,7 @@ import tty
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bootloader_emu import Bootloader, parse_hex  # noqa: E402
-from fake_updater import ENTER_BOOT, ENTER_BOOT_ACK, modbus_crc  # noqa: E402
+from fwupdate import ENTER_BOOT, ENTER_BOOT_ACK, modbus_crc  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -98,7 +98,7 @@ def run(args, start_mode, path, **extra):
     t = threading.Thread(target=fake_bms, args=(master, state, stop), daemon=True)
     t.start()
     dev = os.ttyname(slave)
-    cmd = [sys.executable, os.path.join(HERE, "fake_updater.py")] + ([path] if path else []) + ["--serial", dev] + args
+    cmd = [sys.executable, os.path.join(HERE, "fwupdate.py")] + ([path] if path else []) + ["--serial", dev] + args
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     stop.set()
     return p, state
@@ -124,7 +124,7 @@ def main():
     ok &= p.returncode != 0 and st["mode"] == "app" and not st["updated"]
 
     p, st = run(["--enter-bootloader", "--verify", "--watch-boot", "3", "--single-pack",
-                 "--log", "/tmp/fake_updater_test.log"], "app", path)
+                 "--log", "/tmp/fwupdate_test.log"], "app", path)
     print("update with --enter-bootloader:", p.returncode)
     print("   " + "\n   ".join(p.stdout.strip().splitlines()[-6:]))
     mem = parse_hex(path)
@@ -158,7 +158,7 @@ def main():
 
     # --app-baud: 0x1519 and --verify at the application's speed, the
     # bootloader at --baud (a pty has no wire: the log's switches are checked).
-    log = "/tmp/fake_updater_test_baud.log"
+    log = "/tmp/fwupdate_test_baud.log"
     if os.path.exists(log):
         os.remove(log)
     p, st = run(["--enter-bootloader", "--app-baud", "115200", "--verify", "--log", log], "app", path)

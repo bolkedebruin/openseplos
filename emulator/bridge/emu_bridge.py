@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run seplos_emu with one UART bridged to a TCP socket.
 
-The far end of the socket is a PC-side tool: fake_updater.py,
+The far end of the socket is a PC-side tool: fwupdate.py,
 tools/blupdate.py --tcp, or a virtual serial port (e.g. a QEMU `usb-serial`
 device in a VM running the Seplos PC tools). Its bytes reach the emulated
 firmware's UART; the firmware's replies go back the same way. The bridge

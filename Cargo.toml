@@ -8,7 +8,7 @@ members = ["bootimage", "bootloader"]
 name = "openseplos"
 version = "2.0.0"
 edition = "2021"
-description = "Open-source firmware for the Seplos BMS 3.0 48200 board (a Rust reimplementation of the C firmware V1.43l; not affiliated with Seplos)"
+description = "Open-source firmware for the Seplos BMS 3.0 48200 board (a Rust reimplementation of the C firmware V1.43l)"
 license = "MIT"
 publish = false
 
