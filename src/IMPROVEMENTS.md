@@ -7,11 +7,11 @@ entry says what Seplos does, what OpenSeplos does, and what is still open.
 
 **The Seplos firmware.** Seplos's original firmware is written in C.
 OpenSeplos reimplements version V1.43l of it (the 48200 application image
-`48200_APP_V1.43l`, dated 2025-04-19), reverse-engineered from the binary;
-where the later V1.5D (2025-11-18) differs and it matters, the entries say
-so. Below, "Seplos" means that original firmware. Its binary has no symbol
-names, so its functions are named here by what they do, e.g. Seplos:
-`ocv_to_soc()`; the table at the end gives each name's address in V1.43l.
+`48200_APP_V1.43l`, dated 2025-04-19), reverse-engineered from the binary.
+Some entries also describe the later V1.5D (2025-11-18). Below, "Seplos"
+means that original firmware. Its binary has no symbol names, so its
+functions are named here by what they do, e.g. Seplos: `ocv_to_soc()`; the
+table at the end gives each name's address in V1.43l.
 
 Entry numbers are stable: code comments and other documents cite them
 ("IMPROVEMENTS.md 34"). A new entry gets the next free number; entries are
