@@ -259,12 +259,16 @@ rated capacity:
   the low end of LFP cycle ratings. At the third estimate the SOH switches
   to the median and is rate limited from then on.
 - The SOH goes where Seplos's went (BMS-Studio, CAN 0x355, the display, BLE,
-  the bank). The source, the measured capacity, the estimates and the
-  equivalent full cycles are at Modbus FC04 0xA050 (`tools/osettings.py
-  --learned`, Home Assistant). The learned state is kept in the EEPROM (two
+  the bank). The source, the measured capacity and the estimates are at
+  Modbus FC04 0xA050 (`tools/osettings.py --learned`, Home Assistant). The
+  learned state is kept in the EEPROM (two
   copies); a pack with no record starts with the cycle model.
-- The cycle count stays Seplos's ("Cycle times"), for parity with BMS-Studio
-  and the display.
+- The cycle count ("Cycle times" in BMS-Studio, the display, BLE) is
+  equivalent full cycles: discharged Ah ÷ rated Ah, whole cycles, at most
+  65000. Cell datasheets rate cycle life in full cycles, so the number
+  compares with them directly. One function gives both the reported count
+  and the cycle model's input. The development pack shows 179 cycles where
+  Seplos showed 224.
 - Nothing else uses the SOH: the protection, the charge limits and the SOC
   do not change. The SOC estimator still counts with the moving average of
   all estimates (entry 14).
@@ -284,7 +288,7 @@ rarely below 50 % SOC: no estimate was taken in that time.
   before it is not known.
 - The model has no calendar aging and no knee.
 
-Code: `soc/soh.rs`, `soc/system.rs`, `soc/aging.rs` (Seplos's model) · Seplos: `update_cycles_and_soh()`
+Code: `soc/soh.rs` (SOH, cycle count), `soc/system.rs` · Seplos: `update_cycles_and_soh()`
 
 ### 12. Faults overwrite the SOC
 **Status:** Replaced · **Area:** SOC (Seplos) · **Origin:** Seplos

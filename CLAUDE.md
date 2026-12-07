@@ -82,7 +82,7 @@ codegen unit (`Cargo.toml`: at 2 the bank code no longer fits; the flash budget 
   | `power/` | `key` (start-up window, button), `shutdown` (off states, power-off) |
   | `outputs/` | `mosfet_drive`, `balance`, `balance_learn` (report-only), `led`, `alarm_outputs` |
   | `charge/` | `dvcc` (the limits OpenSeplos sends), `dvcc_log` (its phase changes: log, Modbus 0xA004/0xA005), `derating`, `cells_full` (C's) |
-  | `soc/` | `ekf`, `system` (the SOC task), `capacity`, `learn` (the standby drain, the record kept across restarts); C's `discharge_counter` and `aging` (cycles, SOH) |
+  | `soc/` | `ekf`, `system` (the SOC task), `capacity`, `learn` (the standby drain, the record kept across restarts), `soh` (the SOH and the cycle count); the Seplos `discharge_counter` |
   | `comms/` | `can/` (`task`, the single pack; `bank_task`/`bank_link`, bank mode; its link, one per build: `bank_rs485` (default) or `bank_can` (`bank-can`)), `modbus/`, `ble`, `ble_task`, `protocol` |
   | `storage/` | `rtc`, `history`, `full_charge`, `settings`, `bank_store` (RTC chip and EEPROM), `persist_task` (the task on their bus) |
   | `platform/` | `boot`, `crash`, `watchdog`, `debug_log`, `i2c_bitbang`, `flash` (the flash controller: unlock, erase, program; the firmware's flash writes go through it, behind its caller's guard), `cadence` (the periodic tasks' timing: missed passes after a stall are dropped, not run back to back) |
