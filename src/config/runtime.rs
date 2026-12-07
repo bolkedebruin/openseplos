@@ -193,7 +193,7 @@ impl Ram {
         let config = self.config.with(|config| {
             self.runtime.with(|runtime| {
                 apply::apply_config_changes(config, runtime);
-                // Deliberate difference (IMPROVEMENTS.md): a changed charge
+                // Deliberate difference (IMPROVEMENTS.md 19): a changed charge
                 // voltage (cfg+0xCA) reaches the CAN CVL copy rt+0xDA at once;
                 // C copies it only at start-up (and so sends the old CVL until
                 // a restart). Only when it changed, so a cells-full snapshot

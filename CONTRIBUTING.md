@@ -28,7 +28,8 @@ The primary goal is behavioral parity with Seplos's C firmware V1.43l.
   (e.g. `0x0800B2A8`) in a comment or in the commit message.
 - If the Rust code deliberately differs from C, document it next to the code
   and in the relevant `.md` (`src/comms/can/VICTRON_CVL.md` is the model),
-  and list real improvements in `src/IMPROVEMENTS.md`.
+  and list real improvements in `src/IMPROVEMENTS.md` (an index row and an
+  entry with the next free number; entry numbers never change).
 - Struct fields and offsets were audited against the binary
   (`src/config/TYPES_AUDIT.md`): don't rename or reorder them without
   checking it.

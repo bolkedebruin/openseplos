@@ -140,7 +140,7 @@ pub fn fix_serial_prefix(block: &mut [u8; SECONDARY_BYTES]) -> bool {
     true
 }
 
-/// Bounds of the calibrations (OpenSeplos; C has none, IMPROVEMENTS.md).
+/// Bounds of the calibrations (OpenSeplos; C has none, IMPROVEMENTS.md 33).
 /// C's checks bound one calibration only, so repeating one moved a
 /// reading without end (0x150F about 50 mV a round, persisted). A result
 /// outside them answers exception 03 and changes nothing.

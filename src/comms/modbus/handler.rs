@@ -445,7 +445,7 @@ fn live_config(state: &ModbusState) -> [u8; CONFIG_BYTES] {
 
 /// FC10 0x1300 (C 0x0801235A): exception 06 while rt+0xDC bit3 is set;
 /// else the words, saved unless it is a single register, applied.
-/// Deliberate difference (IMPROVEMENTS.md): a bad range answers exception
+/// Deliberate difference (IMPROVEMENTS.md 18): a bad range answers exception
 /// 02 and changes nothing; C still clamps, saves and applies.
 fn handle_config_write(req: &ModbusRequest, state: &ModbusState, out: &mut [u8]) -> (usize, WriteAction) {
     if state.runtime.task_flags & crate::config::status_bits::task::RELOAD_SOC != 0 {
@@ -460,7 +460,7 @@ fn handle_config_write(req: &ModbusRequest, state: &ModbusState, out: &mut [u8])
 }
 
 /// A write C answers with exception 02 changes nothing here (C still
-/// saves and applies it: IMPROVEMENTS.md, "rejected writes").
+/// saves and applies it: IMPROVEMENTS.md 18).
 fn rejected_or(req: &ModbusRequest, out: &mut [u8], ok: bool, action: WriteAction) -> (usize, WriteAction) {
     if ok {
         cmd_ok(req, out, action)

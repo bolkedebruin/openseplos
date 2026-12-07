@@ -418,7 +418,7 @@ C line by line, and the FET/PE9/PC4/PC5/PD11 init matches. Open, by risk:
 - [x] **Cell measurement chain** (2026-11-24, `cell_filter.rs`, C
       0x0800C510): 20-sample average, per-cell gains, the two
       compensation sites, the current-direction step limiter, clamps,
-      rt+0x00/0x10/0x79. C quirks kept: IMPROVEMENTS.md #17.
+      rt+0x00/0x10/0x79. C's quirks there: IMPROVEMENTS.md 17 (fixed since).
 - [x] **OV protection timing** (emulator, cell stepped to 3750 mV): the
       1.5 s between alarm and protection in C was the 20-sample cell
       average; with `cell_filter` C and Rust give the same cell values

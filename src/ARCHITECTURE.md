@@ -163,7 +163,7 @@ src/
 ├── bms_task.rs          ← the 100 ms processing loop (C main loop batches)
 ├── shared.rs            ← Shared<T>: state shared between tasks
 ├── ARCHITECTURE.md      ← this file
-├── IMPROVEMENTS.md      ← deliberate differences from C, with reasons
+├── IMPROVEMENTS.md      ← C bugs, OpenSeplos's own, deliberate differences: index and status
 ├── config/              ← C memory map and config pages
 │   ├── types.rs, offsets.rs, status_bits.rs, switches.rs, TYPES_AUDIT.md
 │   └── flash.rs, store.rs, write.rs, apply.rs, defaults.rs, secondary.rs, runtime.rs
