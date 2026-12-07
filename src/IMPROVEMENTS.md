@@ -52,7 +52,7 @@ V1.43l binary unless marked V1.5D.
 | [8](#8-no-current-offset-calibration-in-the-count) | No current offset calibration in the count | SOC (C) | C | Replaced |
 | [9](#9-integer-truncation-adds-up-in-the-count) | Integer truncation adds up in the count | SOC (C) | C | Replaced |
 | [10](#10-undocumented-charge-rate-factor) | Undocumented charge rate factor | SOC (C) | C | Replaced |
-| [11](#11-crude-linear-aging-model) | Crude linear aging model (cycles, SOH) | SOC | C | Open |
+| [11](#11-crude-linear-aging-model) | Crude linear aging model (cycles, SOH) | SOC | C | Fixed |
 | [12](#12-faults-overwrite-the-soc) | Faults overwrite the SOC | SOC (C) | C | Replaced |
 | [13](#13-fixed-depth-dual-moving-average) | Fixed-depth dual moving average | SOC (C) | C | Replaced |
 | [14](#14-fragile-capacity-learning) | Fragile capacity learning | SOC (C) | C | Replaced |
@@ -97,7 +97,7 @@ OpenSeplos does not run C's SOC code. Its SOC is its own estimator
 (`soc/capacity.rs`) and a learned standby drain (`soc/learn.rs`). Entries
 1-10 and 12-14 describe C's coulomb counter, voltage recalibration, filters
 and capacity learning, as a record of what C does; an earlier port of that
-code was removed. Only the cycle count and the SOH are C's (entry 11).
+code was removed. Only the cycle count is C's (entry 11).
 
 ### 1. Li-ion OCV table has a wrong entry
 **Status:** Replaced · **Area:** SOC (C) · **Origin:** C
@@ -224,21 +224,60 @@ and discharge without one.
 C: coulomb counter update, current-to-charge-rate lookup
 
 ### 11. Crude linear aging model
-**Status:** Open · **Area:** SOC · **Origin:** C
+**Status:** Fixed · **Area:** SOC · **Origin:** C
 
 **What the C firmware does.** The cycle count is 1.25 × the total
 discharge ("Total discharge capacity") ÷ the rated capacity, and the SOH is
-100 % minus 0.1 % per 10 cycles. That is linear (no "knee" near 80 %), does
-not depend on temperature, has no calendar aging, and the 1.25 has no
-known basis.
+100 % minus 0.1 % per 10 cycles. The SOH is a count of the discharge only:
+it never looks at what the pack holds. It is linear (no "knee" near 80 %),
+does not depend on temperature, has no calendar aging, and it reaches 80 %
+after 1600 full cycles, below any LFP datasheet. The 1.25 most likely
+counts a cycle per 80 % of the rated capacity discharged.
 
-**What OpenSeplos does.** The same, for parity: BMS-Studio ("Cycle times",
-SOH), the display and the GX show these values.
+**What OpenSeplos does.** The SOH is the pack's measured capacity over its
+rated capacity:
+- The measured capacity is the median of the last 7 qualified capacity
+  estimates. An estimate is the charge between two SOC anchors at least
+  30 % apart (a full charge, a rest low on the voltage curve: entry 14).
+  It qualifies when the mean cell temperature stayed between 15 and 45 °C
+  over its whole span: in the cold an LFP cell measures low (higher
+  resistance, slower relaxation; datasheets give 93-95 % of the capacity
+  at 10 °C, 97-99 % at 15 °C). The median ignores up to three bad
+  estimates of seven.
+- The SOH moves toward that median by at most 2 % down or 1 % up per 30
+  days (by the RTC), and stays within 50-100 %.
+- Until three qualified estimates exist (a new pack, a pack that rarely
+  rests at low SOC, a cold one), the SOH comes from a cycle model: 100 %
+  less 20 % per 3000 equivalent full cycles (discharged Ah ÷ rated Ah),
+  the low end of LFP cycle ratings. At the third estimate the SOH switches
+  to the median and is rate limited from then on.
+- The SOH goes where C's went (BMS-Studio, CAN 0x355, the display, BLE,
+  the bank). The source, the measured capacity, the estimates and the
+  equivalent full cycles are at Modbus FC04 0xA050 (`tools/osettings.py
+  --learned`, Home Assistant). The learned state is kept in the EEPROM (two
+  copies); a pack with no record starts with the cycle model.
+- The cycle count stays C's ("Cycle times"), for parity with BMS-Studio
+  and the display.
+- Nothing else uses the SOH: the protection, the charge limits and the SOC
+  do not change. The SOC estimator still counts with the moving average of
+  all estimates (entry 14).
 
-**Still open.** The capacity the SOC estimator learns (`soc/capacity.rs`)
-would be a better SOH. It is logged, not reported.
+On the development pack (290 Ah, about two years old; recordings July to
+December 2026) the capacity learning took 4 estimates, all between 17.6 and
+29.6 °C: 222.6, 299.6, 298.1 and 306.0 Ah. Two of them span recording gaps
+of 7 days and 16 hours, which the firmware would not have. The two clean
+ones say 103 % of rated; with fewer than three, the cycle model reports
+98.8 % (181 full cycles). Since November the pack sits at 12-15 °C and
+rarely below 50 % SOC: no estimate was taken in that time.
 
-Code: `soc/aging.rs` · C: 0x0800D448 (V1.5D 0x0800D7BC)
+**Still open.**
+- A pack that never rests low and full on the same cycle, or stays below
+  15 °C, keeps the cycle model or the SOH it has.
+- Over a restart the temperature span counts from the start: the part
+  before it is not known.
+- The model has no calendar aging and no knee.
+
+Code: `soc/soh.rs`, `soc/system.rs`, `soc/aging.rs` (C's model) · C: 0x0800D448 (V1.5D 0x0800D7BC)
 
 ### 12. Faults overwrite the SOC
 **Status:** Replaced · **Area:** SOC (C) · **Origin:** C
@@ -273,7 +312,8 @@ can spoil the capacity.
 **What OpenSeplos does.** `soc/capacity.rs` learns from the charge between
 two SOC anchors at least 30 % apart (a full charge, or a rest on a steep
 part of the voltage curve), takes only estimates within 50-110 % of the
-rated capacity, and averages them.
+rated capacity, and averages them. The SOH takes the estimates
+themselves, with a temperature check and a median (entry 11).
 
 C: SOC capacity learning
 

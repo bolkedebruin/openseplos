@@ -4,6 +4,28 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
+## Unreleased
+
+**Firmware.**
+- The state of health is the measured capacity over the rated capacity
+  (`src/IMPROVEMENTS.md` 11): the median of the last 7 capacity estimates
+  taken between 15 and 45 °C, moving at most 2 % down or 1 % up a month.
+  Until three such estimates exist, a cycle model: 20 % lost in 3000
+  equivalent full cycles. It replaces C's 0.1 % per 10 cycles wherever the
+  SOH goes (Modbus 0x1006, CAN 0x355, the display, BLE, the bank). The
+  cycle count (0x1007) stays C's.
+- New read-only registers at Modbus FC04 0xA050: the SOH's source, the
+  measured capacity, the qualified estimates, equivalent full cycles
+  (`src/comms/modbus/REGISTERS.md`, "State of health"). A new two-copy
+  EEPROM record keeps them (history slots 18 and 19); a pack updated from
+  2.0.0 starts with the cycle model.
+
+**Tools.** `osettings.py --learned` shows the state of health; batlog
+reads 0xA050 and publishes "SOH source", "Capacity, measured", "SOH
+capacity estimates" and "Equivalent full cycles" to Home Assistant.
+`cargo soc-replay` reports every capacity estimate with its temperature
+and the SOH it gives (`--discharged-ah`, `--gap-s`).
+
 ## 2.0.0
 
 The first public release. Firmware 2.0.0, OpenSeplos bootloader 1.1.0.
