@@ -38,7 +38,12 @@
 //!   except for a pack that has heard nothing readable since its start and
 //!   then gets it without a pause ([`NOISE_PIECES`] within
 //!   [`NOISE_WINDOW_MS`]): one that restarted during an update at 115200,
-//!   which hears the bootloader's 19200 bytes only as errors.
+//!   which hears the bootloader's 19200 bytes only as errors. And on a bus
+//!   the bank's link shares ([`share::share_uart4`]), a pack that has not
+//!   sent yet and hears other packs answer the PC but no bank burst for
+//!   [`SILENT_BANK_MS`] takes the bank as holding: it started during a hold
+//!   whose signs it did not hear (an update that failed, a reset), and a
+//!   bank of its own would be a second master once the hold ends.
 //! - [`reply_pending`]: this pack owes a reply (from the request to the end
 //!   of its reply's last stop bit, [`replied`], which also closes the
 //!   transaction: a pack does not hear its own reply).
@@ -166,6 +171,13 @@ pub const UPDATE_HOLD_MS: u32 = 20_000;
 /// update sign for a pack that has heard nothing readable since its start.
 pub const NOISE_PIECES: u8 = 3;
 pub const NOISE_WINDOW_MS: u32 = 500;
+/// A pack that has not sent yet and has heard no bank burst for this long
+/// after its first readable piece, but other packs' replies to the PC (a
+/// running bank's packs, which answer only once they hold a bank address),
+/// takes the bank as holding: a running bank's packs send every period,
+/// and its master times out in 2.15 s at most (19200, 16 slots). Within
+/// the 5 s listen after a start when batlog polls each second.
+pub const SILENT_BANK_MS: u32 = 2_500;
 
 /// Unreadable traffic only, for longer than any update: more likely the
 /// wrong baud on this pack (or on the PC) than an update ([`check_unreadable`]).
@@ -194,9 +206,16 @@ pub struct Watch {
     target: AtomicU8,
     /// A Modbus frame or a bank burst was heard since the start.
     readable: AtomicBool,
-    /// The hold running was started by the fresh-pack noise rule, no real
-    /// sign since: the first readable piece ends it (bank-rs485).
+    /// The hold running was started by a fresh-pack rule (noise, a silent
+    /// bank), no real sign since: the first bank burst ends it (bank-rs485).
     noise_hold: AtomicBool,
+    /// The first readable piece since the start (`readable` set then).
+    readable_at: AtomicU32,
+    /// A bank burst was heard since the start.
+    bank_heard: AtomicBool,
+    /// The bank's link shares this bus ([`share::share_uart4`]): the silent
+    /// bank rule applies.
+    bank_shares: AtomicBool,
     /// This pack's bank link has sent a burst since the start: the
     /// fresh-pack rule is over (bank-rs485; its listen after the start,
     /// 5 s, is when it must catch an update running).
@@ -231,6 +250,9 @@ impl Watch {
             target: AtomicU8::new(0),
             readable: AtomicBool::new(false),
             noise_hold: AtomicBool::new(false),
+            readable_at: AtomicU32::new(0),
+            bank_heard: AtomicBool::new(false),
+            bank_shares: AtomicBool::new(false),
             talked: AtomicBool::new(false),
             noise_n: AtomicU16::new(0),
             noise_at: AtomicU32::new(0),
@@ -248,7 +270,9 @@ impl Watch {
         if chunk == Chunk::Foreign {
             self.unreadable(now);
         } else {
-            self.readable.store(true, Ordering::Release);
+            if !self.readable.swap(true, Ordering::AcqRel) {
+                self.readable_at.store(now, Ordering::Release);
+            }
             self.run.store(false, Ordering::Release);
             self.run_alarm.store(false, Ordering::Release);
             // A hold that only noise started ends at the first bank burst:
@@ -266,12 +290,21 @@ impl Watch {
             }
         }
         match chunk {
-            Chunk::Bank => return,
+            Chunk::Bank => {
+                self.bank_heard.store(true, Ordering::Release);
+                return;
+            }
             Chunk::Modbus { addr, fc: f, reply, update } => {
                 let key = (addr as u16) << 8 | f as u16;
                 if reply {
                     if self.open.load(Ordering::Acquire) && self.open_key.load(Ordering::Acquire) == key {
                         self.open.store(false, Ordering::Release);
+                    }
+                    if !update && self.silent_bank(now) {
+                        if !self.update_hold(now) {
+                            self.noise_hold.store(true, Ordering::Release);
+                        }
+                        self.update_sign(now);
                     }
                 } else {
                     self.open_key.store(key, Ordering::Release);
@@ -325,6 +358,27 @@ impl Watch {
         n += 1;
         self.noise_n.store(n, Ordering::Release);
         n >= NOISE_PIECES as u16
+    }
+
+    /// Another pack's reply to the PC at `now` shows a bank that holds: the
+    /// bank shares this bus, this pack has not sent yet, and no bank burst
+    /// came in the [`SILENT_BANK_MS`] since its first readable piece. Only
+    /// within [`UPDATE_HOLD_MS`] of that piece: a bank's hold ends 20 s
+    /// after its last sign, which came before this pack's start, so a bus
+    /// whose other packs never send a burst (bank mode off on them) holds
+    /// this pack 40 s at most. (This pack's own replies, [`Watch::replied`],
+    /// come only after its claim, its first burst.)
+    fn silent_bank(&self, now: u32) -> bool {
+        if !self.bank_shares.load(Ordering::Acquire) || self.talked.load(Ordering::Acquire) || self.bank_heard.load(Ordering::Acquire) {
+            return false;
+        }
+        let since = now.wrapping_sub(self.readable_at.load(Ordering::Acquire));
+        (SILENT_BANK_MS..UPDATE_HOLD_MS).contains(&since)
+    }
+
+    /// The bank's RS485 link shares this bus ([`share::share_uart4`]).
+    pub fn bank_shares(&self) {
+        self.bank_shares.store(true, Ordering::Release);
     }
 
     fn update_sign(&self, now: u32) {
@@ -520,6 +574,7 @@ pub mod share {
     #[cfg(not(feature = "bank-can"))]
     pub fn share_uart4(burst_len: fn(&[u8]) -> usize) {
         BURST_LEN_FN.lock(|f| f.set(Some(burst_len)));
+        super::WATCH.bank_shares();
     }
 
     /// The bank link's `burst_len` when it shares UART4.
@@ -858,6 +913,74 @@ mod tests {
             w.heard(Chunk::Bank, 2_000);
             assert!(w.update_in_progress(2_000), "{sign:?}");
         }
+    }
+
+    /// A pack that starts while the bank holds for an update whose signs it
+    /// did not hear (a 0x1519 that failed: no bootloader traffic follows)
+    /// hears batlog's polls answered and no bank burst: it holds too, until
+    /// the bank talks again (bank-sim `--rs485 115200 --pc`, seed 108: the
+    /// pack founded a bank of its own, a second master beside the paused
+    /// one).
+    #[test]
+    fn a_silent_bank_holds_a_fresh_pack() {
+        let fresh = || {
+            let w = Watch::new();
+            w.bank_shares();
+            w
+        };
+        let t = 1_000u32;
+        let w = fresh();
+        w.heard(req(11), t);
+        w.heard(rsp(11), t + 10);
+        w.heard(rsp(1), t + SILENT_BANK_MS - 1);
+        assert!(!w.update_in_progress(t + SILENT_BANK_MS - 1), "not yet");
+        w.heard(rsp(1), t + SILENT_BANK_MS);
+        assert!(w.update_in_progress(t + SILENT_BANK_MS));
+        // More replies keep it, as noise keeps a noise hold.
+        w.heard(rsp(3), t + 10_000);
+        assert!(w.update_in_progress(t + 10_000 + UPDATE_HOLD_MS - 1));
+        // The bank talking ends it.
+        w.heard(Chunk::Bank, t + 12_000);
+        assert!(!w.update_in_progress(t + 12_000));
+        w.heard(rsp(3), t + 13_000);
+        assert!(!w.update_in_progress(t + 13_000), "a bank was heard");
+        // Bounded: no sign later than UPDATE_HOLD_MS after the first
+        // readable piece (other packs in bank mode off never send a burst).
+        let w = fresh();
+        w.heard(req(1), t);
+        w.heard(rsp(1), t + 5_000);
+        w.heard(rsp(1), t + UPDATE_HOLD_MS - 1);
+        w.heard(rsp(1), t + UPDATE_HOLD_MS);
+        assert!(w.update_in_progress(t + 2 * UPDATE_HOLD_MS - 2));
+        assert!(!w.update_in_progress(t + 2 * UPDATE_HOLD_MS - 1));
+        // Not after a bank burst, not once this pack has sent, not with bank
+        // mode off (the bus not shared: a single pack's bootloader update
+        // channel checks the watch too).
+        for k in 0..3 {
+            let w = if k == 2 { Watch::new() } else { fresh() };
+            match k {
+                0 => w.heard(Chunk::Bank, t),
+                1 => w.transmitted(),
+                _ => {}
+            }
+            w.heard(req(1), t + 1);
+            w.heard(rsp(1), t + 5_000);
+            assert!(!w.update_in_progress(t + 5_000), "case {k}");
+        }
+        // A real sign during it makes it a real hold: a bank burst (a pack
+        // that missed the update) does not end it.
+        let w = fresh();
+        w.heard(rsp(1), t);
+        w.heard(rsp(1), t + 3_000);
+        w.heard(Chunk::Bootloader, t + 3_500);
+        w.heard(Chunk::Bank, t + 4_000);
+        assert!(w.update_in_progress(t + 4_000));
+        // ... nor do the replies weaken a real hold.
+        let w = fresh();
+        w.heard(Chunk::Modbus { addr: 0, fc: 0x10, reply: false, update: true }, t);
+        w.heard(rsp(1), t + 3_000);
+        w.heard(Chunk::Bank, t + 4_000);
+        assert!(w.update_in_progress(t + 4_000));
     }
 
     /// UpdateBMS's ASCII restart after the 0x1519 echo is an update sign.

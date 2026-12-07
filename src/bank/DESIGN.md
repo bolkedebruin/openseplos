@@ -1032,6 +1032,17 @@ its bank address (1-16), none answers 0; BLE keeps rt+0x70.
   noise is no update sign once a pack has sent: a whole bank's cold start
   collides only after every pack has sent (simulator, 16 packs within 1 ms:
   no full bank later than 16 s).
+- A pack that starts during a hold whose signs it does not hear (a 0x1519
+  that failed: no bootloader traffic follows; a reset) hears the PC's
+  polls answered by the bank's packs and no bank burst. The silent-bank
+  rule (`bus::SILENT_BANK_MS`): a pack that has not sent yet and hears
+  other packs reply to the PC, but no bank burst, 2.5 s after its first
+  readable piece holds as for an update, until the first bank burst; only
+  within 20 s of that piece, so it holds 40 s at most on a bus whose other
+  packs never send one. Before it, such a pack claimed, heard no master
+  and became one beside the paused master (simulator `--rs485 115200
+  --pc`, seed 108). Without PC traffic it hears nothing at all and still
+  founds a bank of its own (the next item).
 - The simulator checks it (`--pc`): updates with and without the hush,
   with another pack restarting meanwhile, in 2000 seeds per baud: no
   takeover from a master still there, no pack lost while paused, the
@@ -1082,8 +1093,10 @@ and updates; accepted for now):
   the resume covers.
 - After a 0x1519 that fails (the pack does not restart), the tables drop
   the pack it named, which is silent for the 20 s hold like the others: a
-  pack that starts in those seconds may claim its address, and the NAMEs
-  decide when the bank talks again (a re-claim).
+  pack that starts in those seconds without the PC polling (so without
+  the silent-bank rule) may claim its address and become master, and the
+  NAMEs and the election decide when the bank talks again (a re-claim, a
+  yield).
 - Not a merge bug, but worth knowing: a master still in its cold-start
   wait (it picks the newest block of the packs it hears) when an update
   pauses the link completes that choice after the pause, so a pack that

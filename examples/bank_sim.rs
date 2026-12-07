@@ -1549,6 +1549,8 @@ impl<'a> Sim<'a> {
                 n.mac = Some(Mac::new(r.p, n.local_us(t), n.seed_boot ^ n.name as u32));
                 n.coexist = Coexist::new(&r.p);
                 n.watch = Watch::new();
+                // `main`: `bus::share::share_uart4`.
+                n.watch.bank_shares();
                 n.pause = PauseClock::default();
                 n.left = None;
                 n.reply_end = None;
