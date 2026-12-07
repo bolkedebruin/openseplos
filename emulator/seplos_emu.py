@@ -2412,7 +2412,7 @@ class SeplosEmulator:
         self.insn_count = 0
         self.vtor = 0x08008000  # App vector table (after 32KB bootloader)
         # --seplos-bootloader: an image for 0x08000000 (the real Seplos
-        # bootloader, firmware/seplos_bootloader.bin, not in the repo; or the
+        # bootloader, firmware/seplos_bootloader.bin from your own board; or the
         # boot stand-in, emulator/bootstub) at 0x08000000 starts the app, as on
         # the board; marker = the "BOOT" word at 0x0803D000 (else it stays in
         # download mode). SEPLOS_RESTORE: flash/RAM kept over a system reset.

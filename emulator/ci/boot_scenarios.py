@@ -14,14 +14,14 @@ Scenarios (each a fresh emulator process, its own flash and EEPROM files):
   stage0    the installed state (emulator/bootstub/mkflash.py): stand-in ->
             window -> stage 0 -> slot A -> application
   download  an application download through the Rust bootloader:
-            bridge/fake_updater.py --enter-bootloader --verify over the
+            bridge/fwupdate.py --enter-bootloader --verify over the
             bridge's TCP port (0x1519, reset, stage 0, slot A's download
             mode, RFL/WFE/WFD/WFG, the new application answers 0x1700)
   slot      slot B written through the running firmware: tools/blupdate.py
             --tcp send (after slot A has confirmed its start), then the next
             power-on starts slot B
   seplos    local only: the application through firmware/seplos_bootloader.bin
-            (your own board's; not in the repository; or SEPLOS_BOOTLOADER=path).
+            (from your own board, or SEPLOS_BOOTLOADER=path).
             Skipped when absent.
 
 Needs: the engine and the venv (emulator/README.md), the release ELF
@@ -169,7 +169,7 @@ def sc_download(r):
             expect(time.time() < t_end and emu.poll() is None, "slot A never confirmed its start")
             time.sleep(1)
         with open(r.path("download.updater.log"), "w") as ulog:
-            up = subprocess.Popen([sys.executable, os.path.join(EMU, "bridge", "fake_updater.py"), r.ehex,
+            up = subprocess.Popen([sys.executable, os.path.join(EMU, "bridge", "fwupdate.py"), r.ehex,
                                    "--port", str(port), "--enter-bootloader", "--verify"],
                                   stdout=ulog, stderr=subprocess.STDOUT, env=r.env)
             rc = up.wait(r.a.timeout)
@@ -179,7 +179,7 @@ def sc_download(r):
         stop(emu)
     ulog = open(r.path("download.updater.log")).read()
     log = open(r.path("download.log")).read()
-    expect(rc == 0, f"fake_updater exit {rc}: {ulog[-400:]}")
+    expect(rc == 0, f"fwupdate exit {rc}: {ulog[-400:]}")
     expect("WFG -> B" in ulog and "0x1700 identity:" in ulog, "no WFG or no 0x1700 answer after it")
     path = [b for b, _ in boots(log)]
     expect(path.count("slot A") >= 2 and path[-1] == "app", f"boot path {path}")

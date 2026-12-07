@@ -42,7 +42,7 @@
 //! never reads the record), so a wrong setting cannot lock the PC out of a
 //! pack in trouble; the other ways back are BLE Modbus (any baud setting)
 //! and the Seplos bootloader, fixed at 19200 (its 1 s window at every
-//! start, `fake_updater.py --catch`).
+//! start, `fwupdate.py --catch`).
 //!
 //! The persist task (owner of the EEPROM bus) reads the record at start-up
 //! ([`loaded`]) and writes it after a change ([`SAVE_REQ`]). A change also

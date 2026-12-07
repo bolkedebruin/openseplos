@@ -7,7 +7,7 @@ Run them from `emulator/` (the emulator's relative paths, its venv; see
 `../README.md` for the engine and `LIBUNICORN_PATH`).
 
 ```
-PC tool (fake_updater.py, tools/blupdate.py --tcp, a virtual COM port)
+PC tool (fwupdate.py, tools/blupdate.py --tcp, a virtual COM port)
    └─ tcp 127.0.0.1:PORT ◄── emu_bridge.py ─ UART4 (or USART2) ─ firmware
 ```
 
@@ -16,7 +16,7 @@ PC tool (fake_updater.py, tools/blupdate.py --tcp, a virtual COM port)
 ```sh
 cd emulator
 export LIBUNICORN_PATH=$PWD/engine/build/lib
-# the PC side listens first, e.g. fake_updater.py (see below) on port 9600
+# the PC side listens first, e.g. fwupdate.py (see below) on port 9600
 uv run --no-sync bridge/emu_bridge.py ../target/thumbv7m-none-eabi/release/openseplos \
   --bridge 127.0.0.1:9600                 # UART4 (PC port) for every image
 #    Override the port with --uart uart4|usart2.
@@ -81,7 +81,7 @@ does: it erases the flash page 0x0803D000, the bootloader's marker, and
 resets). On WFG the image is written to `--boot-out` and the emulator
 restarts into it.
 
-- `python3 bridge/fake_updater.py file.ehex --readback --verify` replays
+- `python3 bridge/fwupdate.py file.ehex --readback --verify` replays
   UpdateBMS's sequence and the bridge runs with `--bridge 127.0.0.1:9600`.
   UpdateBMS itself works too, through a virtual COM port on the bridge's
   socket.
@@ -279,11 +279,11 @@ the Seplos bootloader all talk there, and not all at one baud.
   reset_input_buffer, 0.05 s reads up to 0.5 s, 20 ms gaps, the FT232R's
   16 ms latency timer), `studio` (tools/app_parity's read burst; `scan=1`
   scans addresses 0-9 first, `period=S` repeats it), `updater`
-  (`fake_updater.session`: 0x1519 at `app_baud`, the bootloader at 19200,
+  (`fwupdate.session`: 0x1519 at `app_baud`, the bootloader at 19200,
   WFE, WFD, WFG, then 0x1700 at `app_baud`; `addr=N` for a pack in bank
   mode, which answers only its bank address; `quiet=1` first broadcasts
   FC10 0x1518 = 0 to address 0, which keeps an OpenSeplos bank's frames off
-  the bus during the update; `fake_updater.py --addr N --quiet-bank` on a
+  the bus during the update; `fwupdate.py --addr N --quiet-bank` on a
   serial port). The report has each tool's
   requests by outcome (ok, exception, timeout, short, bad), success rate
   and latency percentiles, its first failures, or the update's phases.
@@ -296,7 +296,7 @@ the Seplos bootloader all talk there, and not all at one baud.
   bytes of margin (collisions the hardware would not have), and the hub
   logs `rs485_quantum` for each node that needs a shorter one. CAN-only
   runs keep 1 ms. `--uart4-baud [NAME=]BAUD` seeds the settings record's UART4
-  baud (bank-modbus builds: byte 6 bits 6-7). `fake_updater.py --app-baud
+  baud (bank-modbus builds: byte 6 bits 6-7). `fwupdate.py --app-baud
   N` does the same session on a serial port (emu_bridge's TCP link has one
   baud for the whole run, `--host-baud`).
 - **The pack chain** (`--chain`, `pack_chain.py`; boards with `seplos_emu
@@ -332,7 +332,7 @@ the Seplos bootloader all talk there, and not all at one baud.
   with the gap since its previous request, late answers, bank bursts
   colliding with PC frames, the line share of bank and PC traffic, an
   update's bank bursts and the updated pack back after WFG.
-- **The updater on a shared bus** (`fake_updater.py`, the hub's updater
+- **The updater on a shared bus** (`fwupdate.py`, the hub's updater
   node). The boot window stays in download mode on any valid RFL, whatever
   its address, so every RFL can catch a pack that restarts at that moment.
   RFL goes out only within 2 s of the 0x1519 echo (`--rfl-window`) and
@@ -407,7 +407,7 @@ bootloader frame on the bus.
   at packet 28): C's bootloader, in its window, answers B's next WFD with
   WFN (error 4, a command it was not prepared for); its answer collides
   with B's, and the tool gets a garbled reply. Without a retry the update
-  stops and B stays in its bootloader. `fake_updater` now retries a packet
+  stops and B stays in its bootloader. `fwupdate` now retries a packet
   after a garbled, missing or `N` answer, 1.5 s later (past the window), up
   to three times: the update completes (105 packets, 1 retried, WFG at
   135.3 s, 0x1700 at 160.3 s), C boots its application, B rejoins the bank.
@@ -514,7 +514,7 @@ python3 can_scenario.py --nodes 3 --fw app.elf --duration-ms 200000 --inverter 0
     --node-args "A=--flash-file A.flash --trace-boot --flash-timing typ --flash-log A.oplog" ...
 ```
 
-The image fake_updater sends is the app's .ehex next to the ELF (with the
+The image fwupdate sends is the app's .ehex next to the ELF (with the
 trailer: the bootloader checks it at WFG). The `--flash-log` shows each app
 appending its pack-log entry (`0x5A, addr, ~addr, CRC-8` at 0x08007044):
 A 1, B 2, C 3 at 9.4 s, long before the power cycle. Results (app bl-channel
@@ -524,7 +524,7 @@ A 1, B 2, C 3 at 9.4 s, long before the power cycle. Results (app bl-channel
 |---|---|
 | C power-cycled 0.5 s after the 0x1519 echo (old hazard (b)) | B: RFL answered 31.153 s, WFE, 93 WFD, WFG 139.733 s, its app at 139.835 s guest, 0x1700 answered at 164.7 s. C: Seplos > stage 0 > slot A > app at 1274.8 ms after its power-on. No bootloader frame from C, its app area and marker page untouched |
 | C power-cycled mid-transfer (60 s; old hazard (a)) | the same: no retry (93 WFD, no WFN), C back in its app 1274.8 ms after the power-on |
-| a standalone pack (address 0), plain fake_updater at 20 s | 0x1519 echo 20.027 s, RFL answered 21.053 s, 93 WFD, WFG 129.633 s, 0x1700 at 154.7 s |
+| a standalone pack (address 0), plain fwupdate at 20 s | 0x1519 echo 20.027 s, RFL answered 21.053 s, 93 WFD, WFG 129.633 s, 0x1700 at 154.7 s |
 
 After the updates B and the standalone pack end with BKP DR40 = 0xB008 (the
 hand-over: slot A, after a download) and DR42 = 0xBC01. A, and C after its

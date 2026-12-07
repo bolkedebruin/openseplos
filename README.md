@@ -23,11 +23,6 @@ testing without hardware ([`emulator/`](emulator/)).
 
 [Embassy]: https://embassy.dev
 
-> **Not affiliated with Seplos.** This is an independent project. "Seplos"
-> is a trademark of its owner and is used here only to say which hardware
-> this firmware runs on. No Seplos code or binaries are included in this
-> repository (see [`firmware/README.md`](firmware/README.md)).
-
 ## Status and caveats
 
 **Experimental.** Read this before you put it on a battery.
@@ -87,8 +82,8 @@ bootloader slots and stage 0, the installer pack) as build artifacts;
 `integration.yml` runs the boot and update paths in the emulator on `main`;
 `release.yml` makes the releases ("Releases" below).
 
-A few tests use Seplos files you have to provide yourself (the stock
-bootloader); without them they skip that part and say so. See
+A few tests can also use the stock bootloader from your own board;
+without it they skip that part and say so. See
 [`firmware/README.md`](firmware/README.md).
 
 ## Flashing
@@ -177,7 +172,7 @@ with another `CARGO_HOME`, or take them from CI.
 | `tools/` | PC tools: image builder, installer, settings, log reader, battery logger (`tools/batlog/`) |
 | `emulator/` | the board emulator |
 | `testdata/` | test fixtures |
-| `firmware/` | local-only Seplos files (not in the repository) |
+| `firmware/` | your own board's files for the emulator and a few tests ([`firmware/README.md`](firmware/README.md)) |
 | `attic/` | retired code, for reference |
 | `TODO.md` | open work and the development history |
 

@@ -3127,7 +3127,7 @@ impl<'a> Sim<'a> {
         pc.polls_at_disruption = pc.polls;
         if update {
             // Half the time the updater hushes the banks first (FC10
-            // 0x1518 = 0 to address 0, `fake_updater`), then the 0x1519.
+            // 0x1518 = 0 to address 0, `fwupdate`), then the 0x1519.
             if self.rng.chance(0.5) {
                 pc.queue.push_back((0, 0, true, false, 0));
             }

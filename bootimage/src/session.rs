@@ -224,7 +224,7 @@ impl Session {
                 Outcome::ReplyAndStart(frame::ok(out, cid2, &[]))
             }
             b"RFD" => {
-                // Read back (the emulator model's command; fake_updater --readback).
+                // Read back (the emulator model's command; fwupdate --readback).
                 let len = if req.data.len() >= 2 { u16::from_be_bytes([req.data[0], req.data[1]]) as usize } else { 0 };
                 let addr = req.address();
                 if len > frame::MAX_DATA || addr + len as u32 > FLASH_BASE + FLASH_SIZE {
@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn enter_boot_frame_and_echo() {
-        // fake_updater's ENTER_BOOT / ENTER_BOOT_ACK for address 0.
+        // fwupdate's ENTER_BOOT / ENTER_BOOT_ACK for address 0.
         let q = [0u8, 16, 21, 25, 0, 1, 2, 85, 170, 82, 39];
         let mut m = EnterBootMatcher::new();
         let mut got = None;

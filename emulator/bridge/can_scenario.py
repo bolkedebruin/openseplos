@@ -106,7 +106,7 @@ REPO = os.path.dirname(EMU_DIR)
 UNICORN = os.environ.get("LIBUNICORN_PATH", os.path.join(EMU_DIR, "engine", "build", "lib"))
 DEFAULT_FW = os.environ.get("SEPLOS_FW", os.path.join(REPO, "target", "thumbv7m-none-eabi", "release", "openseplos"))
 # The image at 0x08000000: the real Seplos bootloader when you have it
-# (firmware/seplos_bootloader.bin, from your own board; not in the repo),
+# (firmware/seplos_bootloader.bin, from your own board),
 # else the boot stand-in (emulator/bootstub/build.sh), else none (the
 # application starts directly).
 BOOTLOADER = next((p for p in (os.environ.get("SEPLOS_BOOTLOADER"),

@@ -62,7 +62,7 @@ const CONFLICT_AFTER: u8 = 3;
 pub const LOAD_PERCENT: u32 = 35;
 /// After it starts a pack listens this long before its first burst (no
 /// claim, no heartbeat): longer than the Seplos bootloader's pause between
-/// two data packets (about 1 s) and fake_updater's retry pause (a 3 s
+/// two data packets (about 1 s) and fwupdate's retry pause (a 3 s
 /// timeout and 1.5 s: rs485-hub saw a claim at 2.5 s land in it), so a pack
 /// that starts during another's update hears the update
 /// (`comms::modbus::bus`) before it could garble it. The node's address

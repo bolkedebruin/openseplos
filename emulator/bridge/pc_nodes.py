@@ -1,5 +1,5 @@
 """PC tools as nodes on the hub's RS485 bus, on bus time: batlog, a
-BMS-Studio-like read burst, an UpdateBMS session (fake_updater.py's own
+BMS-Studio-like read burst, an UpdateBMS session (fwupdate.py's own
 code). Each reports its success rate and latencies, so a bank protocol that
 disturbs the PC port shows up as failures.
 
@@ -27,7 +27,7 @@ The node interface (rs485_bus / can_hub):
 import os
 import threading
 
-import fake_updater
+import fwupdate
 
 
 def crc16(b):
@@ -91,7 +91,7 @@ class SimLink:
         try:
             if self._stop:
                 raise Stopped()
-            fake_updater.clock.src = self
+            fwupdate.clock.src = self
             self.result = self.fn(self) or "ok"
         except Stopped:
             self.result = self.result or "stopped"
@@ -410,13 +410,13 @@ def studio(addrs=(0,), timeout_s=0.5, gap_s=0.05, period_s=None, scan=False, sta
 
 def updater(image, app_baud=19200, boot_baud=19200, addr=0, verify=True, phases=None, quiet=False,
             rfl_window=2.0):
-    """An UpdateBMS session on the bus: fake_updater.session (0x1519 at the
+    """An UpdateBMS session on the bus: fwupdate.session (0x1519 at the
     application's baud, the bootloader at boot_baud, WFE/WFD/WFG, then the
     new application's 0x1700 at the application's baud)."""
     phases = phases if phases is not None else []
 
     def run(link):
-        ok = fake_updater.session(link, image, app_baud=app_baud, boot_baud=boot_baud, addr=addr,
+        ok = fwupdate.session(link, image, app_baud=app_baud, boot_baud=boot_baud, addr=addr,
                                   verify=verify, phases=phases, quiet=quiet, rfl_window=rfl_window)
         return "ok" if ok else "verify failed"
     run.phases = phases

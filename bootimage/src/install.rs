@@ -625,7 +625,7 @@ mod tests {
         std::fs::read(std::format!("{}/../{rel}", env!("CARGO_MANIFEST_DIR"))).ok()
     }
 
-    /// The stock Seplos bootloader: a local-only file, never committed
+    /// The stock Seplos bootloader: a file from your own board
     /// (`firmware/README.md`: read it from your own board). The firmware
     /// only knows its CRCs. Without it the tests that need it skip that
     /// part, and say so.

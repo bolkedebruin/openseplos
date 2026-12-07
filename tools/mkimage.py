@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The Rust firmware ELF as an update image for the Seplos bootloader
-(UpdateBMS / tools fake_updater.py), checked. stdlib + arm-none-eabi-objcopy.
+(UpdateBMS / tools fwupdate.py), checked. stdlib + arm-none-eabi-objcopy.
 
     python3 tools/mkimage.py target/thumbv7m-none-eabi/debug/openseplos out.ehex
 
 Always through a flat binary (objcopy -O binary): the bootloader writes each
-data packet at ADR x 16 (ADR = address >> 4), and fake_updater/UpdateBMS start
+data packet at ADR x 16 (ADR = address >> 4), and fwupdate/UpdateBMS start
 a new packet after every gap in a hex file. A direct `objcopy -O ihex` of the
 ELF has a gap wherever two sections do not touch (e.g. .rodata ending 4 bytes
 before the 8-aligned .data initialisers), and a packet starting there would

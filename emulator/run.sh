@@ -9,7 +9,7 @@
 #
 # The image at 0x08000000 (SEPLOS_BOOT):
 #   unset    firmware/seplos_bootloader.bin if you put the Seplos bootloader
-#            of your own board there (it is not in the repository), else
+#            of your own board there, else
 #            none: the application starts directly from its vector table
 #   stub     the boot stand-in (emulator/bootstub, built on demand)
 #   direct   none

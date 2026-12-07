@@ -7,7 +7,7 @@ to RAM at 0x20000110 on startup.
 
 Usage: python3 tools/decompress_data.py PATH/TO/48200_APP_V1.43l.hex
 
-The C image is Seplos's and is not in this repository: use your own copy.
+Pass the C image (e.g. firmware/48200_APP_V1.43l.hex).
 The outputs (firmware/data_section.bin, data_section.hex,
 dispatch_table.json) are derived from it and stay local (.gitignore).
 """
