@@ -58,7 +58,7 @@ jobs:
           key: unicorn-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('emulator/engine/patches/**', 'emulator/engine/build.sh') }}
       - name: Build the engine
         run: emulator/engine/build.sh
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Emulator venv
         working-directory: emulator
         run: LIBUNICORN_PATH="$PWD/engine/build/lib" uv sync --locked
