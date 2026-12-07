@@ -41,6 +41,15 @@
 //! and the syncs to 100 % (jumps beyond what the current explains). The EKF
 //! syncs on the latch as soc_task does; --no-latch-sync turns that off.
 //!
+//! State of health (`soc::soh`, summary "SOH"): every capacity estimate
+//! with its span's temperatures, whether it qualified, the SOH after it;
+//! at the end the SOH reported, its source, the measured capacity and the
+//! qualified estimates' spread. The cycle model counts from
+//! `--discharged-ah` (C's "Total discharge capacity" at the start of the
+//! recording, default 0) plus the discharge replayed. The RTC time is the
+//! recording's. A data gap (no current for over `--gap-s`, default 300 s:
+//! the current is held over it) in an estimate's span is shown.
+//!
 //! Output: CSV on stdout every `--every` seconds, summary on stderr.
 
 use std::io::{self, BufRead, Write};
@@ -179,6 +188,8 @@ fn main() {
     let cell_ov_mv = arg("--cell-ov-mv", 3650.0) as u16;
     let release_soc = arg("--release-soc", 96.0);
     let ov_recovery_mv = arg("--ov-recovery-mv", 3500.0) as u16;
+    let discharged_ah0 = arg("--discharged-ah", 0.0);
+    let gap_s = arg("--gap-s", 300.0);
     // As the firmware: the EKF syncs to 100 % when the latch sets.
     let latch_sync = !args.iter().any(|a| a == "--no-latch-sync");
 
@@ -214,6 +225,15 @@ fn main() {
         sys.ekf.measurement_noise.voltage = v;
     }
     let mut started = false;
+    // SOH: the discharge counted (Ah), the longest gap in the current
+    // since the last anchor (s), the estimates (t, Ah, t_min, t_max,
+    // qualified, gap s).
+    let mut discharged_ah = discharged_ah0;
+    let (mut last_i_t, mut span_gap) = (0.0f64, 0.0f64);
+    let mut soh_est: Vec<(f64, f64, f64, f64, bool, f64)> = Vec::new();
+    let mut soh_report = openseplos::soc::soh::Report::DEFAULT;
+    const UNIX_2000: f64 = 946_684_800.0;
+    let (cap_mah, rated_ah100) = ((cap_ah * 1000.0) as i32, (cap_ah * 100.0) as u16);
     let (mut cc_bms, mut cc_vebus) = (0.0f64, 0.0f64);
     let mut stats = (0u64, 0.0f64, 0.0f64); // samples, sum |ekf-c|, max |ekf-c|
     let mut cc_ref: Option<f64> = None;
@@ -271,7 +291,13 @@ fn main() {
         while k < ev.len() && ev[k].0 <= t {
             let (_, ref m, v) = ev[k];
             match m.as_str() {
-                "battery/512/Dc/0/Current" => inp.i_a = Some(v),
+                "battery/512/Dc/0/Current" => {
+                    inp.i_a = Some(v);
+                    if last_i_t > 0.0 {
+                        span_gap = span_gap.max(ev[k].0 - last_i_t);
+                    }
+                    last_i_t = ev[k].0;
+                }
                 "battery/512/Dc/0/Voltage" => inp.v = Some(v),
                 "battery/512/Dc/0/Temperature" => inp.t_c = Some(v),
                 "battery/512/Soc" => inp.soc_c = Some(v),
@@ -316,8 +342,26 @@ fn main() {
             if r.soc_permille == 1000 && prev_soc < 1000.0 && 1000.0 - expected > 2.0 {
                 fs.syncs.push((t, (1000.0 - expected) / 10.0, was_latched, inp.max_cell_v.unwrap_or(0.0) * 1000.0, i));
             }
+            // The SOH as the SOC task runs it (RTC time: the recording's).
+            if i < 0.0 {
+                discharged_ah += -i / 3600.0;
+            }
+            let total_10ah = (discharged_ah / 10.0).clamp(0.0, 65_535.0) as u16;
+            let qualified = sys.soh.qualified;
+            soh_report = sys.health(Some((t - UNIX_2000) as u32), total_10ah);
             if r.capacity_updated {
-                eprintln!("  t={:.0} capacity learned: {} mAh", t, r.capacity_mah);
+                let (tmin, tmax) = sys.capacity.last_span_temp;
+                let q = sys.soh.qualified != qualified;
+                let est = sys.capacity.last_estimate_mah as f64 / 1000.0;
+                eprintln!(
+                    "  t={:.0} capacity estimate {:.1} Ah (moving average {:.1}), span {:.1}..{:.1} °C, longest gap {:.0} s: {}; SOH {:.1} % ({:?})",
+                    t, est, r.capacity_mah as f64 / 1000.0, tmin as f64 / 10.0, tmax as f64 / 10.0, span_gap,
+                    if q { "qualified" } else { "not qualified" }, soh_report.soh as f64 / 10.0, soh_report.source
+                );
+                soh_est.push((t, est, tmin as f64 / 10.0, tmax as f64 / 10.0, q, span_gap));
+            }
+            if sys.capacity.anchor_state().map(|a| a.since_uah) == Some(0) {
+                span_gap = 0.0; // a new anchor: a new span
             }
             cc_bms += i / 3600.0 / cap_ah * 100.0;
             cc_vebus += inp.i_vebus.unwrap_or(i) / 3600.0 / cap_ah * 100.0;
@@ -520,6 +564,47 @@ fn main() {
     }
     eprintln!("capacity: tracker {} mAh, EKF {} mAh, {} estimates",
         sys.capacity.capacity_mah, sys.ekf.params.capacity_mah, sys.capacity.estimate_count);
+    {
+        let r = &soh_report;
+        let st = &r.state;
+        eprintln!(
+            "SOH: {:.1} % ({:?}); cycle model {:.1} % at {} equivalent full cycles ({:.0} Ah discharged, C's cycles {}); measured {}",
+            r.soh as f64 / 10.0, r.source, r.cycle_model as f64 / 10.0, r.cycles, discharged_ah,
+            openseplos::soc::aging::cycles_and_soh((discharged_ah / 10.0) as u16, rated_ah100).cycles,
+            if st.measured != 0 { format!("{:.1} %", st.measured as f64 / 10.0) } else { "not yet".into() }
+        );
+        eprintln!(
+            "  estimates: {} qualified, {} not (temperature); median of the last {}: {}",
+            st.qualified, st.rejected, st.n,
+            st.median().map_or("none".into(), |m| format!("{:.1} Ah ({:.1} %)", st.ah100(m) as f64 / 100.0, m as f64 / 10.0))
+        );
+        let q: Vec<f64> = soh_est.iter().filter(|e| e.4).map(|e| e.1).collect();
+        if !q.is_empty() {
+            let mean = q.iter().sum::<f64>() / q.len() as f64;
+            let sd = (q.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / q.len() as f64).sqrt();
+            let (lo, hi) = q.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+            eprintln!("  qualified: mean {:.1} Ah, sd {:.1} Ah, range {:.1}..{:.1} Ah (of {:.0} rated)", mean, sd, lo, hi, cap_mah as f64 / 1000.0);
+        }
+        // The firmware counts without gaps: the same estimates without
+        // those across a recording gap, through the SOH again.
+        let mut clean = openseplos::soc::soh::Soh::new(rated_ah100);
+        for (t, ah, lo, hi, _, gap) in soh_est.iter().filter(|e| e.5 <= gap_s) {
+            let now = Some((t - UNIX_2000) as u32);
+            clean.tick(now);
+            clean.estimate((ah * 1000.0) as i32, cap_mah, (lo * 10.0).round() as i16, (hi * 10.0).round() as i16, now);
+        }
+        clean.tick(Some((t - UNIX_2000) as u32));
+        let (soh, src) = clean.reported(r.cycle_model);
+        eprintln!(
+            "  without estimates across a recording gap over {:.0} s: {} qualified, median {}; SOH {:.1} % ({:?})",
+            gap_s, clean.qualified,
+            clean.median().map_or("none".into(), |m| format!("{:.1} Ah", clean.ah100(m) as f64 / 100.0)),
+            soh as f64 / 10.0, src
+        );
+        for (t, ah, lo, hi, q, gap) in &soh_est {
+            eprintln!("    t={:.0} {:.1} Ah, {:.1}..{:.1} °C, gap {:.0} s{}", t, ah, lo, hi, gap, if *q { "" } else { "  (not qualified)" });
+        }
+    }
     if stats.0 > 0 {
         eprintln!(
             "{:.1} h replayed: |EKF - C| mean {:.1} %, max {:.1} %; end EKF {:.1} %, C {:.0} %, cc_bms {:.1} %, cc_vebus {:.1} %",
