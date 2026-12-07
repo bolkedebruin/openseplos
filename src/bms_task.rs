@@ -266,8 +266,8 @@ impl BmsProcessor {
         }
         self.discharge.tick(&mut r);
         // Then the SOC alarm/protection (0x0800F184), the end of the
-        // protection pass.
-        self.alarms.soc(&mut r);
+        // protection pass; not before the SOC is an estimate (not in C).
+        self.alarms.soc(&mut r, crate::soc::system::ESTIMATED.load(Ordering::Acquire));
         // Balancing 0x08016008: rt+0x68 and the mask rt+0x5E for the AFE task.
         self.balance.tick(&mut r);
         // LED display 0x08016E4C (mode A, 0x080192D8); the blinker in the

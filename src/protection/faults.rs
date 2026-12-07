@@ -189,7 +189,9 @@ const AMBIENT_PROTECTIONS: u8 =
 /// 2. That side can flow (discharge: idle or discharging; charge: idle or
 ///    charging): forced off while one of its faults is active, else
 ///    released.
-/// 3. The other direction flows: released.
+/// 3. The other direction flows: released; but (not in C) the charge side
+///    stays forced off for a cell or pack over-voltage protection while
+///    discharging (IMPROVEMENTS.md 48).
 ///
 /// | Fault | Discharge side | Charge side |
 /// |---|---|---|
@@ -232,7 +234,12 @@ pub fn evaluate_fault_flags(inputs: &ProtectionInputs, mosfet: &mut MosfetState)
             || inputs.current_flags & current::CHARGE_PROTECTIONS != 0
             || inputs.failure_flags & !failure::DISCHARGE_MOSFET != 0
     } else {
-        false // C 0x080147D8
+        // C 0x080147D8 releases the charge side here. Not in C
+        // (IMPROVEMENTS.md 48): an over-voltage protection still forces it
+        // off; it stands in this state only while the voltage stays above
+        // the protection threshold (`alarms::current::CurrentState::soc`),
+        // which a real discharge ends within the cell filter's 2 s.
+        inputs.voltage_flags & (voltage::CELL_OVER_VOLTAGE | voltage::PACK_OVER_VOLTAGE) != 0
     };
 }
 
@@ -521,8 +528,26 @@ mod tests {
         i.temperature_flags = temperature::DISCHARGE_OVER_TEMPERATURE | temperature::DISCHARGE_UNDER_TEMPERATURE;
         assert!(!eval(&i).discharge_fault);
         let mut i = inputs(mosfet::STARTUP_COMPLETE | mosfet::CHARGE_FORCED_OFF, state::DISCHARGING);
-        i.voltage_flags = voltage::CELL_OVER_VOLTAGE | voltage::PACK_OVER_VOLTAGE;
+        i.temperature_flags = temperature::CHARGE_OVER_TEMPERATURE | temperature::CHARGE_UNDER_TEMPERATURE;
+        i.current_flags = current::CHARGE_PROTECTIONS;
         assert!(!eval(&i).charge_fault);
+    }
+
+    /// Not in C (IMPROVEMENTS.md 48): while discharging, a cell or pack
+    /// over-voltage protection still forces the charge side off (a current
+    /// reading offset toward discharge holds that state while a charge
+    /// current flows); the start-up window forces it off in any state.
+    #[test]
+    fn over_voltage_forces_charge_off_while_discharging() {
+        for ov in [voltage::CELL_OVER_VOLTAGE, voltage::PACK_OVER_VOLTAGE] {
+            let mut i = inputs(mosfet::STARTUP_COMPLETE, state::DISCHARGING);
+            i.voltage_flags = ov;
+            let m = eval(&i);
+            assert!(m.charge_fault && !m.discharge_fault);
+        }
+        let i = inputs(0, state::DISCHARGING);
+        let m = eval(&i);
+        assert!(m.charge_fault && m.discharge_fault);
     }
 
     #[test]

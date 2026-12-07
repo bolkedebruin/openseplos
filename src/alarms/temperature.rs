@@ -39,6 +39,14 @@ const HEAT_HOLDOFF: u16 = 0x464F;
 const HEAT_STANDBY_START_MV: u16 = 3200;
 const HEAT_STANDBY_KEEP_MV: u16 = 3100;
 
+/// No charging below 0 °C (0.1 K): the charge low temperature protection
+/// sets below this whatever the config ([`charge_temp_prot`]).
+pub const CHARGE_FLOOR_K10: u16 = crate::measure::ntc::ZERO_C_K10 as u16;
+/// ...and releases only above this (2 °C, where DVCC's CCL starts again on
+/// the default configs' charge low temperature alarm; above the NTCs' noise
+/// on the 40-sample mean).
+pub const CHARGE_FLOOR_RELEASE_K10: u16 = CHARGE_FLOOR_K10 + 20;
+
 /// Persistent state of the C temperature code. C keeps it in the block at
 /// RAM 0x200000DC, at +2, +3 and +6; +0 and +1 belong to the temperature
 /// averaging (0x0800F338), +4 to the current protections (0x0800E328).
@@ -297,11 +305,23 @@ fn charge_temp_alarm(r: &mut Regs) {
 /// C 0x0800DFBC: charge low temp protection 0x62 bit3 (cfg+0xD5 bit3, <
 /// cfg+0x6C sets, > cfg+0x6A releases), charge high temp protection 0x62
 /// bit1 (cfg+0xD5 bit1, > cfg+0x64 sets, < cfg+0x62 releases).
+///
+/// Deliberate difference (IMPROVEMENTS.md 50): the charge low temperature
+/// protection sets below [`CHARGE_FLOOR_K10`] (0 °C) whatever cfg+0x6C and
+/// the switch say, and then releases only above [`CHARGE_FLOOR_RELEASE_K10`]
+/// (2 °C) or cfg+0x6A, whichever is higher. Both Seplos configs set -10 °C:
+/// an inverter that ignores the CCL charged the cells below 0 °C, where
+/// LFP plates lithium.
 fn charge_temp_prot(r: &mut Regs) {
     let enabled = r.cfg.cell_temp_switches;
     // 0x0800DFCC
     let t = r.rt.min_temperature;
-    low(&mut r.rt.temperature_flags, temperature::CHARGE_UNDER_TEMPERATURE, enabled & switches::cell_temp::CHARGE_UNDER_TEMPERATURE != 0, t, r.cfg.charge_ut_protection, r.cfg.charge_ut_protection_release);
+    let (set, rel) = if enabled & switches::cell_temp::CHARGE_UNDER_TEMPERATURE != 0 {
+        (r.cfg.charge_ut_protection.max(CHARGE_FLOOR_K10), r.cfg.charge_ut_protection_release.max(CHARGE_FLOOR_RELEASE_K10))
+    } else {
+        (CHARGE_FLOOR_K10, CHARGE_FLOOR_RELEASE_K10)
+    };
+    low(&mut r.rt.temperature_flags, temperature::CHARGE_UNDER_TEMPERATURE, true, t, set, rel);
     // 0x0800DFFE
     let t = r.rt.max_temperature;
     high(&mut r.rt.temperature_flags, temperature::CHARGE_OVER_TEMPERATURE, enabled & switches::cell_temp::CHARGE_OVER_TEMPERATURE != 0, t, r.cfg.charge_ot_protection, r.cfg.charge_ot_protection_release);
@@ -470,7 +490,10 @@ mod tests {
         let mut r = rt(-11, 0x02); // < 2 alarm, < -10 prot
         prot(&mut s, &mut r, &c);
         assert_eq!(r.temperature_flags & (temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE), temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE);
-        set_temps(&mut r, 1, 1); // prot release > 0, alarm held (rel > 5)
+        set_temps(&mut r, 1, 1); // prot release > 0 in C; here > 2 °C (the floor's)
+        prot(&mut s, &mut r, &c);
+        assert_eq!(r.temperature_flags & (temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE), temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE);
+        set_temps(&mut r, 3, 3); // released, alarm held (rel > 5)
         prot(&mut s, &mut r, &c);
         assert_eq!(r.temperature_flags & (temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE), temperature::CHARGE_LOW);
         set_temps(&mut r, 5, 5); // == release: hold
@@ -479,6 +502,47 @@ mod tests {
         set_temps(&mut r, 6, 6);
         prot(&mut s, &mut r, &c);
         assert_eq!(r.temperature_flags & (temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE), 0x00);
+    }
+
+    /// Not in C (IMPROVEMENTS.md 50): no charging below 0 °C whatever the
+    /// config: the charge low temperature protection sets below 0 °C with a
+    /// -10 °C config (both Seplos configs) or the switch off, and releases
+    /// above 2 °C (or the config's release, if higher).
+    #[test]
+    fn charge_low_protection_floor_at_0_c() {
+        for switch in [true, false] {
+            let mut c = cfg(); // protection -10 °C, release 0 °C
+            if !switch {
+                c.cell_temp_switches &= !switches::cell_temp::CHARGE_UNDER_TEMPERATURE;
+            }
+            let mut s = TemperatureState::new();
+            let mut r = rt(0, 0x02);
+            prot(&mut s, &mut r, &c);
+            assert_eq!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0, "0.0 °C: not below");
+            r.min_temperature = CHARGE_FLOOR_K10 - 1;
+            prot(&mut s, &mut r, &c);
+            assert_ne!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0, "-0.1 °C");
+            r.min_temperature = CHARGE_FLOOR_RELEASE_K10;
+            prot(&mut s, &mut r, &c);
+            assert_ne!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0, "2.0 °C: held");
+            r.min_temperature = CHARGE_FLOOR_RELEASE_K10 + 1;
+            prot(&mut s, &mut r, &c);
+            assert_eq!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0, "2.1 °C: released");
+        }
+        // A config above the floor keeps its own thresholds.
+        let mut c = cfg();
+        c.charge_ut_protection = k(3);
+        c.charge_ut_protection_release = k(8);
+        let mut s = TemperatureState::new();
+        let mut r = rt(2, 0x02);
+        prot(&mut s, &mut r, &c);
+        assert_ne!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0);
+        set_temps(&mut r, 8, 8);
+        prot(&mut s, &mut r, &c);
+        assert_ne!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0);
+        set_temps(&mut r, 9, 9);
+        prot(&mut s, &mut r, &c);
+        assert_eq!(r.temperature_flags & temperature::CHARGE_UNDER_TEMPERATURE, 0);
     }
 
     #[test]
@@ -557,10 +621,12 @@ mod tests {
         c.cell_temp_switches = 0;
         set_temps(&mut r, -20, -20);
         prot(&mut s, &mut r, &c);
-        assert_eq!(r.temperature_flags, 0);
+        // Not in C: the 0 °C floor of the charge low temperature protection
+        // has no switch.
+        assert_eq!(r.temperature_flags, temperature::CHARGE_UNDER_TEMPERATURE);
         c.cell_temp_switches = switches::cell_temp::CHARGE_LOW | 0x80;
         prot(&mut s, &mut r, &c);
-        assert_eq!(r.temperature_flags, temperature::CHARGE_LOW | temperature::DISCHARGE_UNDER_TEMPERATURE);
+        assert_eq!(r.temperature_flags, temperature::CHARGE_LOW | temperature::CHARGE_UNDER_TEMPERATURE | temperature::DISCHARGE_UNDER_TEMPERATURE);
     }
 
     #[test]

@@ -411,7 +411,12 @@ async fn restore_from_rtc(i2c: &mut I2cBitBang<'static>) {
             // SOC = remaining/full, as C (0x0800A894); the stored SOC field is not used.
             // (Bytes 0-1 are the history count, not a SOC: the
             // fallback used to show it as SOC for a moment.)
-            rt.soc_permille = openseplos::soc::system::soc_from_record(full, remaining).unwrap_or(0);
+            let soc = openseplos::soc::system::soc_from_record(full, remaining);
+            rt.soc_permille = soc.unwrap_or(0);
+            // A SOC from the record counts as an estimate (the SOC alarm
+            // and protection use it); without one they wait for the SOC
+            // task's first step.
+            openseplos::soc::system::ESTIMATED.store(soc.is_some(), core::sync::atomic::Ordering::Release);
             rt.remaining_capacity_ah100 = remaining;
             rt.full_capacity_ah100 = full;
             rt.total_discharge_10ah = total_discharge;

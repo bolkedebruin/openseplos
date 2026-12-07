@@ -249,14 +249,22 @@ impl MosfetDrive {
         // 0x0800DC30
         let chg_on = (flags | mosfet::CHARGE_FET) & !mosfet::LIMITER_FET;
         let chg_off = flags & !mosfet::CHARGE_FET;
-        if pack_state & state::DISCHARGING != 0 {
-            r.rt.mosfet_flags = chg_on;
-            self.limiter_request = false;
-            self.limiter_ticks = 0;
-        } else if flags & mosfet::CHARGE_FORCED_OFF != 0 {
+        // C turns the charge FET on while discharging whatever is forced off
+        // (so the discharge current does not run through its body diode).
+        // Not in C (IMPROVEMENTS.md 48): a side forced off comes first. While
+        // discharging that is the start-up window (both sides off: nothing
+        // flows) or an over-voltage protection the discharge has not pulled
+        // below its threshold (`protection::faults`): a current reading
+        // offset toward discharge holds the state at discharging while a
+        // charge current flows.
+        if flags & mosfet::CHARGE_FORCED_OFF != 0 {
             r.rt.mosfet_flags = chg_off & !mosfet::LIMITER_FET;
             self.limiter_ticks = 0;
             self.limiter_request = false;
+        } else if pack_state & state::DISCHARGING != 0 {
+            r.rt.mosfet_flags = chg_on;
+            self.limiter_request = false;
+            self.limiter_ticks = 0;
         } else {
             let mode = r.cfg.function_switches;
             let limiter_off = r.rt.request_flags & request::LIMITER_OFF != 0;
@@ -727,7 +735,12 @@ mod tests {
         rt.mosfet_flags = mosfet::CHARGE_FORCED_OFF; // charge forced off
         assert_eq!(control(&mut d, &mut rt, &cfg), 0x11);
         rt.pack_state = 0x01; // ...but while discharging the charge FET stays on
-        assert_eq!(control(&mut d, &mut rt, &cfg), 0x13);
+        rt.mosfet_flags = 0;
+        assert_eq!(control(&mut d, &mut rt, &cfg), 0x03);
+        // Not in C: not when the charge side is forced off while
+        // discharging (start-up window, an over-voltage protection).
+        rt.mosfet_flags = mosfet::CHARGE_FORCED_OFF;
+        assert_eq!(control(&mut d, &mut rt, &cfg), 0x11);
         rt.pack_state = 0x10;
         rt.mosfet_flags = mosfet::DISCHARGE_FORCED_OFF; // discharge forced off
         assert_eq!(control(&mut d, &mut rt, &cfg), 0x22);

@@ -20,6 +20,8 @@
 //!   ([`SocSystem::restore_learned`]); the task publishes
 //!   [`SocSystem::snapshot`] every step for saves and Modbus 0xA040.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::soc::capacity::{AnchorState, CapacityTracker};
 use crate::config::types::BmsRuntimeState;
 use crate::soc::ekf::SocEkf;
@@ -385,9 +387,11 @@ impl SocSystem {
     }
 
     /// SOC and the capacities to the runtime struct. (rt+0x0C, the SOH, is
-    /// [`Self::health`]'s.)
+    /// [`Self::health`]'s.) From here on the SOC is an estimate
+    /// ([`ESTIMATED`]).
     pub fn write_outputs(rt: &mut BmsRuntimeState, result: &SocResult) {
         rt.soc_permille = result.soc_permille;
+        ESTIMATED.store(true, Ordering::Release);
         // Remaining/full capacity in Ah×100 (10 mAh), the unit C, the
         // EEPROM record and Modbus 0x1002/0x1003 use.
         let (full, remaining) = capacity_ah100(result.capacity_mah, result.soc_permille);
@@ -395,6 +399,15 @@ impl SocSystem {
         rt.remaining_capacity_ah100 = remaining;
     }
 }
+
+/// The SOC in rt+0x0A is an estimate: `main` set it from the capacity
+/// record at start, or the SOC task wrote its first step. Until then it
+/// reads 0 (no record: the task starts from the rest voltage 1 s after the
+/// start), and the SOC alarm and protection wait for it
+/// (`alarms::current::CurrentState::soc`, IMPROVEMENTS.md 52). Not in C, which starts its SOC
+/// from the record too but evaluates the SOC protection on whatever
+/// rt+0x0A holds.
+pub static ESTIMATED: AtomicBool = AtomicBool::new(false);
 
 /// The EKF's polarization for `charge::ccl` (the CAN task reads it): V_rc
 /// (high half) and what is still to come at the current now, R1·I - V_rc

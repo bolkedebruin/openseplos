@@ -83,9 +83,10 @@ impl Alarms {
     /// The last step of the protection pass: the SOC alarm and protection
     /// (C 0x0800D83C -> 0x0800F184). The caller runs the cells-full checks
     /// and the discharge counter first, which C does inside 0x0800D83C
-    /// before it (0x0800EEF8).
-    pub fn soc(&mut self, r: &mut Regs) {
-        self.current.soc(r);
+    /// before it (0x0800EEF8). `soc_known`: the SOC is an estimate
+    /// (`soc::system::ESTIMATED`).
+    pub fn soc(&mut self, r: &mut Regs, soc_known: bool) {
+        self.current.soc(r, soc_known);
     }
 }
 

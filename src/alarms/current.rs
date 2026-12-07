@@ -42,7 +42,8 @@
 //! 100 % would release an OV protection at once whenever the SOC estimate
 //! is below cfg+0xA6, and the voltage alarm would set it again the next
 //! tick. The cell OV protection still releases below cfg+0x18 and on a
-//! discharge current (IMPROVEMENTS.md 21).
+//! discharge current (IMPROVEMENTS.md 21), the latter only below its
+//! threshold (IMPROVEMENTS.md 48).
 
 use super::*;
 use crate::config::switches;
@@ -106,7 +107,37 @@ pub struct CurrentState {
     sc_hold: u8,
     /// Not in C: the short-circuit bit at the end of the last protection pass.
     sc_seen: bool,
+    /// Not in C ([`CurrentState::failures`], bit5): each cell's raw reading
+    /// at its last change, the median of the cells and the charge count
+    /// then, the cells found frozen, the delay; the charge count (mA s,
+    /// wrapping) and the passes since any cell's reading changed.
+    stuck_mv: [u16; 16],
+    stuck_median: [u16; 16],
+    stuck_q: [i32; 16],
+    stuck: u16,
+    stuck_delay: u8,
+    charge_mas: i32,
+    quiet_passes: u8,
 }
+
+/// A raw cell reading that has not changed by a single mV while the median
+/// of the cells moved this far (mV) is frozen (IMPROVEMENTS.md 49). Cells
+/// in series carry the same current: a load change, a charge end, a
+/// discharge moves every one of them. In the development pack's recordings
+/// (2026-11-23..12-06, 1 s samples of the filtered cells, which move less
+/// often than the raw ones) the median moved at most 8 mV while a cell
+/// held its reading for 5 s or more.
+pub const STUCK_MOVE_MV: u16 = 20;
+/// ...or while this share (percent) of the rated capacity flowed one way:
+/// at a constant charge current the other cells, on the plateau, move only
+/// a few mV, and a frozen reading of a cell in the knee went on to 4-5 V
+/// in pack_sim. In the same recordings at most 0.7 Ah (0.24 % of 290 Ah)
+/// flowed while a cell held its reading.
+pub const STUCK_CHARGE_PERCENT: i32 = 3;
+/// The charge counts only above this current (10 mA, the filtered
+/// current): far above a calibrated zero offset, which would add up at
+/// rest, where the readings do not move.
+pub const STUCK_MIN_CURRENT_10MA: i16 = 200;
 
 /// Failure delays: C counts to 50 and acts on the next tick (5.1 s).
 const FAIL_DELAY: u8 = 50;
@@ -172,6 +203,13 @@ impl CurrentState {
             diff_latch: false,
             sc_hold: 0,
             sc_seen: false,
+            stuck_mv: [0; 16],
+            stuck_median: [0; 16],
+            stuck_q: [0; 16],
+            stuck: 0,
+            stuck_delay: 0,
+            charge_mas: 0,
+            quiet_passes: 0,
         }
     }
 
@@ -468,33 +506,53 @@ impl CurrentState {
     /// C reads the SOC from the coulomb state (0x200000BA) except in the last
     /// block (runtime+0x0A); 0x0800EEF8 copies one into the other
     /// (0x0800F14A) just before, so both are runtime+0x0A here.
-    pub fn soc(&mut self, r: &mut Regs) {
+    ///
+    /// Deliberate difference (IMPROVEMENTS.md 52): the SOC alarm and
+    /// protection count as switched off until `soc_known` (`soc::system::ESTIMATED`: the SOC
+    /// came from the capacity record at start, or the SOC task wrote its
+    /// first estimate). Without a record rt+0x0A reads 0 for the first
+    /// second, and "Under SOC protect" tripped in the start-up window.
+    ///
+    /// Deliberate difference (IMPROVEMENTS.md 48): a discharge current
+    /// releases the cell (pack) OV protection only once the highest cell
+    /// (the pack voltage) is below its protection threshold. In C it
+    /// releases them every pass, and a current reading offset toward
+    /// discharge kept them released while a charge current went on.
+    pub fn soc(&mut self, r: &mut Regs, soc_known: bool) {
         let da = r.cfg.function_switches;
         let charging = r.rt.current_flow & current_flow::CHARGING != 0;
         let soc = r.rt.soc_permille as u16;
 
         // 0x0800F19A..0x0800F1D4: SOC alarm, 0x66 bit2 (cfg+0xDA bit0).
         // Charging releases it first.
-        let on = da & switches::function::SOC_LOW_ALARM != 0;
+        let on = da & switches::function::SOC_LOW_ALARM != 0 && soc_known;
         let (set, rel) = (!charging && soc < r.cfg.soc_low_alarm, charging || soc > r.cfg.soc_low_alarm_release);
         super::hysteresis(&mut r.rt.soc_balance_flags, soc_balance::SOC_LOW, on, set, rel);
 
         // 0x0800F1D4..0x0800F226: SOC protection, 0x66 bit3 (cfg+0xDA bit5).
-        let on = da & switches::function::SOC_LOW_PROTECTION != 0;
+        let on = da & switches::function::SOC_LOW_PROTECTION != 0 && soc_known;
         let (set, rel) =
             (!charging && soc < r.cfg.soc_low_protection, charging || soc > r.cfg.soc_low_protection_release);
         super::hysteresis(&mut r.rt.soc_balance_flags, soc_balance::SOC_LOW_PROTECTION, on, set, rel);
 
         // 0x0800F226..0x0800F266: a charge current (runtime+0x6F bit1)
         // releases the UV protections (0x61 bits 3/7) and 0x66 bit1; else a
-        // discharge current (bit0) releases the OV ones (0x61 bits 1/5) and
-        // 0x66 bit0.
+        // discharge current (bit0) releases the OV ones (0x61 bits 1/5;
+        // here only below their thresholds) and 0x66 bit0.
         let dir = r.rt.direction_flags;
         if dir & direction::CHARGE != 0 {
             r.rt.voltage_flags.set_bits(voltage::CELL_UNDER_VOLTAGE | voltage::PACK_UNDER_VOLTAGE, false);
             r.rt.soc_balance_flags.set_bits(soc_balance::SOC_FORCED_EMPTY, false);
         } else if dir & direction::DISCHARGE != 0 {
-            r.rt.voltage_flags.set_bits(voltage::CELL_OVER_VOLTAGE | voltage::PACK_OVER_VOLTAGE, false);
+            // Not in C: only once below the protection threshold (above).
+            let mut ov = 0;
+            if r.rt.max_cell_voltage < r.cfg.cell_ov_protection_mv {
+                ov |= voltage::CELL_OVER_VOLTAGE;
+            }
+            if r.rt.pack_voltage < r.cfg.pack_ov_protection_10mv {
+                ov |= voltage::PACK_OVER_VOLTAGE;
+            }
+            r.rt.voltage_flags.set_bits(ov, false);
             r.rt.soc_balance_flags.set_bits(soc_balance::SOC_FORCED_FULL, false);
         }
 
@@ -523,6 +581,12 @@ impl CurrentState {
     /// runtime+0x69 bits 0-4, switched by cfg+0xDD. Each sets after 51
     /// ticks of its condition. C has no code for bit5 (break line) or bit6
     /// (key failure). Bit7 (aerosol) is the tail, `crate::protection::aerosol`.
+    ///
+    /// Not in C (IMPROVEMENTS.md 49): bit5, "break line", for a cell
+    /// reading that is frozen ([`STUCK_MOVE_MV`]), with its switch
+    /// (cfg+0xDD bit5, on in the factory and development configs) and the
+    /// same delay. Like every failure it opens both MOSFETs and sets CCL and
+    /// DCL to 0. It holds until that cell's reading changes.
     pub fn failures(&mut self, r: &mut Regs) {
         use crate::config::switches::failure as switch;
         let switches = r.cfg.failure_switches;
@@ -570,6 +634,51 @@ impl CurrentState {
         // runtime+0xDC bit4 (`measure::afe_task`).
         let afe = r.rt.task_flags & task::AFE_FAULT != 0;
         failure_check(r, &mut self.afe_delay, on(switch::AFE), afe, true, failure::AFE);
+
+        // Break line, bit5 (not in C): a frozen cell reading.
+        self.stuck_cells(r);
+        let stuck = self.stuck != 0;
+        failure_check(r, &mut self.stuck_delay, on(switch::WIRE_BREAK), stuck, true, failure::WIRE_BREAK);
+    }
+
+    /// The frozen-reading check ([`STUCK_MOVE_MV`], [`STUCK_CHARGE_PERCENT`])
+    /// on the configured cells' raw readings (rt+0x9E). The charge counts
+    /// only while some cell's reading changed in the last second: not while
+    /// the AFE is not read (its own watch handles that).
+    fn stuck_cells(&mut self, r: &Regs) {
+        let raw = r.rt.raw_cell_voltages;
+        let n = (r.cfg.cells_in_series as usize).min(raw.len());
+        let changed = (0..n).any(|k| raw[k] != self.stuck_mv[k]);
+        self.quiet_passes = if changed { 0 } else { self.quiet_passes.saturating_add(1) };
+        let i = r.rt.filtered_current_10ma;
+        if self.quiet_passes <= 10 && i.unsigned_abs() >= STUCK_MIN_CURRENT_10MA as u16 {
+            // 10 mA for 100 ms = 1 mA s.
+            self.charge_mas = self.charge_mas.wrapping_add(i as i32);
+        }
+        // Rated capacity (Ah x 100: 36 000 mA s each) x the percentage.
+        let limit = r.cfg.rated_capacity_ah100 as i32 * 360 * STUCK_CHARGE_PERCENT;
+        // The median (upper of the two middle values), insertion sort.
+        let mut v = raw;
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && v[j - 1] > v[j] {
+                v.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let median = v[n / 2];
+        for k in 0..raw.len() {
+            if k >= n || raw[k] != self.stuck_mv[k] {
+                self.stuck_mv[k] = raw[k];
+                self.stuck_median[k] = median;
+                self.stuck_q[k] = self.charge_mas;
+                self.stuck &= !(1 << k);
+            } else if median.abs_diff(self.stuck_median[k]) >= STUCK_MOVE_MV
+                || (limit > 0 && self.charge_mas.wrapping_sub(self.stuck_q[k]).unsigned_abs() >= limit as u32)
+            {
+                self.stuck |= 1 << k;
+            }
+        }
     }
 }
 
@@ -614,7 +723,7 @@ mod tests {
     fn prot(s: &mut CurrentState, rt: &mut BmsRuntimeState, cfg: &BmsConfig, n: u32) {
         for _ in 0..n {
             s.protections(&mut Regs { rt: &mut *rt, cfg });
-            s.soc(&mut Regs { rt: &mut *rt, cfg });
+            s.soc(&mut Regs { rt: &mut *rt, cfg }, true);
         }
     }
     fn fail(s: &mut CurrentState, rt: &mut BmsRuntimeState, cfg: &BmsConfig, n: u32) {
@@ -1063,9 +1172,60 @@ mod tests {
         assert_eq!(rt.soc_balance_flags & (soc_balance::SOC_FORCED_FULL | soc_balance::SOC_FORCED_EMPTY), soc_balance::SOC_FORCED_FULL);
         rt.voltage_flags = 0xFF;
         rt.direction_flags = direction::DISCHARGE;
+        // Not in C (IMPROVEMENTS.md 48): the OV protections go only once
+        // below their thresholds; the zeroed config's are 0, so first not.
+        prot(&mut s, &mut rt, &cfg, 1);
+        assert_eq!(rt.voltage_flags, 0xFF);
+        assert_eq!(rt.soc_balance_flags & soc_balance::SOC_FORCED_FULL, 0);
+        let mut cfg = cfg;
+        cfg.cell_ov_protection_mv = 3650;
+        cfg.pack_ov_protection_10mv = 5760;
         prot(&mut s, &mut rt, &cfg, 1);
         assert_eq!(rt.voltage_flags, 0xDD);
-        assert_eq!(rt.soc_balance_flags & soc_balance::SOC_FORCED_FULL, 0);
+    }
+
+    /// A discharge current releases the cell OV protection only with the
+    /// highest cell below the threshold, the pack OV one only with the pack
+    /// below its own; a charge going on under a current reading offset
+    /// toward discharge keeps both.
+    #[test]
+    fn discharge_releases_over_voltage_only_below_the_threshold() {
+        let (mut rt, mut cfg) = structs();
+        cfg.cell_ov_protection_mv = 3600;
+        cfg.pack_ov_protection_10mv = 5760;
+        let mut s = CurrentState::new();
+        rt.direction_flags = direction::DISCHARGE;
+        let both = voltage::CELL_OVER_VOLTAGE | voltage::PACK_OVER_VOLTAGE;
+        for (max_mv, pack_10mv, left) in [
+            (3600, 5760, both),
+            (3599, 5760, voltage::PACK_OVER_VOLTAGE),
+            (3600, 5759, voltage::CELL_OVER_VOLTAGE),
+            (3599, 5759, 0),
+        ] {
+            rt.voltage_flags = both;
+            rt.max_cell_voltage = max_mv;
+            rt.pack_voltage = pack_10mv;
+            prot(&mut s, &mut rt, &cfg, 1);
+            assert_eq!(rt.voltage_flags, left, "{max_mv} mV, {pack_10mv} x 10 mV");
+        }
+    }
+
+    /// The SOC alarm and protection wait for the first SOC estimate
+    /// (`soc::system::ESTIMATED`): the SOC reads 0 until then.
+    #[test]
+    fn soc_alarms_wait_for_an_estimate() {
+        let (mut rt, mut cfg) = structs();
+        cfg.function_switches = switches::function::SOC_LOW_ALARM | switches::function::SOC_LOW_PROTECTION;
+        cfg.soc_low_alarm = 100;
+        cfg.soc_low_alarm_release = 150;
+        cfg.soc_low_protection = 20;
+        cfg.soc_low_protection_release = 50;
+        let mut s = CurrentState::new();
+        rt.soc_permille = 0;
+        s.soc(&mut Regs { rt: &mut rt, cfg: &cfg }, false);
+        assert_eq!(rt.soc_balance_flags & (soc_balance::SOC_LOW | soc_balance::SOC_LOW_PROTECTION), 0);
+        s.soc(&mut Regs { rt: &mut rt, cfg: &cfg }, true);
+        assert_eq!(rt.soc_balance_flags & (soc_balance::SOC_LOW | soc_balance::SOC_LOW_PROTECTION), soc_balance::SOC_LOW | soc_balance::SOC_LOW_PROTECTION);
     }
 
     #[test]
@@ -1203,6 +1363,103 @@ mod tests {
         assert_eq!(rt.failure_flags, 0);
     }
 
+    /// Not in C (IMPROVEMENTS.md 49): a raw cell reading that stays to
+    /// the mV while the median of the cells moves 20 mV sets the break-line
+    /// failure after the failure delay; the reading moving again clears it.
+    /// Cells that move together, cells at rest, and cells beyond the
+    /// configured count never set it.
+    #[test]
+    fn frozen_cell_reading_is_a_break_line_failure() {
+        let (mut rt, mut cfg) = structs();
+        cfg.failure_switches = switches::failure::WIRE_BREAK;
+        cfg.cells_in_series = 15; // cell 16 reads 0 throughout
+        let mut s = CurrentState::new();
+        let set = |rt: &mut BmsRuntimeState, mv: u16, stuck: Option<(usize, u16)>| {
+            let mut c = [0u16; 16];
+            for (k, x) in c.iter_mut().enumerate().take(15) {
+                *x = mv + k as u16; // a spread, all moving together
+            }
+            if let Some((k, v)) = stuck {
+                c[k] = v;
+            }
+            rt.raw_cell_voltages = c;
+        };
+        // At rest for a long time, then all cells moving 100 mV: nothing.
+        for p in 0..600u16 {
+            set(&mut rt, 3300 + if p > 300 { (p - 300) / 3 } else { 0 }, None);
+            fail(&mut s, &mut rt, &cfg, 1);
+            assert_eq!(rt.failure_flags, 0);
+        }
+        // Cell 5 frozen at 3432 while the others move: up to 19 mV nothing,
+        // from 20 mV the failure after its delay (51 passes).
+        let mut p = 0;
+        let mut mv = 3400;
+        while mv < 3419 {
+            set(&mut rt, mv, Some((4, 3432)));
+            fail(&mut s, &mut rt, &cfg, 1);
+            mv += 1;
+            p += 1;
+        }
+        fail(&mut s, &mut rt, &cfg, 100);
+        assert_eq!(rt.failure_flags, 0, "{p} passes, 18 mV");
+        set(&mut rt, 3420, Some((4, 3432)));
+        fail(&mut s, &mut rt, &cfg, 50);
+        assert_eq!(rt.failure_flags, 0, "the delay");
+        fail(&mut s, &mut rt, &cfg, 1);
+        assert_eq!(rt.failure_flags, failure::WIRE_BREAK);
+        // Held while the median comes back...
+        set(&mut rt, 3400, Some((4, 3432)));
+        fail(&mut s, &mut rt, &cfg, 10);
+        assert_eq!(rt.failure_flags, failure::WIRE_BREAK);
+        // ...cleared when the reading moves.
+        set(&mut rt, 3400, Some((4, 3433)));
+        fail(&mut s, &mut rt, &cfg, 1);
+        assert_eq!(rt.failure_flags, 0);
+        // The switch off: never.
+        cfg.failure_switches = 0;
+        set(&mut rt, 3500, Some((4, 3433)));
+        fail(&mut s, &mut rt, &cfg, 100);
+        assert_eq!(rt.failure_flags, 0);
+    }
+
+    /// The other rule: a reading held while 3 % of the rated capacity
+    /// flowed one way (here 3 Ah of 100 Ah at 50 A: 2160 passes), the other
+    /// cells moving a mV now and then (the plateau). Not at rest, not below
+    /// 2 A, not while no cell's reading changes (the AFE not read).
+    #[test]
+    fn frozen_cell_reading_during_a_steady_charge() {
+        let (mut rt, mut cfg) = structs();
+        cfg.failure_switches = switches::failure::WIRE_BREAK;
+        cfg.cells_in_series = 16;
+        cfg.rated_capacity_ah100 = 10_000;
+        let mut s = CurrentState::new();
+        let mut run = |rt: &mut BmsRuntimeState, s: &mut CurrentState, passes: u32, current_10ma: i16, wiggle: bool| {
+            for p in 0..passes {
+                let mut c = [3350u16; 16];
+                for (k, x) in c.iter_mut().enumerate() {
+                    *x += k as u16 + if wiggle { ((p + k as u32) / 7 % 2) as u16 } else { 0 };
+                }
+                c[4] = 3432;
+                rt.raw_cell_voltages = c;
+                rt.filtered_current_10ma = current_10ma;
+                s.failures(&mut Regs { rt: &mut *rt, cfg: &cfg });
+            }
+        };
+        // Below 2 A, or with no reading changing, the charge does not count.
+        run(&mut rt, &mut s, 20_000, 199, true);
+        run(&mut rt, &mut s, 20_000, 5000, false);
+        assert_eq!(rt.failure_flags, 0);
+        // 50 A: found 3 Ah after the reading's first pass (2160 passes
+        // later), set after the failure delay (51 passes).
+        let mut s = CurrentState::new();
+        run(&mut rt, &mut s, 2160, 5000, true);
+        assert_eq!(rt.failure_flags, 0);
+        run(&mut rt, &mut s, 50, 5000, true);
+        assert_eq!(rt.failure_flags, 0);
+        run(&mut rt, &mut s, 1, 5000, true);
+        assert_eq!(rt.failure_flags, failure::WIRE_BREAK);
+    }
+
     #[test]
     fn zero_config_touches_nothing_but_own_bits() {
         let (mut rt, cfg) = structs();
@@ -1217,7 +1474,8 @@ mod tests {
         assert_eq!(rt.voltage_flags, 0x55);
         assert_eq!(rt.temperature_flags, 0xFF);
         assert_eq!(rt.ambient_flags, 0xFF);
-        assert_eq!(rt.failure_flags, failure::WIRE_BREAK | failure::KEY | failure::AEROSOL);
+        // Bit5 is OpenSeplos's frozen-reading check, switched off here.
+        assert_eq!(rt.failure_flags, failure::KEY | failure::AEROSOL);
         assert_eq!({ rt.current_flags }, 0);
     }
 }

@@ -552,6 +552,9 @@ fn reset_globals() {
     openseplos::soc::discharge_counter::CLEAR_REQ.store(0, Ordering::Release);
     openseplos::comms::modbus::system::REST_CELL_MV.store(0, Ordering::Release);
     openseplos::outputs::mosfet_drive::SHARED.on_glitch();
+    // The SOC here is a random input from the first pass on: an estimate
+    // (`soc::system::ESTIMATED`), so the SOC alarm and protection run.
+    openseplos::soc::system::ESTIMATED.store(true, Ordering::Release);
 }
 
 fn main() {
