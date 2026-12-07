@@ -64,7 +64,6 @@ V1.43l's unless marked V1.5D.
 | [13](#13-fixed-depth-dual-moving-average) | Fixed-depth dual moving average | SOC (Seplos) | Seplos | Replaced |
 | [14](#14-fragile-capacity-learning) | Fragile capacity learning | SOC (Seplos) | Seplos | Replaced |
 | [15](#15-no-working-watchdog) | No working watchdog | Robustness | Seplos | Fixed |
-| [16](#16-hardware-watchdog-was-the-aerosol-input) | "Hardware watchdog" was the aerosol input | Protection | OpenSeplos | Fixed |
 | [17](#17-cell-voltage-step-limiter-shared-counter-and-overflow) | Cell voltage step limiter: shared counter and overflow | Cell measurement | Seplos | Fixed |
 | [18](#18-rejected-config-writes-are-still-saved-and-applied) | Rejected config writes are still saved and applied | Config writes | Seplos | Fixed |
 | [19](#19-a-new-charge-voltage-reaches-can-only-after-a-restart) | A new charge voltage reaches CAN only after a restart | Inverter CAN | Seplos | Fixed |
@@ -354,22 +353,6 @@ Trade-off: a reset briefly leaves the outputs undriven, so the MOSFETs may
 switch off, which Seplos never does. A stuck protection loop is worse.
 
 Code: `platform/watchdog.rs`, `platform/boot.rs`, `platform/crash.rs` · Seplos: `wwdg_irq_handler()` (the unused watchdog interrupt); the fault handlers `hard_fault_handler()`, `mem_manage_handler()`, `bus_fault_handler()`, `usage_fault_handler()`, `nmi_handler()`
-
-### 16. "Hardware watchdog" was the aerosol input
-**Status:** Fixed · **Area:** Protection · **Origin:** OpenSeplos
-
-**What Seplos does.** The input the early port called a "hardware
-watchdog" is the aerosol (fire suppression) contact: the "Aerosol detection
-function" switch turns it on, "Aerosol normally disconnected mode" sets its
-polarity, and with "LCD display" set its level comes over Modbus (0x151C)
-instead of the pin. It sets and clears the "Aerosol" failure without
-latching, and acts only through the normal MOSFET fault masks.
-
-**What OpenSeplos does.** The early port invented a latching emergency
-shutdown branch for it and never ran the input. Now `aerosol.rs` follows Seplos
-exactly and runs every protection pass; the invented branch is gone.
-
-Code: `protection/aerosol.rs` · Seplos: `failure_checks()` (its aerosol part, at the end)
 
 ### 17. Cell voltage step limiter: shared counter and overflow
 **Status:** Fixed · **Area:** Cell measurement · **Origin:** Seplos
@@ -1019,7 +1002,6 @@ cited, or not located.
 | `emergency_shutdown_check` | 0x0800EB9C | — | switches an idle pack off on request |
 | `enter_stop_mode` | 0x0801ADF8 | — | puts the MCU in Stop mode |
 | `external_switch_check` | 0x0800E7E0 | — | reads the external on/off switch (PE10) |
-| `failure_checks` | 0x0800D0E0; 0x0800D2B8..0x0800D434 (inside) | — | the failure bits; at its end the aerosol input |
 | `filter_current` | 0x0800C85C | — | mean of the last 20 currents, pack current |
 | `hard_fault_handler` | 0x0800FA36 | — | HardFault handler: LED code, loops forever |
 | `heater_control` | 0x0800EA58 | — | switches the heater MOSFET |
