@@ -21,9 +21,11 @@
 //! - Voltage corrects SOC only after [`REST_MIN_MS`] at rest and where the
 //!   OCV curve is steep ([`MIN_CORRECTION_SLOPE`]); under load and on the
 //!   flat stretches it counts coulombs only.
-//! - Full: [`FULL_ANCHOR_MV`] while charging below C/20 for
+//! - Full: the mean cell at the full anchor while charging below C/20 for
 //!   [`FULL_HOLD_MS`], or the cells-full latch ([`SocEkf::sync_full`]),
-//!   sets 100 %. Only these syncs (and a start-up value) take SOC above
+//!   sets 100 %. The anchor is 50 mV below the charge voltage the BMS asks
+//!   for, within 3375-3450 mV ([`full_anchor_mv`]): 3450 mV on the
+//!   development pack, 3400 mV with Seplos's factory config. Only these syncs (and a start-up value) take SOC above
 //!   [`HOLD_BELOW_FULL_PERMILLE`]: the count and the voltage correction stop
 //!   there until the pack is shown full ([`SocEkf::hold_below_full`]).
 //!
@@ -136,6 +138,11 @@ pub struct BatteryParams {
     /// loads below the 0.4-0.5 A dead band of rt+0x02). `soc::system` sets
     /// it from `soc::learn`; 0 here.
     pub drain_ma: i32,
+    /// The full anchor's voltage (mean cell, mV; [`full_anchor_mv`]).
+    /// `soc::system` sets it from the config and hands the same value to
+    /// the capacity learning and the plateau step;
+    /// [`FULL_ANCHOR_DEFAULT_MV`] here.
+    pub full_anchor_mv: i16,
 }
 
 impl BatteryParams {
@@ -147,6 +154,7 @@ impl BatteryParams {
         capacity_mah: 200_000,
         efficiency_permille: 998,
         drain_ma: 0,
+        full_anchor_mv: FULL_ANCHOR_DEFAULT_MV,
     };
 }
 
@@ -238,13 +246,53 @@ pub const REST_CURRENT_MA: i32 = 1000;
 /// measured table this allows corrections at 0–30 % and the 60–70 % step.
 pub const MIN_CORRECTION_SLOPE: f32 = 0.25;
 
-/// Full-charge anchor: cell voltage at/above this while charging with the
-/// current tapered below C/20, held for [`FULL_HOLD_MS`], sets SOC to 100 %.
-/// This is the Victron/OpenBMS rule (charged voltage + tail current +
-/// detection time); the hold keeps a passing cloud or load step from
-/// syncing. The other sync is [`SocEkf::sync_full`], on the cells-full
-/// latch.
-pub const FULL_ANCHOR_MV: i16 = 3450;
+/// Full-charge anchor: the mean cell at or above the anchor voltage
+/// ([`BatteryParams::full_anchor_mv`]) while charging with the current
+/// tapered below C/20, held for [`FULL_HOLD_MS`], sets SOC to 100 %. This
+/// is the Victron/OpenBMS rule (charged voltage + tail current + detection
+/// time); the hold keeps a passing cloud or load step from syncing. The
+/// other sync is [`SocEkf::sync_full`], on the cells-full latch.
+///
+/// The anchor voltage follows the charge voltage the BMS asks for
+/// ([`full_anchor_mv`]); this is the anchor before the SOC task has read
+/// the config, and the development pack's (absorption 3500 mV).
+pub const FULL_ANCHOR_DEFAULT_MV: i16 = 3450;
+
+/// The anchor sits this far (mV) below the charge voltage per cell. A CV
+/// charge holds the pack at that voltage, the cells spread around it, and
+/// top-cell regulation lowers it when one cell runs ahead: a mean cell
+/// that must reach the charge voltage itself, without a sample below it
+/// for 3 minutes, often never does. Victron's SmartShunt manual sets its
+/// "charged voltage" the same way, just below the charger's absorption
+/// voltage (55.6 V for a 48 V lithium battery).
+pub const FULL_ANCHOR_MARGIN_MV: i16 = 50;
+
+/// The bounds of the anchor (mV).
+/// - At most 3450 mV: the anchor that synced at every full charge on the
+///   development pack (absorption 3500 mV, 242 cycles in its history). A
+///   higher charge voltage (DVCC's absorption is at most 3500; Seplos's
+///   57.6 V in the `c-limits` build is 3600 per cell) charges further, but
+///   the mean cell at 3450 mV below C/20 is already past the knee, and a
+///   higher anchor only waits longer.
+/// - At least 3375 mV: DVCC's lowest absorption (float + 50 mV, 3425 mV)
+///   less the margin. A full pack rests at 3348 mV (the top of
+///   [`LIFEPO4_OCV_TABLE`]); charging at C/20 adds about 17 mV (R0·I, V_rc,
+///   the hysteresis), so the upper plateau reads up to about 3365 mV under
+///   a slow charge. An anchor at or below that would sync a pack charging
+///   slowly at 85-90 %.
+pub const FULL_ANCHOR_MIN_MV: i16 = 3375;
+pub const FULL_ANCHOR_MAX_MV: i16 = 3450;
+
+/// The anchor voltage (mean cell, mV) for a charge voltage of
+/// `charge_cell_mv` per cell: [`FULL_ANCHOR_MARGIN_MV`] below it, within
+/// [`FULL_ANCHOR_MIN_MV`]..=[`FULL_ANCHOR_MAX_MV`]. DVCC's absorption 3500
+/// mV (the development pack) gives 3450, 3450 mV (Seplos's factory config)
+/// 3400. `soc::system::full_anchor_mv` takes the charge voltage from the
+/// config.
+pub fn full_anchor_mv(charge_cell_mv: u16) -> i16 {
+    let mv = (charge_cell_mv.min(i16::MAX as u16) as i16).saturating_sub(FULL_ANCHOR_MARGIN_MV);
+    mv.clamp(FULL_ANCHOR_MIN_MV, FULL_ANCHOR_MAX_MV)
+}
 /// 3 min, Victron's default "charged detection time" (SmartShunt/BMV).
 /// Until 2026-12-03 it was 10 s: a cloud or load step that dipped the
 /// current below C/20 near the end of bulk could sync a little early. The
@@ -531,7 +579,7 @@ impl SocEkf {
     }
 
     /// Time at rest ([`REST_CURRENT_MA`]) and at the full anchor
-    /// ([`FULL_ANCHOR_MV`] while charging below C/20).
+    /// ([`BatteryParams::full_anchor_mv`] while charging below C/20).
     fn track_rest_and_full(&mut self, current_ma: i32, cell_voltage_mv: i16, dt_ms: i32) {
         if current_ma.abs() < REST_CURRENT_MA {
             self.rest_ms = self.rest_ms.saturating_add(dt_ms);
@@ -539,7 +587,7 @@ impl SocEkf {
             self.rest_ms = 0;
         }
         let tail_ma = self.params.capacity_mah / 20;
-        if cell_voltage_mv >= FULL_ANCHOR_MV && current_ma > 0 && current_ma < tail_ma {
+        if cell_voltage_mv >= self.params.full_anchor_mv && current_ma > 0 && current_ma < tail_ma {
             self.full_ms = self.full_ms.saturating_add(dt_ms);
         } else {
             self.full_ms = 0;
@@ -708,6 +756,20 @@ fn isqrt(n: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The anchor: 50 mV below the charge voltage, within 3375..=3450.
+    #[test]
+    fn full_anchor_from_the_charge_voltage() {
+        assert_eq!(full_anchor_mv(3500), FULL_ANCHOR_DEFAULT_MV); // the development pack
+        assert_eq!(full_anchor_mv(3450), 3400); // Seplos's factory config
+        assert_eq!(full_anchor_mv(3425), 3375); // DVCC's lowest absorption
+        assert_eq!(full_anchor_mv(3600), 3450);
+        assert_eq!(full_anchor_mv(3300), FULL_ANCHOR_MIN_MV);
+        assert_eq!(full_anchor_mv(0), FULL_ANCHOR_MIN_MV);
+        assert_eq!(full_anchor_mv(u16::MAX), FULL_ANCHOR_MAX_MV);
+        assert_eq!(BatteryParams::DEFAULT.full_anchor_mv, 3450);
+    }
+
     use super::*;
 
     // ── OCV table tests ──

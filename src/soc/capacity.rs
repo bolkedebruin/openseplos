@@ -1,8 +1,8 @@
 //! Capacity learning from SOC anchor points (OpenSeplos; C has no
 //! equivalent, IMPROVEMENTS.md 14).
 //!
-//! 1. Anchors: a full charge (the CV tail held [`FULL_HOLD_MS`], as `soc::ekf`'s full anchor) is
-//!    100 %; 30 min at rest on a steep part of the OCV curve below
+//! 1. Anchors: a full charge (the CV tail held [`FULL_HOLD_MS`], as `soc::ekf`'s full anchor,
+//!    at the same anchor voltage: `soc::system` passes the EKF's) is 100 %; 30 min at rest on a steep part of the OCV curve below
 //!    [`MAX_REST_ANCHOR_PERMILLE`] is the SOC that voltage gives. The rest voltage is the EKF's open-circuit voltage
 //!    (`SocEkf::rest_ocv_mv`: temperature offset, hysteresis, R0·I and V_rc
 //!    taken off, as the EKF's own correction sees it), and only once the
@@ -21,7 +21,7 @@
 //!    charge counted since ([`AnchorState`], `soc::learn`'s record) before a
 //!    deliberate reset and restores it at the next start.
 
-use crate::soc::ekf::{ocv_to_soc_permille, slope_f, FULL_ANCHOR_MV, FULL_HOLD_MS};
+use crate::soc::ekf::{ocv_to_soc_permille, slope_f, FULL_ANCHOR_DEFAULT_MV, FULL_HOLD_MS};
 
 /// Minimum SOC difference between anchors (in permille) to accept a capacity estimate.
 /// Below this, noise in OCV→SOC mapping dominates.
@@ -145,17 +145,19 @@ impl CapacityTracker {
         self.span_temp = (self.span_temp.0.min(temp_01c), self.span_temp.1.max(temp_01c));
     }
 
-    /// [`Self::update_counted`] with the measured current counted as it is
-    /// and the cell voltage as the rest voltage.
+    /// [`Self::update_counted`] with the measured current counted as it is,
+    /// the cell voltage as the rest voltage and the default full anchor
+    /// ([`FULL_ANCHOR_DEFAULT_MV`]).
     pub fn update(&mut self, current_ma: i32, cell_voltage_mv: i16, dt_ms: i32) -> Option<i32> {
-        self.update_counted(current_ma, current_ma as i64 * 1000, cell_voltage_mv, Some(cell_voltage_mv), dt_ms)
+        self.update_counted(current_ma, current_ma as i64 * 1000, cell_voltage_mv, Some(cell_voltage_mv), FULL_ANCHOR_DEFAULT_MV, dt_ms)
     }
 
     /// One step, `dt_ms` after the last: `current_ma` the measured current
     /// (+ = charge; rest and full-anchor checks), `counted_ua` what is
     /// counted (µA: the EKF's charge efficiency and standby drain applied),
     /// the mean cell voltage (full anchor) and the open-circuit voltage for
-    /// a rest anchor (None: not known now, no rest anchor). Count the charge,
+    /// a rest anchor (None: not known now, no rest anchor), the full anchor's
+    /// voltage (mV, the EKF's `BatteryParams::full_anchor_mv`). Count the charge,
     /// take an anchor at full or after 30 min at rest, and estimate the
     /// capacity between it and the last one. `Some(mAh)` when a new estimate
     /// went in.
@@ -165,6 +167,7 @@ impl CapacityTracker {
         counted_ua: i64,
         cell_voltage_mv: i16,
         rest_ocv_mv: Option<i16>,
+        full_anchor_mv: i16,
         dt_ms: i32,
     ) -> Option<i32> {
         // Charge: ΔQ(µAh) = I(µA) × dt(ms) / 3.6e6, the remainder carried.
@@ -181,7 +184,7 @@ impl CapacityTracker {
         let mut new_estimate = None;
         self.full_anchor = false;
         let tail_ma = self.nominal_mah / 20;
-        if cell_voltage_mv >= FULL_ANCHOR_MV && current_ma > 0 && current_ma < tail_ma {
+        if cell_voltage_mv >= full_anchor_mv && current_ma > 0 && current_ma < tail_ma {
             self.full_ms = self.full_ms.saturating_add(dt_ms);
             if !self.at_full && self.full_ms >= FULL_HOLD_MS {
                 self.at_full = true;

@@ -14,8 +14,9 @@
 //!
 //! The detector ([`StepTracker`]), each SOC pass:
 //! 1. **Arms** at the end of a charge with a CV tail: the full anchor's
-//!    condition (mean cell at least `ekf::FULL_ANCHOR_MV` while charging
-//!    below C/20) for [`TAIL_MIN_MS`], then again at every pass it holds,
+//!    condition (mean cell at least the EKF's anchor voltage,
+//!    [`Input::full_anchor_mv`], while charging below C/20) for
+//!    [`TAIL_MIN_MS`], then again at every pass it holds,
 //!    so the anchor is where the tail ends; also at the capacity learning's
 //!    full anchor (the same condition held 3 min). Not the cells-full latch:
 //!    a charge stopped at a cell limit at high current (Seplos stopped at
@@ -151,6 +152,9 @@ pub struct Input {
     pub full_anchor: bool,
     /// The mean cell voltage (mV), for the tail.
     pub cell_mv: i16,
+    /// The full anchor's voltage (mV, the EKF's
+    /// `BatteryParams::full_anchor_mv`): the tail is at or above it.
+    pub full_anchor_mv: i16,
     /// The capacity learning's charge counter, µAh.
     pub charge_uah: i64,
     /// The measured current (mA, + = charge).
@@ -259,14 +263,14 @@ impl StepTracker {
         let nominal = i.nominal_mah.max(1) as i64;
         let dt = i.dt_ms.max(0) as u32;
         let cur = i.current_ma as i64;
-        if i.cell_mv >= crate::soc::ekf::FULL_ANCHOR_MV && cur > 0 && cur * 20 < nominal {
+        if i.cell_mv >= i.full_anchor_mv && cur > 0 && cur * 20 < nominal {
             self.tail_ms = self.tail_ms.saturating_add(dt);
         } else if cur * 100 <= -nominal || cur * 20 >= nominal {
             // A discharge or a bulk charge: the tail is over.
             self.tail_ms = 0;
         }
         let warm = (TEMP_MIN_01C..=TEMP_MAX_01C).contains(&i.temp_01c);
-        if i.full_anchor || self.tail_ms >= TAIL_MIN_MS && cur > 0 && i.cell_mv >= crate::soc::ekf::FULL_ANCHOR_MV {
+        if i.full_anchor || self.tail_ms >= TAIL_MIN_MS && cur > 0 && i.cell_mv >= i.full_anchor_mv {
             // A new anchor (one in the same tail moves it); a run that
             // started ends. Outside the temperature window none arms.
             let ev = if self.max_depth >= RECHARGE_PERMILLE { self.end(Abort::Recharge) } else { None };
@@ -429,6 +433,7 @@ mod tests {
                 charge_uah: q_uah,
                 current_ma: 3000,
                 ocv_mv: 3400,
+                full_anchor_mv: crate::soc::ekf::FULL_ANCHOR_DEFAULT_MV,
                 temp_01c: self.temp,
                 dt_ms: 1000,
                 paused: false,
@@ -525,6 +530,7 @@ mod tests {
             charge_uah: q,
             current_ma: ma,
             ocv_mv: 3320,
+            full_anchor_mv: crate::soc::ekf::FULL_ANCHOR_DEFAULT_MV,
             temp_01c: 250,
             dt_ms: 1000,
             paused: false,
@@ -578,6 +584,7 @@ mod tests {
             charge_uah: q,
             current_ma: if full { 3000 } else { -12_000 },
             ocv_mv: v,
+            full_anchor_mv: crate::soc::ekf::FULL_ANCHOR_DEFAULT_MV,
             temp_01c: 200,
             dt_ms: 1000,
             paused: false,
@@ -612,6 +619,7 @@ mod tests {
             charge_uah: q,
             current_ma: ma,
             ocv_mv: 3330,
+            full_anchor_mv: crate::soc::ekf::FULL_ANCHOR_DEFAULT_MV,
             temp_01c: 250,
             dt_ms: 1000,
             paused: false,

@@ -250,8 +250,8 @@ confidence word are reported beside it. Method, evidence and citations:
   SOC). The charge from a full charge to that step, `Q_top`, is what loss
   of lithium (the main fade mode of these cells) shortens; the charge below
   it, `Q_low`, changes with loss of graphite only. The pack arms at the end
-  of a charge with a CV tail (the mean cell at 3.45 V or more while
-  charging below C/20, 30 s), bins the following discharge at 0.01-0.1C by
+  of a charge with a CV tail (the mean cell at the full anchor or above
+  while charging below C/20, 30 s; the anchor is entry 53's), bins the following discharge at 0.01-0.1C by
   1 % of rated, and finds where the EKF's open-circuit voltage of the mean
   cell crosses 3305 mV. A recharge of 1 %, a temperature outside 15-35 °C,
   72 h or no step by 60 % deep end the run. `Q_top` is corrected to 25 °C
@@ -1076,15 +1076,32 @@ counted.
 
 **What OpenSeplos does.** Without a full charge the SOC rises no higher
 than 99 %. Only a full charge takes it to 100 %: the full anchor (the
-mean cell at 3.45 V or more while charging below C/20, for 3 minutes) or
-the cells-full latch. After
+mean cell at the anchor voltage or more while charging below C/20, for 3
+minutes) or the cells-full latch. After
 that the SOC does not rise again; it moves down with the drain or a
 discharge, and a charge without a full charge stops at 99 % (or where the
 SOC was, if it was higher). The charge limits do not use the SOC (the SOC
 taper is off), so charging is unchanged. The capacity and drain learning
 count on their own and are not affected.
 
-Code: `soc/ekf.rs` (`HOLD_BELOW_FULL_PERMILLE`, `SocEkf::hold_below_full`) · Seplos: `coulomb_counter_update()`
+The anchor voltage follows the charge voltage the BMS sends: 50 mV below
+DVCC's absorption voltage per cell, within 3.375-3.45 V. Until 2026-12-11
+it was a fixed 3.45 V, 50 mV below the development pack's absorption
+(3.50 V). With Seplos's factory config (cell high-voltage alarm 3.50 V)
+the absorption is 3.45 V, the anchor itself: the inverter holds the mean
+cell at or just below it, top-cell regulation lowers it further when one
+cell runs ahead, and a mean cell that must stay at 3.45 V or more for 3
+minutes seldom did. On such a pack the full sync, the capacity and drain
+learning and the plateau step would wait for the cells-full latch, and the
+SOC could stay at 99 % for good. Now the factory config gives 3.40 V and
+the development pack still 3.45 V. Victron's SmartShunt manual sets its
+"charged voltage" the same way, just below the charger's absorption
+voltage. The EKF's full sync, the capacity learning's full anchor and the
+plateau step use the one value; it follows a config written from
+BMS-Studio at the next SOC step. The `c-limits` build takes Seplos's charge
+voltage (57.6 V factory, 3.6 V per cell), so its anchor is 3.45 V.
+
+Code: `soc/ekf.rs` (`HOLD_BELOW_FULL_PERMILLE`, `SocEkf::hold_below_full`, `full_anchor_mv`), `soc/system.rs` (`full_anchor_mv`, `SocSystem::set_full_anchor`), `comms/can/limits.rs` (`dvcc_absorption_cell_mv`, `charge_cell_mv`) · Seplos: `coulomb_counter_update()`
 
 ## Seplos functions named in this file
 

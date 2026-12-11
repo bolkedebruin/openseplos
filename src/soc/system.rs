@@ -10,6 +10,10 @@
 //!   (Ah x 100); cycles rt+0x0E, equivalent full cycles from the total
 //!   discharge; SOH rt+0x0C from the measured capacity, or before there is
 //!   one from a cycle model on those cycles (`soc::soh`; neither is C's).
+//! - Full anchor: the mean cell 50 mV below the charge voltage the BMS
+//!   asks for ([`full_anchor_mv`], from the config at every step), the same
+//!   value for the EKF's full sync, the capacity learning and the plateau
+//!   step ([`SocSystem::set_full_anchor`]).
 //! - Also: the cells-full latch sets 100 % ([`SocSystem::cells_full`]); a
 //!   capacity written over Modbus restarts from it ([`request_capacity`]);
 //!   after a config reload (`config::status_bits::task::RELOAD_SOC`) SOC
@@ -105,6 +109,17 @@ impl SocSystem {
         }
     }
 
+    /// The full anchor's voltage (mean cell, mV, [`full_anchor_mv`]) for
+    /// the EKF's full sync, the capacity learning's full anchor and the
+    /// plateau step's tail: one value, kept in the EKF's parameters
+    /// (`BatteryParams::full_anchor_mv`) and handed to the other two at each
+    /// [`Self::update`]. True if it changed.
+    pub fn set_full_anchor(&mut self, mv: i16) -> bool {
+        let changed = self.ekf.params.full_anchor_mv != mv;
+        self.ekf.params.full_anchor_mv = mv;
+        changed
+    }
+
     /// Start from the rest voltage (mean cell, mV).
     pub fn init_from_ocv(&mut self, cell_voltage_mv: i16, temp_01c: i16) {
         self.ekf.set_temperature(temp_01c);
@@ -147,7 +162,9 @@ impl SocSystem {
         // hysteresis follows the charge history.
         let rest_ocv = self.ekf.hysteresis_settled().then(|| self.ekf.rest_ocv_mv(cell_voltage_mv, current_ma));
         self.capacity.temperature(temp_01c);
-        let learned = self.capacity.update_counted(current_ma, counted_ua, cell_voltage_mv, rest_ocv, dt_ms);
+        // The full anchor's voltage: the EKF's, the one value for all three.
+        let full_anchor_mv = self.ekf.params.full_anchor_mv;
+        let learned = self.capacity.update_counted(current_ma, counted_ua, cell_voltage_mv, rest_ocv, full_anchor_mv, dt_ms);
         if let Some(capacity_mah) = learned {
             self.ekf.params.capacity_mah = capacity_mah;
             self.soh_pending = Some((self.capacity.last_estimate_mah, self.capacity.last_span_temp, self.capacity.last_span_permille));
@@ -157,6 +174,7 @@ impl SocSystem {
         let si = step::Input {
             full_anchor: self.capacity.full_anchor,
             cell_mv: cell_voltage_mv,
+            full_anchor_mv,
             charge_uah: self.capacity.charge_uah(),
             current_ma,
             ocv_mv: self.ekf.rest_ocv_mv(cell_voltage_mv, current_ma),
@@ -336,6 +354,21 @@ impl SocSystem {
 }
 
 // ─── Runtime helpers ─────────────────────────────────────────────────────────
+
+/// The full anchor's voltage (mean cell, mV) from the BMS config: 50 mV
+/// below the charge voltage per cell the BMS asks the inverter for
+/// (`comms::can::limits::charge_cell_mv`: DVCC's absorption, the rule DVCC
+/// itself uses; Seplos's CVL over the cells with `c-limits`), within
+/// 3375..=3450 mV (`ekf::full_anchor_mv`). 3450 mV on the development pack
+/// (absorption 3500 mV), 3400 mV with Seplos's factory config (cell
+/// high-voltage alarm 3500 mV, absorption 3450 mV). The SOC task sets it at
+/// every step ([`SocSystem::set_full_anchor`]), so a config written from
+/// BMS-Studio moves it at once. In bank mode the system block can set
+/// another absorption (`limits::apply_dvcc_block`); the anchor follows the
+/// pack's own config.
+pub fn full_anchor_mv(cfg: &crate::config::types::BmsConfig) -> i16 {
+    crate::soc::ekf::full_anchor_mv(crate::comms::can::limits::charge_cell_mv(cfg))
+}
 
 /// (full, remaining) capacity in Ah×100 from capacity (mAh) and SOC (‰).
 pub fn capacity_ah100(capacity_mah: i32, soc_permille: i16) -> (u16, u16) {
@@ -574,6 +607,12 @@ mod hal_task {
             runtime.task_flags &= !crate::config::status_bits::task::RELOAD_SOC;
             sys.init_from_ocv(avg_mv, temp_01c);
             defmt::info!("SOC from OCV after a config reload: {}mV → {}‰", avg_mv, sys.ekf.state.soc_permille);
+        }
+        // The full anchor from the config (DVCC's absorption less 50 mV);
+        // a BMS-Studio write moves it at the next step.
+        let anchor = full_anchor_mv(config);
+        if sys.set_full_anchor(anchor) {
+            defmt::info!("SOC full anchor: {} mV", anchor);
         }
         sys.cells_full({ runtime.shutdown_flags } & crate::config::status_bits::shutdown::CELLS_FULL != 0);
         // The plateau step takes no samples while the resistance learning
@@ -984,5 +1023,72 @@ mod tests {
         assert_ne!(cold, hot, "Temperature should affect SOC: cold={cold}, hot={hot}");
     }
 
-}
 
+    /// A pack on Seplos's factory config (cell high-voltage alarm 3500 mV:
+    /// DVCC's absorption 3450 mV, 55.2 V) at the end of a charge: the
+    /// inverter holds 55.2 V, the current tapers below C/20, and the mean
+    /// cell reads 2-8 mV below 3450 (the inverter regulates at its own
+    /// terminals; top-cell regulation lowers the CVL when one cell runs
+    /// ahead). The anchor from the config (3400 mV) syncs SOC to 100 % after
+    /// the 3 min hold, and the capacity learning and the plateau step take
+    /// their full anchor in the same charge. The fixed anchor (3450 mV, as
+    /// before 2026-12-11) never sees a sample at 3450 and leaves SOC at the
+    /// 99 % hold. (The `c-limits` build charges to Seplos's 57.6 V: its
+    /// anchor is 3450, `limits::tests::full_anchor_from_c_cvl`.)
+    #[cfg(not(feature = "c-limits"))]
+    fn factory_cv_tail(anchor: Option<i16>) -> (SocSystem, bool, bool) {
+        let cfg = crate::config::types::BmsConfig::c_factory_default();
+        let nominal = { cfg.rated_capacity_ah100 } as i32 * 10;
+        let mut sys = SocSystem::new(nominal);
+        sys.init_from_soc(990, 250);
+        let tail_ma = nominal / 40; // C/40, below C/20
+        let (mut synced, mut capacity_anchor) = (false, false);
+        for k in 0..crate::soc::ekf::FULL_HOLD_MS / 200 + 5 {
+            // As the SOC task: the anchor from the config at every step
+            // (Some: a fixed one).
+            sys.set_full_anchor(anchor.unwrap_or_else(|| full_anchor_mv(&cfg)));
+            let v = [3448, 3446, 3444, 3442, 3445, 3447][k as usize % 6];
+            let r = sys.update(tail_ma, v, 250, 200);
+            synced |= r.synced;
+            capacity_anchor |= sys.capacity.full_anchor;
+        }
+        (sys, synced, capacity_anchor)
+    }
+
+    #[cfg(not(feature = "c-limits"))]
+    #[test]
+    fn factory_config_syncs_full_at_its_absorption() {
+        assert_eq!(full_anchor_mv(&crate::config::types::BmsConfig::c_factory_default()), 3400);
+        let (sys, synced, capacity_anchor) = factory_cv_tail(None);
+        assert!(synced);
+        assert_eq!(sys.ekf.state.soc_permille, 1000);
+        assert!(capacity_anchor, "the capacity learning's full anchor");
+        assert_eq!(sys.step.phase, step::Phase::Armed, "the plateau step armed");
+        // The old fixed anchor: no sync, SOC held at 99 %, no anchors.
+        let (sys, synced, capacity_anchor) = factory_cv_tail(Some(crate::soc::ekf::FULL_ANCHOR_DEFAULT_MV));
+        assert!(!synced && !capacity_anchor);
+        assert_eq!(sys.ekf.state.soc_permille, 990);
+        assert_eq!(sys.step.phase, step::Phase::Idle);
+    }
+
+    /// The EKF, the capacity learning and the plateau step use the one
+    /// anchor set: 1 mV below it none of them fires, at it all three.
+    #[test]
+    fn one_anchor_for_all_three() {
+        for anchor in [3375, 3400, 3450] {
+            for (v, fires) in [(anchor - 1, false), (anchor, true)] {
+                let mut sys = SocSystem::new(200_000);
+                sys.init_from_soc(990, 250);
+                sys.set_full_anchor(anchor);
+                let (mut synced, mut cap) = (false, false);
+                for _ in 0..crate::soc::ekf::FULL_HOLD_MS / 200 + 1 {
+                    let r = sys.update(5_000, v, 250, 200);
+                    synced |= r.synced;
+                    cap |= sys.capacity.full_anchor;
+                }
+                let armed = sys.step.phase == step::Phase::Armed;
+                assert_eq!((synced, cap, armed), (fires, fires, fires), "anchor {anchor}, mean cell {v}");
+            }
+        }
+    }
+}

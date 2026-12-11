@@ -11,6 +11,13 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   the cells-full latch): a count that drifted high over days without a
   full charge reached 100 % with the cells below the knee (`src/IMPROVEMENTS.md` 53). After a full charge the SOC does
   not rise again until the next one. The charge limits do not change.
+- The full anchor (the SOC's sync to 100 %, the capacity and drain
+  learning, the plateau step) follows the absorption voltage: 50 mV below
+  it per cell, within 3.375-3.45 V. It was a fixed 3.45 V, which with
+  Seplos's factory config (absorption 3.45 V) the mean cell seldom held,
+  so such a pack could stay at 99 %. The factory config now gives 3.40 V;
+  a pack with a 3.50 V absorption (cell high-voltage alarm 3.55 V) keeps
+  3.45 V (`src/IMPROVEMENTS.md` 53).
 
 ## 2.1.0
 

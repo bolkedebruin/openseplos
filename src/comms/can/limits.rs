@@ -75,22 +75,53 @@ fn temp_window(low_k10: u16, high_k10: u16, lfp: (i16, i16)) -> (i16, i16) {
 /// currents say; `config::write::check` refuses them above it too.
 pub const BOARD_RATED_A: u16 = crate::config::write::bounds::BOARD_RATED_A;
 
+/// The cell stop (mV): no cell should pass it in a normal charge. 15 mV
+/// below the cell high-voltage alarm (3550 mV on the development pack, 3500
+/// factory) or the point where C's charge curve reaches 0 A (3550 mV for
+/// LFP), whichever is lower. C picks the curve by chemistry: a cell OV
+/// protection below 4100 mV means LFP (0x08014B2A). Its 0 A point still
+/// latches C's cells-full stop in the 100 ms pass (`charge::cells_full`),
+/// in every build.
+pub fn dvcc_ceiling_mv(cfg: &BmsConfig) -> u16 {
+    let curve = crate::charge::derating::curve_for(cfg.cell_ov_protection_mv);
+    { cfg.cell_high_alarm_mv }
+        .min(curve[3].threshold as u16)
+        .saturating_sub(DVCC_CEILING_MARGIN_MV)
+}
+
+/// DVCC's absorption voltage per cell (mV) from the BMS config:
+/// [`DVCC_ABSORPTION_CELL_MV`] where the cell stop leaves 35 mV of room,
+/// else 35 mV below the cell stop, at least float + 50 mV. 3500 mV on the
+/// development pack, 3450 mV with Seplos's factory config. The one rule for
+/// [`dvcc_config`] and the SOC's full anchor ([`charge_cell_mv`]).
+pub fn dvcc_absorption_cell_mv(cfg: &BmsConfig) -> u16 {
+    DVCC_ABSORPTION_CELL_MV
+        .min(dvcc_ceiling_mv(cfg).saturating_sub(35))
+        .max(DVCC_FLOAT_CELL_MV + 50)
+}
+
+/// The charge voltage per cell (mV) this build asks the inverter for at the
+/// top of a charge: DVCC's absorption ([`dvcc_absorption_cell_mv`]); with
+/// `c-limits`, C's CVL (cfg+0xCA, 0.01 V for the pack, 57.6 V factory) over
+/// the cells in series. The SOC's full anchor follows it
+/// (`soc::system::full_anchor_mv`).
+pub fn charge_cell_mv(cfg: &BmsConfig) -> u16 {
+    #[cfg(not(feature = "c-limits"))]
+    return dvcc_absorption_cell_mv(cfg);
+    #[cfg(feature = "c-limits")]
+    return ({ cfg.charge_request_voltage_10mv } as u32 * 10 / ({ cfg.cells_in_series } as u32).max(1))
+        .min(u16::MAX as u32) as u16;
+}
+
 /// DVCC's parameters from the BMS config (the fields BMS-Studio edits) and
 /// the OpenSeplos settings (`storage::settings`, Modbus 0xA000).
 pub fn dvcc_config(cfg: &BmsConfig, settings: &Settings) -> DvccConfig {
     let discharge_request = { cfg.discharge_request_current_a } as i16; // stored negative
     let balance_window = { cfg.balance_stop_diff_mv };
-    // C picks the charge curve by chemistry: a cell OV protection below
-    // 4100 mV means LFP (0x08014B2A). Its 0 A point still latches C's
-    // cells-full stop in the 100 ms pass (`charge::cells_full`), in every
-    // build.
+    // C's charge curve, by chemistry (`dvcc_ceiling_mv`).
+    #[cfg(feature = "c-limits")]
     let curve = crate::charge::derating::curve_for(cfg.cell_ov_protection_mv);
-    // No cell should pass this in a normal charge: 15 mV below the cell
-    // high-voltage alarm (3550 mV on the development pack, 3500 factory) or the
-    // curve's 0 A point (3550 mV for LFP), whichever is lower.
-    let ceiling = { cfg.cell_high_alarm_mv }
-        .min(curve[3].threshold as u16)
-        .saturating_sub(DVCC_CEILING_MARGIN_MV);
+    let ceiling = dvcc_ceiling_mv(cfg);
     let max_charge = amps_to_da({ cfg.charge_request_current_a }.min(BOARD_RATED_A));
     // What CCL never exceeds on the highest cell: C's curve in the parity
     // build; else the backstop, 1C of the rated capacity to 0 A at the
@@ -100,9 +131,7 @@ pub fn dvcc_config(cfg: &BmsConfig, settings: &Settings) -> DvccConfig {
     let charge_curve = crate::charge::derating::ChargeCurve::C(curve);
     #[cfg(not(feature = "c-limits"))]
     let charge_curve = crate::charge::derating::ChargeCurve::backstop(ceiling, cfg.rated_capacity_ah100, max_charge);
-    let absorption = DVCC_ABSORPTION_CELL_MV
-        .min(ceiling.saturating_sub(35))
-        .max(DVCC_FLOAT_CELL_MV + 50);
+    let absorption = dvcc_absorption_cell_mv(cfg);
     DvccConfig {
         cells_in_series: { cfg.cells_in_series },
         max_cell_voltage_mv: absorption, // 3500 mV on the development pack, 3450 factory
@@ -293,6 +322,46 @@ mod tests {
         assert_eq!((d.cell_stop_mv, d.top_cell_target_mv), (3485, 3470));
         assert_eq!(d.float_max_spread_mv, 30);
         assert!(!d.soc_taper);
+    }
+
+    /// The SOC's full anchor follows the charge voltage: DVCC's absorption
+    /// less 50 mV, from the same rule `dvcc_config` uses. Seplos's factory
+    /// config (cell high-voltage alarm 3500): absorption 3450, anchor 3400;
+    /// the development pack (alarm 3550): 3500, 3450, as the fixed anchor
+    /// was. A BMS-Studio write of the alarm moves both.
+    #[cfg(not(feature = "c-limits"))]
+    #[test]
+    fn full_anchor_follows_absorption() {
+        use crate::soc::system::full_anchor_mv;
+        let mut c = BmsConfig::c_factory_default();
+        assert_eq!({ c.cell_high_alarm_mv }, 3500);
+        assert_eq!(charge_cell_mv(&c), dvcc_config(&c, &Settings::DEFAULT).max_cell_voltage_mv);
+        assert_eq!((charge_cell_mv(&c), full_anchor_mv(&c)), (3450, 3400));
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pack_config_page.bin");
+        let flash = std::fs::read(p).unwrap();
+        let real: BmsConfig = crate::shared::from_bytes(&flash[..core::mem::size_of::<BmsConfig>()]);
+        assert_eq!(charge_cell_mv(&real), dvcc_config(&real, &Settings::DEFAULT).max_cell_voltage_mv);
+        assert_eq!((charge_cell_mv(&real), full_anchor_mv(&real)), (3500, 3450));
+        // The alarm written: 3480 -> absorption 3430, anchor 3380; 3650 ->
+        // absorption 3500 (DVCC's most), anchor 3450; an empty config ->
+        // absorption float + 50 = 3425, anchor 3375 (the lower bound).
+        for (alarm, absorption, anchor) in [(3480, 3430, 3380), (3650, 3500, 3450), (0, 3425, 3375)] {
+            c.cell_high_alarm_mv = alarm;
+            assert_eq!((charge_cell_mv(&c), full_anchor_mv(&c)), (absorption, anchor), "alarm {alarm}");
+        }
+    }
+
+    /// With `c-limits` the charge voltage is Seplos's CVL (57.6 V factory,
+    /// 3600 per cell): the anchor stays at its upper bound, 3450.
+    #[cfg(feature = "c-limits")]
+    #[test]
+    fn full_anchor_from_c_cvl() {
+        let mut c = BmsConfig::c_factory_default();
+        assert_eq!((charge_cell_mv(&c), crate::soc::system::full_anchor_mv(&c)), (3600, 3450));
+        c.charge_request_voltage_10mv = 5520; // 55.2 V: 3450 per cell
+        assert_eq!((charge_cell_mv(&c), crate::soc::system::full_anchor_mv(&c)), (3450, 3400));
+        c.cells_in_series = 0;
+        assert_eq!(crate::soc::system::full_anchor_mv(&c), 3450);
     }
 
     /// The development pack's config page (2026-11-25): alarm 3550, so absorption

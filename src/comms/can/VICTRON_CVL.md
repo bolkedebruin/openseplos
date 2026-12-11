@@ -90,6 +90,7 @@ for LFP, where C's cells-full latch sets).
 |---|---|---|---|
 | ceiling | min(cfg+0x16, curve 0 A point) − 15 mV | 3535 | 3485 |
 | absorption | min(3500, ceiling − 35), at least float + 50 | 3500 (56.0 V) | 3450 (55.2 V) |
+| SOC full anchor (mean cell) | absorption − 50, within 3375..3450 (`soc::system::full_anchor_mv`; `c-limits`: cfg+0xCA / cells − 50) | 3450 | 3400 |
 | top-cell target | ceiling − 15 | 3520 | 3470 |
 | cell stop (float at once) | ceiling | 3535 | 3485 |
 | float | 3375 | 54.0 V | 54.0 V |

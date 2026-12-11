@@ -75,7 +75,7 @@ on Modbus only.
 
 | Parameter | Value | Why |
 |---|---|---|
-| Arm | the charge's CV tail: mean cell at 3450 mV or more while charging below C/20, for 30 s; the anchor moves with each pass of the tail, so it sits where the tail ends | A charge stopped at a cell limit at high current (Seplos at 50-61 A) ends several Ah short of full and has no tail. The capacity learning's 3 min hold (Victron's charged detection time) is met 6 times in 4 months under Seplos's charge ending, the 30 s tail 50 times |
+| Arm | the charge's CV tail: mean cell at the full anchor or more (absorption − 50 mV, within 3375-3450 mV; 3450 on the development pack) while charging below C/20, for 30 s; the anchor moves with each pass of the tail, so it sits where the tail ends | A charge stopped at a cell limit at high current (Seplos at 50-61 A) ends several Ah short of full and has no tail. The capacity learning's 3 min hold (Victron's charged detection time) is met 6 times in 4 months under Seplos's charge ending, the 30 s tail 50 times |
 | Signal | the EKF's open-circuit voltage of the mean cell (R0·I, V_rc, hysteresis, temperature offset taken off) | |
 | Samples | discharge at 0.01-0.1C, within 25 % + 1 A of the 60 s mean current, no recharge back from the deepest point (3 ‰), learning not paused (failure, protection, stale AFE) | The noise is the load, not the ADC: 1 Hz vs every 30 s, 0.6 vs 5 mV gave the same crossing within 0.7 Ah |
 | Bins | 1 % of rated from 15 % deep; a bin needs 60 s of samples | |

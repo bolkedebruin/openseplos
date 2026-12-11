@@ -269,6 +269,7 @@ impl Firmware {
                 None => self.soc.init_from_ocv(avg_mv, temp_01c),
             }
         }
+        self.soc.set_full_anchor(openseplos::soc::system::full_anchor_mv(&self.cfg));
         self.soc.cells_full({ self.rt.shutdown_flags } & openseplos::config::status_bits::shutdown::CELLS_FULL != 0);
         let result = self.soc.update(current_ma, avg_mv, temp_01c, 200);
         self.polarization = polarization_word(&self.soc.ekf, current_ma);
