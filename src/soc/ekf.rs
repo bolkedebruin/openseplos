@@ -23,7 +23,9 @@
 //!   flat stretches it counts coulombs only.
 //! - Full: [`FULL_ANCHOR_MV`] while charging below C/20 for
 //!   [`FULL_HOLD_MS`], or the cells-full latch ([`SocEkf::sync_full`]),
-//!   sets 100 %.
+//!   sets 100 %. Only these syncs (and a start-up value) take SOC above
+//!   [`HOLD_BELOW_FULL_PERMILLE`]: the count and the voltage correction stop
+//!   there until the pack is shown full ([`SocEkf::hold_below_full`]).
 //!
 //! The filter runs in f32 (soft float on the F105, a few hundred operations
 //! per step). The first, fixed-point version truncated every correction
@@ -250,6 +252,15 @@ pub const FULL_ANCHOR_MV: i16 = 3450;
 /// charge that reaches it.
 pub const FULL_HOLD_MS: i32 = 180_000;
 
+/// Without a full sync SOC rises no higher than this (‰): 99 %. A count that
+/// drifted high over days without a full charge otherwise reached 100 %
+/// with the cells below the knee (the development pack, 2026-12-11: 100 %
+/// at a highest cell of 3.415 V and 18 A, after 13 days without a full
+/// charge; the charge after it went uncounted). Above it only after a sync,
+/// and from there SOC does not rise again: it moves down with the drain or
+/// a discharge until the next sync (`src/IMPROVEMENTS.md` 53).
+pub const HOLD_BELOW_FULL_PERMILLE: f32 = 990.0;
+
 /// The count goes into the SOC state in multiples of this (‰, 2^-10:
 /// exact in f32 below 1024 ‰, so the sum loses nothing).
 const COUNT_STEP: f32 = 1.0 / 1024.0;
@@ -430,6 +441,7 @@ impl SocEkf {
         let current_a = current_ma as f32 / 1000.0;
         let (r0, r1) = self.resistances_mohm();
 
+        let before = self.soc;
         let p = self.predict(current_ma, current_a, r1, dt);
         self.moved_permille = (self.moved_permille + p.d_soc.abs()).min(1.0e6);
         self.track_hysteresis(current_ma, p.d_soc);
@@ -444,13 +456,27 @@ impl SocEkf {
             self.count_rem = p.count_rem;
             self.vrc = p.vrc.clamp(-VRC_LIMIT_MV, VRC_LIMIT_MV);
             self.cov = p.cov;
+            self.hold_below_full(before);
             self.publish();
         } else {
             self.count_rem = p.count_rem;
             self.correct(&p, cell_voltage_mv, current_a, r0, dt);
+            self.hold_below_full(before);
             self.publish();
         }
         self.state.soc_permille
+    }
+
+    /// SOC rises above [`HOLD_BELOW_FULL_PERMILLE`] only by a full sync
+    /// ([`Self::set_full`]): a step that would take it higher stops at the
+    /// hold, or at `before` when SOC was already above it (after a sync),
+    /// and the count that did not fit is dropped. Never moves SOC down.
+    fn hold_below_full(&mut self, before: f32) {
+        let top = before.max(HOLD_BELOW_FULL_PERMILLE);
+        if self.soc > top {
+            self.soc = top;
+            self.count_rem = 0.0;
+        }
     }
 
     /// The Kalman prediction: where the states go with this current, before
@@ -882,6 +908,69 @@ mod tests {
         assert_eq!(ekf.state.soc_permille, 1000);
     }
 
+    /// A count that runs ahead of the cells (days without a full charge)
+    /// holds at 99 % until a full sync; after one SOC moves down with the
+    /// drain or a discharge and rises no higher than it was until the next
+    /// (the development pack, 2026-12-11: 100 % at 3.415 V and 18 A).
+    #[test]
+    fn soc_holds_at_99_until_a_full_sync() {
+        let hold = HOLD_BELOW_FULL_PERMILLE as i16;
+        let mut ekf = SocEkf::new(); // 200 Ah
+        ekf.init_from_soc(950);
+        // 20 A for 1 h at 3.40 V (below the full anchor): 10 % counted, the
+        // count would reach 100 %; it stops at 99 %.
+        for _ in 0..3600 * 5 {
+            ekf.update(20_000, 3400, 200);
+            assert!(ekf.state.soc_permille <= hold, "{}", ekf.state.soc_permille);
+        }
+        assert_eq!(ekf.state.soc_permille, hold);
+        assert!(!ekf.take_synced());
+        // The voltage correction at rest on the steep top stops there too.
+        for _ in 0..(REST_MIN_MS / 1000 + 600) {
+            ekf.update(0, 3450, 1000);
+        }
+        assert!(ekf.state.soc_permille <= hold);
+        // The full anchor (3.45 V, < C/20 for FULL_HOLD_MS): 100 %.
+        for _ in 0..FULL_HOLD_MS / 200 {
+            ekf.update(5_000, 3500, 200);
+        }
+        assert_eq!(ekf.state.soc_permille, 1000);
+        assert!(ekf.take_synced());
+        // Still charging after the sync (absorption): stays at 100 %.
+        for _ in 0..600 * 5 {
+            ekf.update(12_000, 3460, 200);
+        }
+        assert_eq!(ekf.state.soc_permille, 1000);
+        // A small discharge to 99.5 %, then a charge without a sync: it does
+        // not rise again.
+        for _ in 0..(3600 * 5 / 20) {
+            ekf.update(-20_000, 3300, 200); // 3 min at 20 A: 1 Ah = 5 ‰
+        }
+        let after = ekf.state.soc_permille;
+        assert!((994..=996).contains(&after), "{after}");
+        for _ in 0..3600 * 5 / 10 {
+            ekf.update(20_000, 3400, 200);
+        }
+        assert_eq!(ekf.state.soc_permille, after);
+        // Down below the hold and back: 99 % again, not 100 %.
+        for _ in 0..3600 * 5 / 2 {
+            ekf.update(-20_000, 3300, 200); // 10 Ah = 5 %
+        }
+        assert!(ekf.state.soc_permille < 950);
+        for _ in 0..3600 * 5 {
+            ekf.update(20_000, 3400, 200);
+        }
+        assert_eq!(ekf.state.soc_permille, hold);
+        // The cells-full latch syncs as the anchor does.
+        ekf.sync_full();
+        assert_eq!(ekf.state.soc_permille, 1000);
+        // Discharging moves SOC down from the hold as before.
+        ekf.init_from_soc(995); // a start-up value above the hold is kept
+        assert_eq!(ekf.state.soc_permille, 995);
+        ekf.update(0, 3340, 1000);
+        assert_eq!(ekf.state.soc_permille, 995);
+    }
+
     #[test]
     fn sync_full_on_the_latch() {
         let mut ekf = SocEkf::new();
@@ -898,18 +987,19 @@ mod tests {
     fn efficiency_on_charge_only() {
         // 100 Ah in and 100 Ah out of 200 Ah, under load (no voltage
         // correction): the charge counts 99.8 %, the discharge in full.
+        // (From 40 %: the count stays below the 99 % hold.)
         let mut ekf = SocEkf::new();
-        ekf.init_from_soc(500);
+        ekf.init_from_soc(400);
         let steps = 3600 * 5; // 1 h at 200 ms
         for _ in 0..steps {
             ekf.update(100_000, 3300, 200);
         }
         let up = ekf.soc;
-        assert!((up - (500.0 + 499.0)).abs() < 0.05, "charge {up}");
+        assert!((up - (400.0 + 499.0)).abs() < 0.05, "charge {up}");
         for _ in 0..steps {
             ekf.update(-100_000, 3300, 200);
         }
-        assert!((ekf.soc - 499.0).abs() < 0.05, "after the discharge {}", ekf.soc);
+        assert!((ekf.soc - 399.0).abs() < 0.05, "after the discharge {}", ekf.soc);
     }
 
     #[test]

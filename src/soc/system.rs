@@ -718,6 +718,34 @@ mod tests {
         );
     }
 
+    /// The development pack on 2026-12-11, 13 days after its last full
+    /// charge: 290 Ah, the count at 81.5 % in the morning, 58.5 Ah of sun at
+    /// about 20 A, the cells up to 3.43 V (below the full anchor). The count
+    /// reached 100 % at 13:45 with the cells still charging; it holds at
+    /// 99 % now, the remaining capacity with it, until the cells-full latch
+    /// (or the full anchor) shows the pack full.
+    #[test]
+    fn a_count_that_runs_ahead_holds_at_99_until_the_pack_is_full() {
+        let mut sys = SocSystem::new(290_000);
+        sys.init_from_soc(815, 120);
+        let mut top = 0;
+        for k in 0..58_500 * 3600 * 5 / 20_000 {
+            // 20 A for 2 h 55 min at 200 ms; the cells from 3.36 to 3.43 V.
+            let v = 3360 + (k / 750).min(70) as i16;
+            let r = sys.update(20_000, v, 120, 200);
+            top = top.max(r.soc_permille);
+            assert!(!r.synced);
+        }
+        assert_eq!(top, 990, "the count alone stops at 99 %");
+        let (full, rem) = capacity_ah100(sys.ekf.params.capacity_mah, sys.ekf.state.soc_permille);
+        assert_eq!((full, rem), (29_000, 28_710));
+        // The cells-full latch sets: 100 %.
+        sys.cells_full(true);
+        let r = sys.update(2_000, 3460, 120, 200);
+        assert!(r.synced);
+        assert_eq!(r.soc_permille, 1000);
+    }
+
     #[test]
     fn system_capacity_feedback() {
         let mut sys = SocSystem::new(200_000);

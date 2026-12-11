@@ -94,6 +94,7 @@ V1.43l's unless marked V1.5D.
 | [50](#50-charging-allowed-below-0-c) | Charging allowed below 0 °C | Temperature | Seplos | Deliberate difference |
 | [51](#51-dvcc-let-the-inverter-discharge-into-the-soc-protection) | DVCC let the inverter discharge into the SOC protection | Discharge limit | OpenSeplos | Fixed |
 | [52](#52-the-soc-protection-tripped-before-the-first-soc-estimate) | The SOC protection tripped before the first SOC estimate | Alarms | OpenSeplos | Fixed |
+| [53](#53-the-soc-reached-100-before-the-pack-was-full) | The SOC reached 100 % before the pack was full | State of charge | Seplos | Fixed |
 
 ## Seplos's state of charge code (entries 1-14)
 
@@ -374,7 +375,7 @@ themselves, with a temperature check and a median (entry 11).
 
 Seplos: `soc_capacity_learning()`
 
-## Entries 15-47
+## Entries 15-53
 
 ### 15. No working watchdog
 **Status:** Fixed · **Area:** Robustness · **Origin:** Seplos
@@ -1057,6 +1058,33 @@ SOC is an estimate: the capacity record's at start (as before), or the SOC
 task's first step.
 
 Code: `soc/system.rs` (`ESTIMATED`), `alarms/current.rs` (`CurrentState::soc`), `main.rs` (`restore_from_rtc`) · Seplos: `soc_alarm_protection()`
+
+### 53. The SOC reached 100 % before the pack was full
+**Status:** Fixed · **Area:** State of charge · **Origin:** Seplos
+
+**What happened.** Between full charges the SOC is counted: every error in
+the count (the current sensor's offset, the charge efficiency, the
+standby drain no reading shows) stays in it until the next full charge
+resets it. On the flat middle of the LFP curve the voltage cannot correct
+it. Seplos lets the count run up to 100 %, and so did OpenSeplos. On the
+development pack on 2026-12-11, 13 days after its last full charge, the
+count reached 100 % at 13:45 with the highest cell at 3.415 V and 18 A
+still going in: the cells were below the knee, the pack was not full. The
+display and the GX showed a full pack, the next discharge started from a
+number a few percent too high, and the 4.8 Ah charged after 13:45 were not
+counted.
+
+**What OpenSeplos does.** Without a full charge the SOC rises no higher
+than 99 %. Only a full charge takes it to 100 %: the full anchor (the
+mean cell at 3.45 V or more while charging below C/20, for 3 minutes) or
+the cells-full latch. After
+that the SOC does not rise again; it moves down with the drain or a
+discharge, and a charge without a full charge stops at 99 % (or where the
+SOC was, if it was higher). The charge limits do not use the SOC (the SOC
+taper is off), so charging is unchanged. The capacity and drain learning
+count on their own and are not affected.
+
+Code: `soc/ekf.rs` (`HOLD_BELOW_FULL_PERMILLE`, `SocEkf::hold_below_full`) · Seplos: `coulomb_counter_update()`
 
 ## Seplos functions named in this file
 

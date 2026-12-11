@@ -4,6 +4,14 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
+## Unreleased
+
+**Firmware.**
+- The SOC holds at 99 % until the pack is shown full (the full anchor or
+  the cells-full latch): a count that drifted high over days without a
+  full charge reached 100 % with the cells below the knee (`src/IMPROVEMENTS.md` 53). After a full charge the SOC does
+  not rise again until the next one. The charge limits do not change.
+
 ## 2.1.0
 
 Firmware 2.1.0, OpenSeplos bootloader 1.1.0 (unchanged). The update image
