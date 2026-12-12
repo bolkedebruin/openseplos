@@ -559,7 +559,7 @@ pub mod tests {
     /// The development pack's page and C's defaults keep every rule, and either
     /// may be written over the other (BMS-Studio, 0x151B).
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn real_page_and_c_defaults_pass() {
         let real = real_pack_page();
         for c in [&real, &C_FACTORY_PRIMARY] {
@@ -585,7 +585,7 @@ pub mod tests {
 
     /// The red-team writes, each on the development pack's page: refused.
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn writes_that_weaken_a_protection_are_refused() {
         let real = real_pack_page();
         let refused = |f: &dyn Fn(&mut BmsConfig), want: Rule| {

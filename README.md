@@ -4,7 +4,8 @@
 [![Integration](https://github.com/bolkedebruin/openseplos/actions/workflows/integration.yml/badge.svg)](https://github.com/bolkedebruin/openseplos/actions/workflows/integration.yml)
 
 An open-source firmware for the **Seplos BMS 3.0 16S boards: the 48 V
-200 A board ("48200", hardware V10 and V11) and the 100 A board ("48100")**,
+200 A board ("48200") and the 100 A board ("48100"), each as hardware V10
+and V11**,
 one build per board, written in Rust (`no_std`, [Embassy]). It
 reimplements Seplos's C firmware V1.43l, reverse-engineered from the binary,
 with **behavioral parity** as the first goal: the same protections, alarms,
@@ -36,13 +37,13 @@ testing without hardware ([`emulator/`](emulator/)).
   (200 A) and the 48100 (100 A), the 48200 as V10 (made before October
   2023; 8 shunts beside the terminals) and V11 (2 between them). The
   firmware cannot tell them apart, so the build decides (`src/board.rs`,
-  `boards/`). There are three builds, each named after its board in every
-  file and tool: **48200-v11**, **48200-v10**, and **48100** (one build for
-  the 48100 V10 and V11: they differ only in the shunt, and the build takes
-  the gain from the board's own calibration). The wrong build reads the
-  current 2x or 0.5x and can ask the inverter for more than the board
-  takes. Only the 48200 V11 build has run on a real pack; the 48200 V10
-  and the 48100 builds have run in the emulator only, against Seplos's own
+  `boards/`). There are four builds, one per board, each named after it in
+  every file and tool: **48200-v11**, **48200-v10**, **48100-v11** and
+  **48100-v10**. The wrong build reads the current 2x or 0.5x and can ask
+  the inverter for more than the board takes. (The two 48100 builds read a
+  board the same while its factory calibration page holds; without it, the
+  48100-v11 build reads a 48100 V10 1.6x.) Only the 48200 V11 build has run
+  on a real pack; the others have run in the emulator only, against Seplos's own
   builds for those boards (`emulator/ci/board_fixtures.py`).
 - The installer (stock Seplos bootloader to OpenSeplos bootloader) has been
   tested in the emulator only; it knows exactly two Seplos bootloader
@@ -78,15 +79,16 @@ cargo pack-sim                  # the firmware against a simulated pack: adversa
 cargo check-fw                  # type-check the firmware (thumbv7m-none-eabi)
 cargo build-fw --release        # build the firmware ELF (48200-v11; also --features board-48200-v11)
 cargo build-fw --release --features board-48200-v10
-cargo build-fw --release --features board-48100   # the 48100, V10 and V11
+cargo build-fw --release --features board-48100-v11
+cargo build-fw --release --features board-48100-v10
 python3 tools/osbl/osbl.py build   # the Rust bootloader: both slots and stage 0, into target/osbl/
 ```
 
 The board's numbers (the current scaling, the charge and rated current,
 the factory capacities) come from its file in [`boards/`](boards/) at build
 time (`build.rs`, `src/board.rs`); the emulator reads the same files
-(`--board`). `cargo test-host --features board-48200-v10` and
-`--features board-48100` run the host tests for those builds.
+(`--board`). `cargo test-host --features board-<board>` runs the host
+tests for a build.
 
 `osbl.py` needs `arm-none-eabi-objcopy`/`nm` (the GNU Arm toolchain).
 Release builds take `DEFMT_LOG` from `.cargo/config.toml`; do not set it in
@@ -114,9 +116,9 @@ All updates go over the BMS's RS485 port (#1, the "Internal 485" jacks)
 with a USB-RS485 adapter; no debugger is needed.
 
 **Take the image and the installer pack named after your board**
-(`48200-v11`, `48200-v10`, `48100`; "Status and caveats" above). A running
+(`48200-v11`, `48200-v10`, `48100-v11`, `48100-v10`; "Status and caveats" above). A running
 OpenSeplos says which build it is: the boot log and the tools name the board
-after the version, e.g. "OpenSeplos 2.2.1 48200-v11" (Modbus 0xA00F). The
+after the version, e.g. "OpenSeplos 2.2.2 48200-v11" (Modbus 0xA00F). The
 installer refuses a pack for another board on a pack that runs OpenSeplos
 (`--change-board` replaces a wrong build on purpose).
 
@@ -141,7 +143,7 @@ unpatched cargo registry. Each release has:
 
 | File | What |
 |---|---|
-| `openseplos-installer-X.Y.Z-<board>.zip` | The installer pack for the board (`48200-v11`, `48200-v10`, `48100`): start here for a pack that runs the Seplos firmware (its `README.md` says how) |
+| `openseplos-installer-X.Y.Z-<board>.zip` | The installer pack for the board (`48200-v11`, `48200-v10`, `48100-v11`, `48100-v10`): start here for a pack that runs the Seplos firmware (its `README.md` says how) |
 | `openseplos-X.Y.Z-<board>.ehex` | The firmware update image for the board, for a pack that runs OpenSeplos |
 | `openseplos-X.Y.Z-48200-v11-bank-can.ehex`, `-48200-v11-c-limits.ehex` | The 48200-v11 build's variants: the bank link on CAN; the C firmware's charge limits |
 | `openseplos-X.Y.Z*.elf` | The ELF of each image: keep the one you flash, the log is decoded with it |

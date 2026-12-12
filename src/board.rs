@@ -5,16 +5,16 @@
 //! them), and Seplos ships a build for each; so does OpenSeplos, one build
 //! per board, named alike everywhere (the feature `board-<name>`, the
 //! release files' suffix, the boot log, the tools): `48200-v11` (also the
-//! build without a board feature), `48200-v10`, and `48100`, one build for
-//! its V10 and V11 (the same divisor; the gain is the board's calibration,
-//! as Seplos's single 48100 build). The firmware cannot tell the boards apart (no strap
+//! build without a board feature), `48200-v10`, `48100-v11` and
+//! `48100-v10`. The two 48100 builds differ only in the default gain, used
+//! without a calibration page (the factory's gain on the page holds
+//! either way). The firmware cannot tell the boards apart (no strap
 //! pin, no gauge register, overlapping calibrations), so the build decides.
 //! The wrong one reads the current 2x or 0.5x (Seplos's "current displayed
 //! as double") and asks the inverter for the wrong currents.
 //!
-//! The constants come from the board files in `boards/` whose
-//! "openseplos_build" names the build (the 48100's: `48100-v10.json` and
-//! `48100-v11.json`, which must agree; the schema `boards/board.schema.json`),
+//! The constants come from the board file in `boards/` whose
+//! "openseplos_build" names the build (the schema `boards/board.schema.json`),
 //! which the emulator reads too (`--board`): `build.rs` generates them.
 //!
 //! - [`CURRENT_DIVISOR`], [`DEFAULT_CURRENT_GAIN`]: the current is
@@ -41,11 +41,15 @@
 
 include!(concat!(env!("OUT_DIR"), "/board.rs"));
 
-/// Modbus FC04 0xA00F (the version flags) bit 1: the 48200-v10 build.
-pub const IS_48200_V10: bool = cfg!(feature = "board-48200-v10");
-/// Modbus FC04 0xA00F bit 2: the 48100 build. Neither bit: the 48200-v11
-/// build (as every build before 2.2.0).
-pub const IS_48100: bool = cfg!(feature = "board-48100");
+/// Modbus FC04 0xA00F (the version flags) bit 1: a V10 board's build
+/// (48200-v10, 48100-v10).
+pub const IS_V10: bool = cfg!(any(feature = "board-48200-v10", feature = "board-48100-v10"));
+/// Modbus FC04 0xA00F bit 2: a 48100 build (48100-v11, 48100-v10; 2.2.1's
+/// single 48100 build set this bit alone). Neither bit: the 48200-v11 build
+/// (as every build before 2.2.0).
+pub const IS_48100: bool = cfg!(any(feature = "board-48100-v11", feature = "board-48100-v10"));
+/// The 48200-v10 build.
+pub const IS_48200_V10: bool = IS_V10 && !IS_48100;
 
 #[cfg(test)]
 mod tests {
@@ -58,8 +62,11 @@ mod tests {
         let ua_per_count = DEFAULT_CURRENT_GAIN as i32 * 10_000 / CURRENT_DIVISOR;
         // 48100: 10 mA (10000 / 10000 x 10 mA).
         let ratings = (RATED_CURRENT_A, MAX_CHARGE_CURRENT_A, DEFAULT_CAPACITY_AH, DEFAULT_CURRENT_TEMP_COEFF);
-        if IS_48100 {
-            assert_eq!((NAME, BOARDS, ua_per_count), ("48100", &["48100-v10", "48100-v11"][..], 10_000));
+        if IS_48100 && IS_V10 {
+            assert_eq!((NAME, BOARDS, ua_per_count), ("48100-v10", &["48100-v10"][..], 6_250));
+            assert_eq!(ratings, (100, 100, 100, 6));
+        } else if IS_48100 {
+            assert_eq!((NAME, BOARDS, ua_per_count), ("48100-v11", &["48100-v11"][..], 10_000));
             assert_eq!(ratings, (100, 100, 100, 6));
         } else if IS_48200_V10 {
             assert_eq!((NAME, BOARDS, ua_per_count), ("48200-v10", &["48200-v10"][..], 23_800));
@@ -73,7 +80,7 @@ mod tests {
 
 /// The 48100 build: what differs from the 48200's (the 48200 builds run
 /// the tests with the 48200's numbers, which this build ignores).
-#[cfg(all(test, feature = "board-48100"))]
+#[cfg(all(test, any(feature = "board-48100-v11", feature = "board-48100-v10")))]
 mod tests_48100 {
     use crate::config::defaults::FACTORY_PRIMARY;
     use crate::config::secondary::{self, bounds, calibrate_current_gain, SECONDARY_DEFAULTS};
@@ -136,8 +143,9 @@ mod tests_48100 {
         assert!(calibrate_current_gain(&blk, -2900, -2900).is_none(), "below 30 A");
         assert!(calibrate_current_gain(&blk, -7100, -7100).is_none(), "above 70 A");
         // A V10 board's gain (about 6250) is within the bounds
-        assert!(bounds::CURRENT_GAIN.contains(&6250) && !bounds::CURRENT_GAIN.contains(&4999));
-        assert_eq!(secondary::current_calibration(&blk).1, 10000);
+        assert!(bounds::CURRENT_GAIN.contains(&6250) && bounds::CURRENT_GAIN.contains(&10000));
+        assert_eq!(secondary::current_calibration(&blk).1, crate::board::DEFAULT_CURRENT_GAIN);
+        assert_eq!(crate::board::DEFAULT_CURRENT_GAIN, if crate::board::IS_V10 { 6250 } else { 10000 });
     }
 
     #[test]

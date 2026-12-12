@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/bolkedebruin/openseplos/boards/board.schema.json",
   "title": "Seplos BMS 3.0 board",
-  "description": "A Seplos BMS 3.0 board: what the board brings to the firmware, apart from the build. One source for the firmware build and the emulator. build.rs builds one OpenSeplos build per name in openseplos_build (48200-v11, the default; 48200-v10; 48100, for both 48100 revisions) from the board files that name it, which must agree on what the firmware uses (rated_current_a, max_charge_current_a, current_divisor, default_current_gain, rated_capacity_ah, current_temp_coefficient; src/board.rs). The emulator reads a file with seplos_emu.py --board NAME|FILE (emulator/board.py checks it against this schema). The firmware computes current (10 mA) = (raw - offset) x gain / divisor: raw from the fuel gauge (current_sense), offset and gain from the calibration page 0x0803F000 (calibration), the divisor built into the firmware (current_divisor).",
+  "description": "A Seplos BMS 3.0 board: what the board brings to the firmware, apart from the build. One source for the firmware build and the emulator. build.rs builds one OpenSeplos build per name in openseplos_build (48200-v11, the default; 48200-v10; 48100-v11; 48100-v10) from the board files that name it, which must agree on what the firmware uses (rated_current_a, max_charge_current_a, current_divisor, default_current_gain, rated_capacity_ah, current_temp_coefficient; src/board.rs). The emulator reads a file with seplos_emu.py --board NAME|FILE (emulator/board.py checks it against this schema). The firmware computes current (10 mA) = (raw - offset) x gain / divisor: raw from the fuel gauge (current_sense), offset and gain from the calibration page 0x0803F000 (calibration), the divisor built into the firmware (current_divisor).",
   "type": "object",
   "required": [
     "name",
@@ -31,9 +31,10 @@
       "enum": [
         "48200-v11",
         "48200-v10",
-        "48100"
+        "48100-v11",
+        "48100-v10"
       ],
-      "description": "The OpenSeplos build for this board (cargo build-fw --features board-<this>; the release files' suffix). One build may serve several boards: the 48100's V10 and V11"
+      "description": "The OpenSeplos build for this board (cargo build-fw --features board-<this>; the release files' suffix): one build per board"
     },
     "description": {
       "type": "string"
@@ -74,7 +75,7 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 65535,
-      "description": "The current gain the firmware uses when the board's calibration page is missing or broken: the default of Seplos's current build for the board (48200 V11 20000, 48200 V10 23800, 48100 10000; a 48100 V10's own factory gain is about 6250, calibration.current_gain)"
+      "description": "The current gain the firmware uses when the board's calibration page is missing or broken (48200 V11 20000, 48200 V10 23800, the defaults of Seplos's builds for them; 48100 V11 10000, Seplos's 48100 builds' default; 48100 V10 6250, Seplos's V1.18b V10 default, where Seplos's later single 48100 build has 10000)"
     },
     "current_sense": {
       "type": "object",

@@ -490,9 +490,9 @@ class BmsHa:
         elif fc == 4 and reg == 0xA00C and n == 4 and len(d) == 8:
             # The firmware version (REGISTERS.md, since 2.0.0; older builds
             # read 0): major, minor, patch, flags (bit 0 pre-release, bit 1
-            # the 48200-v10 build, bit 2 the 48100 build; neither the 48200-v11).
+            # a V10 board's build, bit 2 a 48100 build; both 48100-v10, neither 48200-v11).
             major, minor, patch, flags = struct.unpack(">4H", d)
-            board = ('48100' if flags & 4 else '48200-v10' if flags & 2 else '48200-v11')
+            board = (('48100-v10' if flags & 2 else '48100-v11') if flags & 4 else '48200-v10' if flags & 2 else '48200-v11')
             self.set_fw_version(f"{major}.{minor}.{patch}{'-pre' if flags & 1 else ''} {board}"
                                 if (major, minor, patch) != (0, 0, 0) else None)
         elif fc == 4 and reg == 0xA100 and n == 0x50 and len(d) == 160:

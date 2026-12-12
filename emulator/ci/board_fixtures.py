@@ -3,7 +3,8 @@
 the firmwares that run on them: the current each one reports for the same
 current through the shunt.
 
-    python3 emulator/ci/board_fixtures.py [--elf ELF] [--elf-48200-v10 ELF] [--elf-48100 ELF] [--out DIR]
+    python3 emulator/ci/board_fixtures.py [--elf ELF] [--elf-48200-v10 ELF] [--elf-48100-v11 ELF]
+                                          [--elf-48100-v10 ELF] [--out DIR]
                                           [--only BOARD[,BOARD..]] [--jobs N]
                                           [--summary FILE]
 
@@ -27,17 +28,22 @@ as on the board) with --board, the development pack's config page
     code 4); here it runs on (--board-limits warn) so the current is
     measured too, and the test fails instead.
 
-Firmwares: OpenSeplos's three builds on every board (48200-v11, the
-default; 48200-v10; 48100, for the 48100 V10 and V11; src/board.rs), and
+Firmwares: OpenSeplos's four builds on every board (48200-v11, the
+default; 48200-v10; 48100-v11; 48100-v10; src/board.rs), and
 Seplos's builds from firmware/ (local only, never in the repository;
 firmware/README.md). A local run fails without them; CI (CI set) has none
 and runs OpenSeplos only, directly from its vector table. --summary
 appends the matrix as a Markdown table (CI: the job summary).
 
-Needs: the engine and the venv (emulator/README.md), the three release ELFs:
+Needs: the engine and the venv (emulator/README.md), the four release ELFs:
     cargo build-fw --release
     cargo build-fw --release --features board-48200-v10 --target-dir target/48200-v10
-    cargo build-fw --release --features board-48100 --target-dir target/48100
+    cargo build-fw --release --features board-48100-v11 --target-dir target/48100-v11
+    cargo build-fw --release --features board-48100-v10 --target-dir target/48100-v10
+
+The 48100 builds differ only in the gain they use without a calibration
+page; LOST_PAGE runs them on a 48100 V10 whose page is gone (erased): the
+48100-v10 build reads true, the 48100-v11 build 1.6x.
 """
 import argparse
 import json
@@ -109,19 +115,24 @@ EXPECT = {
     ("48100-v11", "OpenSeplos 48200-v10"): 1.0,
     ("48200-v10", "OpenSeplos 48200-v10"): 1.0,
     ("48200-v11", "OpenSeplos 48200-v10"): 0.5,
-    # OpenSeplos's 48100 build divides by 10000 (both 48100s, the gain is
-    # the board's calibration): true on the 48100s and, by the same
-    # divisor, on a 48200 V10 (where it asks for at most 100 A), half on a
-    # 48200 V11
-    ("48100-v10", "OpenSeplos 48100"): 1.0,
-    ("48100-v11", "OpenSeplos 48100"): 1.0,
-    ("48200-v10", "OpenSeplos 48100"): 1.0,
-    ("48200-v11", "OpenSeplos 48100"): 0.5,
+    # OpenSeplos's 48100 builds divide by 10000 (the gain is the board's
+    # calibration): true on both 48100s and, by the same divisor, on a
+    # 48200 V10 (where they ask for at most 100 A), half on a 48200 V11
+    ("48100-v10", "OpenSeplos 48100-v11"): 1.0,
+    ("48100-v11", "OpenSeplos 48100-v11"): 1.0,
+    ("48200-v10", "OpenSeplos 48100-v11"): 1.0,
+    ("48200-v11", "OpenSeplos 48100-v11"): 0.5,
+    ("48100-v10", "OpenSeplos 48100-v10"): 1.0,
+    ("48100-v11", "OpenSeplos 48100-v10"): 1.0,
+    ("48200-v10", "OpenSeplos 48100-v10"): 1.0,
+    ("48200-v11", "OpenSeplos 48100-v10"): 0.5,
 }
-OPENSEPLOS = ("OpenSeplos 48200-v11", "OpenSeplos 48200-v10", "OpenSeplos 48100")
+OPENSEPLOS = ("OpenSeplos 48200-v11", "OpenSeplos 48200-v10", "OpenSeplos 48100-v11", "OpenSeplos 48100-v10")
 # The board each OpenSeplos build is made for (src/board.rs)
-OPENSEPLOS_FOR = {"OpenSeplos 48200-v11": ("48200-v11",), "OpenSeplos 48200-v10": ("48200-v10",),
-                  "OpenSeplos 48100": ("48100-v10", "48100-v11")}
+OPENSEPLOS_FOR = {f"OpenSeplos {b}": (b,) for b in ("48200-v11", "48200-v10", "48100-v11", "48100-v10")}
+# The calibration page lost (--cal-page erased) on a 48100 V10: the build's
+# default gain applies (48100-v10 6250 reads true, 48100-v11 10000 1.6x).
+LOST_PAGE = {("48100-v10", "OpenSeplos 48100-v10"): 1.0, ("48100-v10", "OpenSeplos 48100-v11"): 1.6}
 
 # (board, firmware) runs whose CAN 0x351 asks for more than the board
 # allows (the emulator's "BOARD LIMIT"), and why. Every other run must stay
@@ -164,8 +175,9 @@ def readings(ev_path):
     return out, steps, ccl, dcl
 
 
-def run_one(board, fw, path, a, out, env):
-    name = f"{board}__{fw}".replace(" ", "_").replace('"', "")
+def run_one(board, fw, path, a, out, env, lost=False):
+    """One run; lost: the board's calibration page erased (LOST_PAGE)."""
+    name = f"{board}__{fw}".replace(" ", "_").replace('"', "") + ("__lost_page" if lost else "")
     ev, log = os.path.join(out, f"{name}.jsonl"), os.path.join(out, f"{name}.log")
     for p in (ev, os.path.join(out, f"{name}.eeprom"), os.path.join(out, f"{name}.eeprom.ble.json")):
         if os.path.exists(p):
@@ -177,10 +189,12 @@ def run_one(board, fw, path, a, out, env):
            "--scenario-file", BATTERY, "--scenario", "reading", "--stop-ms", str(STOP_MS)]
     if a.seplos_bl:
         cmd += ["--seplos-bootloader", SEPLOS_BL]
+    if lost:
+        cmd += ["--cal-page", "erased"]
     t0 = time.time()
-    want = EXPECT[(board, fw)]
+    want = LOST_PAGE[(board, fw)] if lost else EXPECT[(board, fw)]
     info = {"factor": want, "amps": None, "ccl": None, "dcl": None, "breach": None}
-    if made_for(fw, board) and (want != 1.0 or (fw in OPENSEPLOS and (board, fw) in BREACH)):
+    if not lost and made_for(fw, board) and (want != 1.0 or (fw in OPENSEPLOS and (board, fw) in BREACH)):
         return board, fw, 0.0, False, f"FAIL  {fw} is made for {board} but EXPECT / BREACH say otherwise", info
     try:
         with open(log, "w") as f:
@@ -266,8 +280,9 @@ def main():
                                                 "kept when a run fails)")
     ap.add_argument("--elf-48200-v10", default=os.path.join(ROOT, "target", "48200-v10", "thumbv7m-none-eabi", "release", "openseplos"),
                     help="the --features board-48200-v10 build")
-    ap.add_argument("--elf-48100", default=os.path.join(ROOT, "target", "48100", "thumbv7m-none-eabi", "release", "openseplos"),
-                    help="the --features board-48100 build")
+    for b in ("48100-v11", "48100-v10"):
+        ap.add_argument(f"--elf-{b}", default=os.path.join(ROOT, "target", b, "thumbv7m-none-eabi", "release", "openseplos"),
+                        help=f"the --features board-{b} build")
     ap.add_argument("--summary", default=None, help="append the matrix to FILE as Markdown")
     ap.add_argument("--only", default=None, help="comma-separated boards")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
@@ -278,10 +293,12 @@ def main():
         sys.exit(f"missing {a.elf} (cargo build-fw --release)")
     if not os.path.exists(a.elf_48200_v10):
         sys.exit(f"missing {a.elf_48200_v10} (cargo build-fw --release --features board-48200-v10 --target-dir target/48200-v10)")
-    if not os.path.exists(a.elf_48100):
-        sys.exit(f"missing {a.elf_48100} (cargo build-fw --release --features board-48100 --target-dir target/48100)")
+    for b, e in (("48100-v11", a.elf_48100_v11), ("48100-v10", a.elf_48100_v10)):
+        if not os.path.exists(e):
+            sys.exit(f"missing {e} (cargo build-fw --release --features board-{b} --target-dir target/{b})")
     elfs = {"OpenSeplos 48200-v11": os.path.abspath(a.elf), "OpenSeplos 48200-v10": os.path.abspath(a.elf_48200_v10),
-            "OpenSeplos 48100": os.path.abspath(a.elf_48100)}
+            "OpenSeplos 48100-v11": os.path.abspath(a.elf_48100_v11),
+            "OpenSeplos 48100-v10": os.path.abspath(a.elf_48100_v10)}
     a.seplos_bl = os.path.exists(SEPLOS_BL)
     missing = [] if a.seplos_bl else [SEPLOS_BL]
     missing += [os.path.join(FW, f) for f, _ in SEPLOS.values() if not os.path.exists(os.path.join(FW, f))]
@@ -302,20 +319,31 @@ def main():
                 jobs.append((board, fw, elfs[fw]))
             elif os.path.exists(os.path.join(FW, SEPLOS[fw][0])):
                 jobs.append((board, fw, os.path.join(FW, SEPLOS[fw][0])))
+        jobs += [(board, fw, elfs[fw], True) for (b, fw) in LOST_PAGE if b == board]
     out = os.path.abspath(a.out) if a.out else tempfile.mkdtemp(prefix="board_fixtures.")
     os.makedirs(out, exist_ok=True)
     # the engine: LIBUNICORN_PATH, or the one emulator/engine/build.sh built (CI)
     env = dict(os.environ, LIBUNICORN_PATH=os.environ.get("LIBUNICORN_PATH", os.path.join(EMU, "engine", "build", "lib")))
     failed = 0
-    results = {}
+    results, lost_results = {}, {}
     with ThreadPoolExecutor(max_workers=a.jobs) as pool:
-        for board, fw, dt, ok, res, info in pool.map(lambda j: run_one(*j, a, out, env), jobs):
+        for j, (board, fw, dt, ok, res, info) in zip(jobs, pool.map(
+                lambda j: run_one(*j[:3], a, out, env, lost=len(j) > 3), jobs)):
             failed += not ok
-            results[(board, fw)] = (ok, res, info)
-            print(f"{board:10s} {fw:22s} {dt:6.1f} s  {res}", flush=True)
+            lost = len(j) > 3
+            (lost_results if lost else results)[(board, fw)] = (ok, res, info)
+            print(f"{board:10s} {fw + (' (page lost)' if lost else ''):33s} {dt:6.1f} s  {res}", flush=True)
     if a.summary:
         write_summary(a.summary, sel, [fw for fw in [*OPENSEPLOS, *SEPLOS]
                                        if any((b, fw) in results for b in sel)], results)
+        if lost_results:
+            with open(a.summary, "a") as f:
+                f.write("**The calibration page lost** (erased; the build's default gain applies):\n\n"
+                        "| Board | Firmware | Reads (+40 A) |\n|---|---|---|\n")
+                for (b, fw), (ok, res, info) in sorted(lost_results.items()):
+                    cell = f"{info['amps']:+.2f} A ({info['factor']:g}×)" if ok else "❌ " + res[6:]
+                    f.write(f"| {b} | {fw} | {cell} |\n")
+                f.write("\n")
     if ci and missing:
         print("SKIP (CI): without " + ", ".join(os.path.basename(m) for m in missing))
     print(f"logs: {out}")

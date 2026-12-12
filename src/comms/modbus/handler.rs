@@ -1176,7 +1176,7 @@ mod tests {
     /// FC10 0x1300 as C 0x0801235A: n > 1 saves, n = 1 does not, a bad
     /// range answers 02 and still saves, rt+0xDC bit3 answers 06.
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn fc10_1300_config_write() {
         let mut rt = zeroed_runtime();
         rt.full_capacity_ah100 = 18000;
@@ -1310,7 +1310,7 @@ mod tests {
 
     /// 0x150D-0x150F calibrations and 0x151B.
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn fc10_calibrations_and_parameter_reset() {
         let mut rt = zeroed_runtime();
         rt.current_raw = -12;

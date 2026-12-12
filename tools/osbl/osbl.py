@@ -53,7 +53,7 @@ writes).
         are named openseplos[-installer]-<version>-<build>-<board>; the version
         (Cargo.toml) and the bootloader's are in manifest.json and at the
         top of README.md. --board 48200-v11 (the default) / 48200-v10 /
-        48100 builds (or names, with --no-build) that board's images
+        48100-v11 / 48100-v10 builds (or names, with --no-build) that board's images
         (--features board-<board>, src/board.rs). No Seplos
         bytes: the installer identifies the Seplos bootloader by CRC and
         patches it on the pack.
@@ -548,7 +548,7 @@ def pack(args):
     version = fw_version()
     elfs = {}
     board = args.get("--board", "48200-v11")
-    boards = ("48200-v11", "48200-v10", "48100")
+    boards = ("48200-v11", "48200-v10", "48100-v11", "48100-v10")
     if board not in boards:
         raise SystemExit(f"--board {board!r}: one of {', '.join(boards)} (src/board.rs)")
     tag = f"{version}-{build_id}-{board}"

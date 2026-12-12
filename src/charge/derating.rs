@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn test_derating_curve_below_all() {
         // Below first threshold: returns first factor scaled to 200 range
         // 1000 * 200 / 1000 = 200
@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn test_derating_curve_high_capacity_full() {
         // Below 4080mV: full current, 1000 * 200 / 1000 = 200
         assert_eq!(interpolate_derating_curve(4000, &DERATING_CURVE_LI_ION), 200);
@@ -341,7 +341,7 @@ mod tests {
     /// capacity (100 / 200 / 290 Ah: 100 / 200 / 290 A full), the
     /// configured current only with no capacity.
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn backstop_shape() {
         for (ah100, full) in [(10_000u16, 1000u32), (20_000, 2000), (29_000, 2900)] {
             let b = ChargeCurve::backstop(3535, ah100, 1800);

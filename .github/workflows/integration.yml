@@ -71,7 +71,8 @@ jobs:
         run: |
           env -u DEFMT_LOG cargo build-fw --release
           env -u DEFMT_LOG cargo build-fw --release --features board-48200-v10 --target-dir target/48200-v10
-          env -u DEFMT_LOG cargo build-fw --release --features board-48100 --target-dir target/48100
+          env -u DEFMT_LOG cargo build-fw --release --features board-48100-v11 --target-dir target/48100-v11
+          env -u DEFMT_LOG cargo build-fw --release --features board-48100-v10 --target-dir target/48100-v10
           python3 tools/osbl/osbl.py build
           python3 tools/mkimage.py target/thumbv7m-none-eabi/release/openseplos target/openseplos.ehex
       - name: Boot scenarios
@@ -86,7 +87,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 emulator/ci/fault_scenarios.py --out fault-logs
       # The four board fixtures (boards/): the current OpenSeplos's three
-      # builds (48200-v11, 48200-v10, 48100) read on each and the CCL/DCL they send against
+      # builds (one per board) read on each and the CCL/DCL they send against
       # the board's limits, as a matrix in the job summary (Seplos's builds
       # and bootloader are local only).
       - name: Board fixtures

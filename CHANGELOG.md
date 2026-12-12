@@ -4,6 +4,22 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
+## 2.2.2
+
+Firmware 2.2.2, OpenSeplos bootloader 1.1.0 (unchanged). Four builds, one
+per board: `48200-v11`, `48200-v10`, `48100-v11` and `48100-v10`.
+
+- **The 48100 V10 has its own build** (`board-48100-v10`,
+  `openseplos-2.2.2-48100-v10.ehex`, `openseplos-installer-2.2.2-48100-v10.zip`),
+  and the 48100 V11's is `48100-v11` (`board-48100-v11`; 2.2.1's single
+  `48100` build). They differ only in the gain used without a calibration
+  page: 6250 on the V10 (Seplos's V1.18b V10 default), 10000 on the V11.
+  With the factory page both read the board true; without it the
+  48100-v11 build reads a 48100 V10 1.6x (`emulator/ci/board_fixtures.py`,
+  the lost-page runs).
+- The version flags (Modbus 0xA00F): bit 1 a V10 board's build, bit 2 a
+  48100 build; both the 48100-v10. A 2.2.1 48100 build shows as 48100-v11.
+
 ## 2.2.1
 
 Firmware 2.2.1, OpenSeplos bootloader 1.1.0 (unchanged). The builds, their

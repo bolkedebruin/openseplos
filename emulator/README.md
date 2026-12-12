@@ -254,13 +254,12 @@ brings to that, apart from the build: a JSON file in the repository's
 `boards/`, checked against `boards/board.schema.json` (JSON Schema 2020-12;
 `board.py` checks it at load, `python3 board.py [FILE..]` by hand). The
 firmware build reads the same files (`build.rs`, `src/board.rs`: each build
-from the files whose `openseplos_build` names it; the 48100 build from both
-48100 files, which must agree on what the firmware uses):
+from the file whose `openseplos_build` names it):
 
 | Field | What |
 |---|---|
-| `openseplos_build` | the OpenSeplos build for the board: `48200-v11`, `48200-v10`, `48100` (both 48100 revisions) |
-| `default_current_gain` | the gain the firmware uses without a calibration page (Seplos's current build for the board: 20000, 23800, 10000) |
+| `openseplos_build` | the OpenSeplos build for the board: its name (`48200-v11`, `48200-v10`, `48100-v11`, `48100-v10`) |
+| `default_current_gain` | the gain the firmware uses without a calibration page (48200 V11 20000, V10 23800; 48100 V11 10000, V10 6250) |
 | `rated_current_a` | the board's rated current: the most DCL (CAN 0x351) and the configured discharge request may be (firmware and `--board-limits`) |
 | `max_charge_current_a` | the most the board may be charged with: the most CCL and the configured charge request may be, the top of C's charge curve (firmware and `--board-limits`); 100 A on the 48100, 200 A on the 48200 |
 | `rated_capacity_ah` | the factory's default capacity, for the config page (cfg+0xB0/0xB2) when `--config` sets none |

@@ -427,9 +427,9 @@ def detect(link):
     s["build"] = hdr[16:24].decode("ascii", "replace").strip() if hdr else "?"
     v = read_input(link, 0xA00C, 4)  # the version, since 2.0.0 (older builds: 0)
     v = struct.unpack(">4H", v) if v else (0, 0, 0, 0)
-    # flags: bit 0 a pre-release, bit 1 the 48200-v10 build, bit 2 the 48100 build;
-    # neither the 48200-v11 (src/board.rs)
-    board = ('48100' if v[3] & 4 else '48200-v10' if v[3] & 2 else '48200-v11')
+    # flags: bit 0 a pre-release, bit 1 a V10 board's build, bit 2 a 48100
+    # build (both: 48100-v10; neither: 48200-v11) (src/board.rs)
+    board = (('48100-v10' if v[3] & 2 else '48100-v11') if v[3] & 4 else '48200-v10' if v[3] & 2 else '48200-v11')
     s["version"] = (f"{v[0]}.{v[1]}.{v[2]}{'-pre' if v[3] & 1 else ''} {board}"
                     if any(v[:3]) else None)
     s["board"] = board if any(v[:3]) else None

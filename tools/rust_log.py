@@ -55,7 +55,7 @@ def version(b):
         return None
     if (major, minor, patch) == (0, 0, 0):
         return None
-    board = ('48100' if flags & 4 else '48200-v10' if flags & 2 else '48200-v11')
+    board = (('48100-v10' if flags & 2 else '48100-v11') if flags & 4 else '48200-v10' if flags & 2 else '48200-v11')
     return f"{major}.{minor}.{patch}" + ("-pre" if flags & 1 else "") + " " + board
 
 

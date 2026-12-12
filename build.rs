@@ -33,12 +33,12 @@ fn main() {
 /// The board the build is for (`src/board.rs`): one build per name in the
 /// board files' "openseplos_build" (boards/*.json, the schema
 /// boards/board.schema.json; the emulator reads the same files). No board
-/// feature, or `board-48200-v11`: the 48200 V11; `board-48200-v10`: the
-/// 48200 V10; `board-48100`: the 48100, V10 and V11 alike. The files a
-/// build serves must agree on what the firmware uses; the constants go to
-/// OUT_DIR/board.rs.
+/// feature, or `board-48200-v11`: the 48200 V11; `board-48200-v10`,
+/// `board-48100-v11`, `board-48100-v10`: the board of that name. The files
+/// a build serves must agree on what the firmware uses; the constants go
+/// to OUT_DIR/board.rs.
 fn board() {
-    let chosen: Vec<&str> = ["48200-v11", "48200-v10", "48100"]
+    let chosen: Vec<&str> = ["48200-v11", "48200-v10", "48100-v11", "48100-v10"]
         .into_iter()
         .filter(|b| std::env::var_os(format!("CARGO_FEATURE_BOARD_{}", b.replace('-', "_").to_uppercase())).is_some())
         .collect();

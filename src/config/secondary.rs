@@ -305,7 +305,7 @@ mod tests {
 
     /// Calibrations as C computes them (the development pack's page as start).
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn calibrations_like_c() {
         let mut blk = SECONDARY_DEFAULTS;
         blk[0x22..0x24].copy_from_slice(&25364u16.to_le_bytes());
@@ -338,7 +338,7 @@ mod tests {
     /// Repeated calibrations stop at the bounds: 0x150F at +50 mV a round,
     /// 0x150E at +10 %, 0x150D with 2 A flowing each time.
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn repeated_calibrations_are_bounded() {
         let mut blk = SECONDARY_DEFAULTS;
         let mut rounds = 0;
@@ -391,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
+    #[cfg_attr(any(feature = "board-48100-v11", feature = "board-48100-v10"), ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn defaults_match_c_firmware_bytes() {
         // Spot-check against the V1.43l dump of 0x0801E540 (V10: V1.18c's,
         // gain 23800 = 0x5CF8).
