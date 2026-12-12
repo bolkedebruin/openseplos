@@ -1,0 +1,11 @@
+{
+  "$schema": "board.schema.json",
+  "name": "48200-v11",
+  "description": "Seplos BMS 3.0 16S 200 A, V11 (2 shunts between the terminals), the development pack's board. Gain: the builds' default (the development pack's factory calibration: 25364).",
+  "rated_current_a": 200,
+  "rated_capacity_ah": 200,
+  "current_divisor": 5000,
+  "current_sense": {"counts_per_10ma": 0.25},
+  "calibration": {"current_gain": 20000, "current_offset": 0, "model": "BMS16S200A-SP05B"},
+  "seplos_builds": ["c-48200-v1.30g-v11", "c-v1.43l", "c-v1.5d"]
+}

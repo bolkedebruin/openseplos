@@ -1,0 +1,12 @@
+{
+    "_comment": "Battery scenario for ci/board_fixtures.py (scenarios.py format, --scenario-file): the same current through the shunt on every board. Currents in 10 mA (+ = charge), cell voltages in mV, temperatures in 0.1 degC.",
+    "reading": {
+        "steps": [
+            {"duration_ms": 9000, "current_10ma": 0, "cell_voltages": 3300, "cell_temps": 250, "soc_permille": 600,
+             "label": "idle"},
+            {"duration_ms": 10000, "current_10ma": 4000, "label": "charge 40 A"},
+            {"duration_ms": 10000, "current_10ma": -4000, "label": "discharge 40 A"},
+            {"duration_ms": 11000, "current_10ma": 0, "label": "rest"}
+        ]
+    }
+}

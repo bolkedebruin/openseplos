@@ -31,6 +31,7 @@ from gdbstub import GDBStub
 from lcd_client import LcdClient
 from ble_module import BleModule
 import bxcan
+import board as boards
 
 from unicorn import *
 from unicorn.arm_const import *
@@ -2418,6 +2419,7 @@ class SeplosEmulator:
     """STM32F103VC emulator for Seplos BMS firmware."""
 
     stop_ms = None      # --stop-ms (set on the class by main, as vbat_path)
+    board = None        # --board: a board (board.py, boards/*.json; None: the defaults below)
     cal_gain = 5000     # --cal-gain: the calibration page's current gain
     cal_offset = 0      # --cal-offset: its current offset
     cal_page = "emu"    # --cal-page emu|erased|FILE
@@ -2431,6 +2433,9 @@ class SeplosEmulator:
         self.config_path = config_path
         self.firmware_path = hex_file  # Needed for defmt decoding (ELF path)
         self.bms_config = load_bms_config(config_path)
+        if self.board:
+            # --board: the board's rated capacity (cfg+0xB0/0xB2)
+            self.bms_config.setdefault("battery", {})["rated_capacity_ah"] = self.board["rated_capacity_ah"]
         self.battery = BatteryModel()
         self._periph_shadow = {}  # Fallback storage for unregistered MMIO reads
         self.display = CLIDisplay()
@@ -3827,6 +3832,9 @@ class SeplosEmulator:
         # reads this block first when scanning for a BMS.
         cfg2[0x28:0x28 + 20] = b"XZH-ElecTech Co.,Ltd"           # manufacturer
         cfg2[0x3C:0x3C + 17] = b"XZH16S100A-TEST01"              # model
+        if self.board and "model" in self.board["calibration"]:
+            # --board: the factory's model string
+            cfg2[0x3C:0x50] = self.board["calibration"]["model"].encode().ljust(20, b"\0")
         cfg2[0x50:0x50 + 22] = b"1500000000000000000000"         # serial
         # Checksum: ~sum - 1 of first 36 words, stored at word 36 (offset 0x90)
         checksum = 0
@@ -4885,12 +4893,19 @@ def main():
                         help="The scenario's current flows only through the MOSFETs the firmware has on "
                              "(charge: PA11 or PE13, discharge: PA10 or PD0); otherwise the current "
                              "sense reads 0, as on a pack whose FETs opened")
-    parser.add_argument("--fg-scale", type=float, default=1.0, metavar="F",
-                        help="Fuel gauge: raw current counts per 10 mA that flow (default 1.0)")
-    parser.add_argument("--cal-gain", type=int, default=5000, metavar="N",
+    parser.add_argument("--board", default=None, metavar="NAME|FILE",
+                        help="The board: a name in boards/ (%s) or a JSON file "
+                             "(boards/board.schema.json): its current sense (--fg-scale), its factory "
+                             "calibration (--cal-gain, --cal-offset, model string) and rated capacity. "
+                             "Without it: --fg-scale 1, --cal-gain 5000 (reads true on a /5000 build)"
+                             % ", ".join(boards.names()))
+    parser.add_argument("--fg-scale", type=float, default=None, metavar="F",
+                        help="Fuel gauge: raw current counts per 10 mA that flow (default 1.0, or "
+                             "the --board's)")
+    parser.add_argument("--cal-gain", type=int, default=None, metavar="N",
                         help="Calibration page (0x0803F000) current gain at +0x22 (default 5000: "
-                             "unity for a /5000 build)")
-    parser.add_argument("--cal-offset", type=int, default=0, metavar="N",
+                             "unity for a /5000 build; or the --board's)")
+    parser.add_argument("--cal-offset", type=int, default=None, metavar="N",
                         help="Calibration page current offset at +0x20 (default 0)")
     parser.add_argument("--cal-page", default="emu", metavar="emu|erased|FILE",
                         help="The calibration page 0x0803F000: emu (built here, --cal-gain/--cal-offset), "
@@ -4928,11 +4943,18 @@ def main():
     SeplosEmulator.stop_ms = args.stop_ms
     SeplosEmulator.clone_timer_ug = args.clone_timer_ug
     SeplosEmulator.fet_gating = args.fet_current
-    SeplosEmulator.cal_gain = args.cal_gain
-    SeplosEmulator.cal_offset = args.cal_offset
+    try:
+        board = boards.load(args.board) if args.board else None
+    except ValueError as e:
+        parser.error(str(e))
+    SeplosEmulator.board = board
+    cal = board["calibration"] if board else {}
+    SeplosEmulator.cal_gain = args.cal_gain if args.cal_gain is not None else cal.get("current_gain", 5000)
+    SeplosEmulator.cal_offset = args.cal_offset if args.cal_offset is not None else cal.get("current_offset", 0)
     SeplosEmulator.cal_page = args.cal_page
     SeplosEmulator.cfg_page = args.cfg_page
-    I2CFuelGauge.scale = args.fg_scale
+    I2CFuelGauge.scale = (args.fg_scale if args.fg_scale is not None
+                          else board["current_sense"]["counts_per_10ma"] if board else 1.0)
     emu = SeplosEmulator(args.firmware, trace=args.trace, verbose=args.verbose,
                          config_path=args.config, bootloader=args.seplos_bootloader,
                          marker=not args.no_marker, fw_profile=args.fw_profile, flash=flash)

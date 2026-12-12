@@ -240,17 +240,42 @@ board in `firmware/` (ignored by git; never commit them), more runs:
   answers.
 - Seplos's other BMS 3.0 builds run too, with the C heuristics but no
   fixed-address hooks (`FW_IMAGES`: 48100 V1.18b V10, V1.30g V11, V1.5D;
-  48200 V1.18b V10, V1.30g V11, "V1.50D V10"). The board's current sense
-  is set apart from the build: the firmware reads raw × gain ÷ divisor
-  (÷ 10000 in every 48100 build and the 48200 V10 builds, ÷ 5000 in the
-  48200 V11 builds), the gauge gives `--fg-scale` counts per 10 mA, and
-  the calibration page holds `--cal-gain`/`--cal-offset`. A board at its
-  factory gain: 48100 V10 `--fg-scale 1.6 --cal-gain 6250`, 48100 V11
-  `--fg-scale 1 --cal-gain 10000`, 48200 V10 `--fg-scale 0.42 --cal-gain
-  23800`, 48200 V11 `--fg-scale 0.25 --cal-gain 20000` (the default,
-  gain 5000 at scale 1, reads the same). `--cal-page erased` and
+  48200 V1.18b V10, V1.30g V11, "V1.50D V10"). `--cal-page erased` and
   `--cfg-page erased` start a build on its own defaults; `--cal-page FILE`
   and `--cfg-page FILE` load raw pages, e.g. one another build left.
+
+## Boards
+
+The firmware reads the current as raw × gain ÷ divisor: raw from the fuel
+gauge, gain (and offset) from the calibration page, the divisor built in
+(÷ 10000 in every 48100 build and the 48200 V10 builds, ÷ 5000 in the 48200
+V11 builds and OpenSeplos). A board is what the hardware brings to that,
+apart from the build: a JSON file checked against
+`boards/board.schema.json` (JSON Schema 2020-12; `board.py` checks it at
+load, `python3 board.py [FILE..]` by hand):
+
+| Field | What |
+|---|---|
+| `rated_current_a`, `rated_capacity_ah` | the board's rating; the capacity goes to the config page (cfg+0xB0/0xB2) |
+| `current_divisor` | the divisor of the Seplos builds made for the board |
+| `current_sense.counts_per_10ma` | the gauge's raw counts per 10 mA through the shunt (`--fg-scale`) |
+| `calibration.current_gain`, `.current_offset`, `.model` | the factory calibration page: +0x22, +0x20, the model string +0x3C (`--cal-gain`, `--cal-offset`) |
+| `seplos_builds` | the `FW_IMAGES` profiles of the Seplos builds that read the board true |
+
+`--board NAME` takes one from `boards/` (`48100-v10`, `48100-v11`,
+`48200-v10`, `48200-v11`, at the Seplos builds' default gains), `--board
+FILE` your own (e.g. your board's real gain). `--fg-scale`, `--cal-gain`
+and `--cal-offset` override the board's values. Without `--board`: scale 1,
+gain 5000, reads true on a ÷ 5000 build.
+
+`ci/board_fixtures.py` runs every board with OpenSeplos and the Seplos builds
+that matter for it (the board's own, the cross-flashes), +40 A and -40 A,
+and checks the current each reports over Modbus against its expected
+factor: 1× on the board's own builds, 2× for a 48200 V10 under a ÷ 5000
+build (Seplos's "double current"), 2× for OpenSeplos on all but the 48200
+V11 until the board profile (TODO.md). Locally every run starts through the
+Seplos bootloader and needs Seplos's builds in `firmware/`
+(`firmware/README.md`); CI runs OpenSeplos only.
 
 ## Runtime state
 

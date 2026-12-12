@@ -83,6 +83,11 @@ jobs:
       - name: Fault scenarios
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 emulator/ci/fault_scenarios.py --out fault-logs
+      # The four board fixtures (emulator/boards/): the current OpenSeplos
+      # reads on each (Seplos's builds and bootloader are local only).
+      - name: Board fixtures
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 emulator/ci/board_fixtures.py --out board-logs
       - name: Upload the boot logs
         if: failure()
         uses: actions/upload-artifact@v7
