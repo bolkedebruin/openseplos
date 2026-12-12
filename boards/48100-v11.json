@@ -1,12 +1,14 @@
 {
   "$schema": "board.schema.json",
   "name": "48100-v11",
+  "openseplos_build": "48100",
   "description": "Seplos BMS 3.0 16S 100 A, V11 (2 shunts between the terminals). Gain: the V1.30g V11 and later builds' default (no real 48100 calibration page read). Model: the 48200's pattern, not seen on a real 48100.",
   "rated_current_a": 100,
   "max_charge_current_a": 100,
   "rated_capacity_ah": 100,
   "current_temp_coefficient": 6,
   "current_divisor": 10000,
+  "default_current_gain": 10000,
   "current_sense": {
     "counts_per_10ma": 1.0
   },

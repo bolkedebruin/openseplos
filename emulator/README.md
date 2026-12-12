@@ -253,11 +253,14 @@ V11 builds and OpenSeplos's default build). A board is what the hardware
 brings to that, apart from the build: a JSON file in the repository's
 `boards/`, checked against `boards/board.schema.json` (JSON Schema 2020-12;
 `board.py` checks it at load, `python3 board.py [FILE..]` by hand). The
-firmware build reads the same files (`build.rs`, `src/board.rs`: the
-default build `48200-v11.json`, `--features v10` `48200-v10.json`):
+firmware build reads the same files (`build.rs`, `src/board.rs`: each build
+from the files whose `openseplos_build` names it; the 48100 build from both
+48100 files, which must agree on what the firmware uses):
 
 | Field | What |
 |---|---|
+| `openseplos_build` | the OpenSeplos build for the board: `48200-v11`, `48200-v10`, `48100` (both 48100 revisions) |
+| `default_current_gain` | the gain the firmware uses without a calibration page (Seplos's current build for the board: 20000, 23800, 10000) |
 | `rated_current_a` | the board's rated current: the most DCL (CAN 0x351) and the configured discharge request may be (firmware and `--board-limits`) |
 | `max_charge_current_a` | the most the board may be charged with: the most CCL and the configured charge request may be, the top of C's charge curve (firmware and `--board-limits`); 100 A on the 48100, 200 A on the 48200 |
 | `rated_capacity_ah` | the factory's default capacity, for the config page (cfg+0xB0/0xB2) when `--config` sets none |
@@ -280,15 +283,14 @@ with `error` (the default), ends the run with exit code 4; `warn` logs
 only, `off` checks nothing. E.g. a build for the 200 A board with a config
 of 180 A on `--board 48100-v11` stops at its first 0x351.
 
-`ci/board_fixtures.py` runs every board with OpenSeplos's two builds (the
-default, for the 48200 V11, and `--features v10`, for the 48200 V10; it
-needs both ELFs, the second from `cargo build-fw --release --features v10
---target-dir target/v10`) and the Seplos builds that matter for it (the
+`ci/board_fixtures.py` runs every board with OpenSeplos's three builds
+(48200-v11, 48200-v10, 48100; their ELFs from `cargo build-fw --release`,
+`... --features board-48200-v10 --target-dir target/48200-v10`, `...
+--features board-48100 --target-dir target/48100`) and the Seplos builds that matter for it (the
 board's own, the cross-flashes), +40 A and -40 A, and checks the current
 each reports over Modbus against its expected factor: 1× on the board's own
 builds, 2× for a 48200 V10 under a ÷ 5000 build (Seplos's "double
-current"), 0.5× for a 48200 V11 under a ÷ 10000 build, 2× for the default
-OpenSeplos build on the 48100s until the board profile (TODO.md). Every run
+current"), 0.5× for a 48200 V11 under a ÷ 10000 build. Every run
 uses the development pack's config page (`testdata/pack_config_page.bin`,
 180 A charge and discharge request) and the board limits: a build made for
 the board must stay within them; OpenSeplos's builds (for the 200 A board)

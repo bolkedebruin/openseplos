@@ -50,11 +50,11 @@ writes).
         target/openseplos-installer/): both .ehex images, slot_a.bin,
         slot_b.bin, stage0.bin, the driver and blupdate.py, the ELFs (elf/,
         for the log), manifest.json, README.md and SHA256SUMS. The images
-        are named openseplos[-installer]-<version>-<build>[-v10]; the version
+        are named openseplos[-installer]-<version>-<build>-<board>; the version
         (Cargo.toml) and the bootloader's are in manifest.json and at the
-        top of README.md. --board "48200 V10" / "48100" builds (or names,
-        with --no-build) that board's images (--features v10 /
-        board-48100, src/board.rs); the default is "48200 V11". No Seplos
+        top of README.md. --board 48200-v11 (the default) / 48200-v10 /
+        48100 builds (or names, with --no-build) that board's images
+        (--features board-<board>, src/board.rs). No Seplos
         bytes: the installer identifies the Seplos bootloader by CRC and
         patches it on the pack.
 """
@@ -547,13 +547,13 @@ def pack(args):
         print("WARNING: the tree has changes: the images are not a commit's (build id with '+')")
     version = fw_version()
     elfs = {}
-    board = args.get("--board", "48200 V11")
-    feature = {"48200 V11": (), "48200 V10": ("v10",), "48100": ("board-48100",)}
-    if board not in feature:
-        raise SystemExit(f"--board {board!r}: one of {', '.join(map(repr, feature))} (src/board.rs)")
-    v10 = feature[board]
-    tag = f"{version}-{build_id}" + {"48200 V11": "", "48200 V10": "-v10", "48100": "-48100"}[board]
-    for name, feats, opt in (("normal", v10, "--normal-elf"), ("installer", ("stage0-install",) + v10, "--installer-elf")):
+    board = args.get("--board", "48200-v11")
+    boards = ("48200-v11", "48200-v10", "48100")
+    if board not in boards:
+        raise SystemExit(f"--board {board!r}: one of {', '.join(boards)} (src/board.rs)")
+    tag = f"{version}-{build_id}-{board}"
+    feat = (f"board-{board}",)
+    for name, feats, opt in (("normal", feat, "--normal-elf"), ("installer", ("stage0-install",) + feat, "--installer-elf")):
         if opt in args:
             src = args[opt]
         elif "--no-build" in args:

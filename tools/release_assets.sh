@@ -63,21 +63,18 @@ fi
 rm -rf "$OUT"
 mkdir -p "$ASSETS" "$OUT/elf"
 
-# --- The firmware: default, bank-can, c-limits, v10 (the 48200 V10 board),
-# board-48100 (the 48100, src/board.rs); the installer image for each board ---
-for v in default bank-can c-limits v10 board-48100 stage0-install stage0-install,v10 stage0-install,board-48100; do
-    if [ "$v" = default ]; then
-        cargo build-fw --release
-    else
-        cargo build-fw --release --features "$v"
-    fi
+# --- The firmware: one build per board (src/board.rs: 48200-v11, 48200-v10,
+# 48100), each with its installer image; the variants bank-can and c-limits
+# of the 48200-v11 build. Every file names its board. ---------------------------
+for v in board-48200-v11 board-48200-v10 board-48100 \
+         board-48200-v11,bank-can board-48200-v11,c-limits \
+         board-48200-v11,stage0-install board-48200-v10,stage0-install board-48100,stage0-install; do
+    cargo build-fw --release --features "$v"
+    board="${v%%,*}"; board="${board#board-}"
     case "$v" in
-        default) name="openseplos-$VERSION" ;;
-        stage0-install) name="openseplos-installer-$VERSION" ;;
-        stage0-install,v10) name="openseplos-installer-$VERSION-v10" ;;
-        stage0-install,board-48100) name="openseplos-installer-$VERSION-48100" ;;
-        board-48100) name="openseplos-$VERSION-48100" ;;
-        *) name="openseplos-$VERSION-$v" ;;
+        *,stage0-install) name="openseplos-installer-$VERSION-$board" ;;
+        *,*) name="openseplos-$VERSION-$board-${v#*,}" ;;
+        *) name="openseplos-$VERSION-$board" ;;
     esac
     cp target/thumbv7m-none-eabi/release/openseplos "$OUT/elf/$name.elf"
 done
@@ -115,7 +112,8 @@ done
 [ "$over" = 0 ] || exit 1
 
 # --- Update images (the installer image goes only into the pack) -------------
-for name in "openseplos-$VERSION" "openseplos-$VERSION-bank-can" "openseplos-$VERSION-c-limits" "openseplos-$VERSION-v10" "openseplos-$VERSION-48100"; do
+for name in "openseplos-$VERSION-48200-v11" "openseplos-$VERSION-48200-v10" "openseplos-$VERSION-48100" \
+            "openseplos-$VERSION-48200-v11-bank-can" "openseplos-$VERSION-48200-v11-c-limits"; do
     python3 tools/mkimage.py "$OUT/elf/$name.elf" "$ASSETS/$name.ehex"
     cp "$OUT/elf/$name.elf" "$ASSETS/$name.elf"
 done
@@ -131,14 +129,10 @@ for f in slot_a slot_b stage0; do
     cp "target/osbl/$f.elf" "$ASSETS/openseplos-bootloader-$BL_VERSION-$f.elf"
 done
 
-# --- The installer packs: one per board (48200 V11, 48200 V10, 48100) -------
-for sfx in "" -v10 -48100; do
+# --- The installer packs: one per board (48200-v11, 48200-v10, 48100) -------
+for board in 48200-v11 48200-v10 48100; do
+    sfx="-$board"
     PACK="$OUT/openseplos-installer-$VERSION$sfx"
-    case "$sfx" in
-        -v10) board="48200 V10" ;;
-        -48100) board="48100" ;;
-        *) board="48200 V11" ;;
-    esac
     python3 tools/osbl/osbl.py pack --no-build --out "$PACK" --board "$board" \
         --normal-elf "$OUT/elf/openseplos-$VERSION$sfx.elf" \
         --installer-elf "$OUT/elf/openseplos-installer-$VERSION$sfx.elf"
@@ -161,10 +155,10 @@ REPO="${GITHUB_REPOSITORY:-bolkedebruin/openseplos}"
 TAG="${RELEASE_TAG:-v$VERSION}"
 PREV="$(git describe --tags --abbrev=0 --match 'v*.*.*' HEAD^ 2>/dev/null || true)"
 {
-    echo "OpenSeplos $VERSION (build $BUILD), the firmware for the Seplos BMS 3.0 48200 board (hardware V11), with the OpenSeplos bootloader $BL_VERSION."
+    echo "OpenSeplos $VERSION (build $BUILD), the firmware for the Seplos BMS 3.0 16S boards (48200 V11, 48200 V10, 48100; one build per board), with the OpenSeplos bootloader $BL_VERSION."
     echo
     echo "> [!WARNING]"
-    echo "> **Experimental firmware for a device that protects a battery.** A firmware bug, a wrong setting or an interrupted update can disable that protection and can lead to fire, damage or injury. **One build per board** (48200 V11, 48200 V10, 48100): the wrong one reads the current 2x or 0.5x and can ask the inverter for more than the board takes; only the 48200 V11 build has run on a real pack. Update only an idle pack, with independent protection (fuses, breakers, the inverter's own limits) and a way to recover a pack that does not start. Read the [Safety](https://github.com/$REPO/blob/$TAG/README.md#safety) and [Flashing](https://github.com/$REPO/blob/$TAG/README.md#flashing) sections of the README and the installer's [README](https://github.com/$REPO/blob/$TAG/tools/osbl/pack_readme.md) first. Provided as is, without warranty (MIT)."
+    echo "> **Experimental firmware for a device that protects a battery.** A firmware bug, a wrong setting or an interrupted update can disable that protection and can lead to fire, damage or injury. **One build per board** (48200-v11, 48200-v10, 48100; every file names its board): the wrong one reads the current 2x or 0.5x and can ask the inverter for more than the board takes; only the 48200 V11 build has run on a real pack. Update only an idle pack, with independent protection (fuses, breakers, the inverter's own limits) and a way to recover a pack that does not start. Read the [Safety](https://github.com/$REPO/blob/$TAG/README.md#safety) and [Flashing](https://github.com/$REPO/blob/$TAG/README.md#flashing) sections of the README and the installer's [README](https://github.com/$REPO/blob/$TAG/tools/osbl/pack_readme.md) first. Provided as is, without warranty (MIT)."
     changes="$(awk -v v="## $VERSION" '$0 == v { on = 1; next } on && /^## / { exit } on' CHANGELOG.md 2>/dev/null || true)"
     if [ -n "$changes" ]; then
         echo
@@ -176,14 +170,12 @@ PREV="$(git describe --tags --abbrev=0 --match 'v*.*.*' HEAD^ 2>/dev/null || tru
     echo
     echo "| File | What |"
     echo "|---|---|"
-    echo "| \`openseplos-installer-$VERSION.zip\` | **Start here** for a pack that runs the Seplos firmware, on a 48200 **V11** board (made from October 2023; 2 shunts between the terminals): the installer pack (\`install_openseplos.py\`, its README, the images, the bootloader, the ELFs, its own SHA256SUMS). Moves the pack to OpenSeplos and the OpenSeplos bootloader over RS485. |"
-    echo "| \`openseplos-$VERSION.ehex\` | The firmware update image (default build: the DVCC limits, bank link on RS485), for the Seplos bootloader protocol (UpdateBMS, \`fwupdate.py\`) on a pack that runs OpenSeplos. |"
-    echo "| \`openseplos-$VERSION-bank-can.ehex\` | The same with the bank's pack-to-pack link on CAN2 instead of RS485. |"
-    echo "| \`openseplos-installer-$VERSION-v10.zip\` | The same for a 48200 **V10** board (made before October 2023; 8 shunts beside the terminals). |"
-    echo "| \`openseplos-installer-$VERSION-48100.zip\` | The same for a **48100** (100 A) board, V10 or V11. The wrong pack reads the current 2x or 0.5x, or asks the inverter for more than a 48100 takes. |"
-    echo "| \`openseplos-$VERSION-c-limits.ehex\` | The same sending the C firmware's CVL/CCL/DCL (parity runs). |"
-    echo "| \`openseplos-$VERSION-v10.ehex\` | The default build for a 48200 V10 board (the current read as Seplos's V10 builds do). |"
-    echo "| \`openseplos-$VERSION-48100.ehex\` | The default build for a 48100 board (100 A charge and discharge, the current read as Seplos's 48100 builds do). |"
+    echo "| \`openseplos-installer-$VERSION-48200-v11.zip\` | **Start here** for a pack that runs the Seplos firmware, on a **48200 V11** (200 A, made from October 2023; 2 shunts between the terminals): the installer pack (\`install_openseplos.py\`, its README, the images, the bootloader, the ELFs, its own SHA256SUMS). Moves the pack to OpenSeplos and the OpenSeplos bootloader over RS485. |"
+    echo "| \`openseplos-installer-$VERSION-48200-v10.zip\` | The same for a **48200 V10** (200 A, made before October 2023; 8 shunts beside the terminals). |"
+    echo "| \`openseplos-installer-$VERSION-48100.zip\` | The same for a **48100** (100 A), V10 or V11: one build for both. |"
+    echo "| \`openseplos-$VERSION-48200-v11.ehex\`, \`-48200-v10.ehex\`, \`-48100.ehex\` | The firmware update image for each board (the DVCC limits, bank link on RS485), for the Seplos bootloader protocol (UpdateBMS, \`fwupdate.py\`) on a pack that runs OpenSeplos. The wrong board's image reads the current 2x or 0.5x and can ask the inverter for more than the board takes; \`install_openseplos.py\` refuses a pack for another board's build. |"
+    echo "| \`openseplos-$VERSION-48200-v11-bank-can.ehex\` | The 48200-v11 build with the bank's pack-to-pack link on CAN2 instead of RS485. |"
+    echo "| \`openseplos-$VERSION-48200-v11-c-limits.ehex\` | The 48200-v11 build sending the C firmware's CVL/CCL/DCL (parity runs). |"
     echo "| \`openseplos-$VERSION*.elf\` | The ELF of each image: keep the one you flash, the firmware's log (\`tools/rust_log.py\`, Home Assistant) is decoded with it. |"
     echo "| \`openseplos-bootloader-$BL_VERSION-slot_a.bin\`, \`-slot_b.bin\` | The OpenSeplos bootloader, one image per slot (image + trailer), for \`tools/blupdate.py send\` on a pack that has it. |"
     echo "| \`openseplos-bootloader-$BL_VERSION-stage0.bin\` | Stage 0 (installed once by the installer). |"

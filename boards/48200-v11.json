@@ -1,12 +1,14 @@
 {
   "$schema": "board.schema.json",
   "name": "48200-v11",
+  "openseplos_build": "48200-v11",
   "description": "Seplos BMS 3.0 16S 200 A, V11 (2 shunts between the terminals), the development pack's board. Gain: the builds' default (the development pack's factory calibration: 25364).",
   "rated_current_a": 200,
   "max_charge_current_a": 200,
   "rated_capacity_ah": 200,
   "current_temp_coefficient": 8,
   "current_divisor": 5000,
+  "default_current_gain": 20000,
   "current_sense": {
     "counts_per_10ma": 0.25
   },

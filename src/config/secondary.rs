@@ -372,7 +372,7 @@ mod tests {
         // Zero: the offset is the raw reading, at most 2 A worth.
         // V11: gain 20000 / 5000, 1 count = 40 mA, 50 counts = 2.00 A; V10:
         // 23800 / 10000, 23.8 mA, 84 counts = 1.99 A.
-        let max = if crate::board::IS_V10 { 84 } else { 50 };
+        let max = if crate::board::IS_48200_V10 { 84 } else { 50 };
         let mut blk = SECONDARY_DEFAULTS;
         blk = zero_current(&blk, max).unwrap();
         assert!(zero_current(&blk, max + 1).is_none());
@@ -395,7 +395,7 @@ mod tests {
     fn defaults_match_c_firmware_bytes() {
         // Spot-check against the V1.43l dump of 0x0801E540 (V10: V1.18c's,
         // gain 23800 = 0x5CF8).
-        let gain: [u8; 2] = if crate::board::IS_V10 { [0xF8, 0x5C] } else { [0x20, 0x4E] };
+        let gain: [u8; 2] = if crate::board::IS_48200_V10 { [0xF8, 0x5C] } else { [0x20, 0x4E] };
         assert_eq!(&SECONDARY_DEFAULTS[0x20..0x28], &[0, 0, gain[0], gain[1], 0, 0, 0x10, 0x27]);
         assert_eq!(SECONDARY_DEFAULTS[0x3C], b'X');
         assert_eq!(SECONDARY_DEFAULTS[0x50], b'1');

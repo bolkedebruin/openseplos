@@ -4,6 +4,31 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
+## 2.2.1
+
+Firmware 2.2.1, OpenSeplos bootloader 1.1.0 (unchanged). The builds, their
+files and the tools are named after the board, the same everywhere; the
+firmware's behavior is 2.2.0's.
+
+- **Names.** Three builds: `48200-v11`, `48200-v10` and `48100` (the
+  48100 V10 and V11 alike). The cargo features are `board-48200-v11` (also
+  the build without a board feature), `board-48200-v10` (was `v10`) and
+  `board-48100`. Every release file carries its board:
+  `openseplos-2.2.1-48200-v11.ehex`, `-48200-v10.ehex`, `-48100.ehex`,
+  `openseplos-installer-2.2.1-<board>.zip`; the variants are
+  `-48200-v11-bank-can` and `-48200-v11-c-limits`. In 2.2.0 the 48200 V11
+  files had no suffix and the 48200 V10's were `-v10`, which read as any
+  V10, the 48100 V10 included.
+- The boot log and the tools name the board after the version
+  ("OpenSeplos 2.2.1 48200-v11"; a 2.0-2.1 build shows as 48200-v11, which
+  it is).
+- `install_openseplos.py` stops when the pack runs OpenSeplos for another
+  board than the installer pack's; `--change-board` replaces a wrong build
+  on purpose.
+- The board files name their build (`openseplos_build`) and the gain the
+  firmware uses without a calibration page (`default_current_gain`); the
+  48100 build reads both 48100 files and checks they agree.
+
 ## 2.2.0
 
 Firmware 2.2.0, OpenSeplos bootloader 1.1.0 (unchanged). Three builds, one

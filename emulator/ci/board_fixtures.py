@@ -3,7 +3,7 @@
 the firmwares that run on them: the current each one reports for the same
 current through the shunt.
 
-    python3 emulator/ci/board_fixtures.py [--elf ELF] [--elf-v10 ELF] [--elf-48100 ELF] [--out DIR]
+    python3 emulator/ci/board_fixtures.py [--elf ELF] [--elf-48200-v10 ELF] [--elf-48100 ELF] [--out DIR]
                                           [--only BOARD[,BOARD..]] [--jobs N]
                                           [--summary FILE]
 
@@ -27,9 +27,8 @@ as on the board) with --board, the development pack's config page
     code 4); here it runs on (--board-limits warn) so the current is
     measured too, and the test fails instead.
 
-Firmwares: OpenSeplos's three builds on every board (the default, for the
-48200 V11, --features v10, for the 48200 V10, and --features board-48100,
-for the 48100 V10 and V11; src/board.rs), and
+Firmwares: OpenSeplos's three builds on every board (48200-v11, the
+default; 48200-v10; 48100, for the 48100 V10 and V11; src/board.rs), and
 Seplos's builds from firmware/ (local only, never in the repository;
 firmware/README.md). A local run fails without them; CI (CI set) has none
 and runs OpenSeplos only, directly from its vector table. --summary
@@ -37,7 +36,7 @@ appends the matrix as a Markdown table (CI: the job summary).
 
 Needs: the engine and the venv (emulator/README.md), the three release ELFs:
     cargo build-fw --release
-    cargo build-fw --release --features v10 --target-dir target/v10
+    cargo build-fw --release --features board-48200-v10 --target-dir target/48200-v10
     cargo build-fw --release --features board-48100 --target-dir target/48100
 """
 import argparse
@@ -99,17 +98,17 @@ EXPECT = {
     # OpenSeplos's default build divides by 5000: true on a 48200 V11 only.
     # The 48100s need the board profile (TODO.md, "A board profile with
     # automatic detection"); then these become 1.0
-    ("48100-v10", "OpenSeplos"): 2.0,
-    ("48100-v11", "OpenSeplos"): 2.0,
-    ("48200-v10", "OpenSeplos"): 2.0,
-    ("48200-v11", "OpenSeplos"): 1.0,
+    ("48100-v10", "OpenSeplos 48200-v11"): 2.0,
+    ("48100-v11", "OpenSeplos 48200-v11"): 2.0,
+    ("48200-v10", "OpenSeplos 48200-v11"): 2.0,
+    ("48200-v11", "OpenSeplos 48200-v11"): 1.0,
     # OpenSeplos's V10 build divides by 10000: true on a 48200 V10, half on
     # a V11. On the 48100s the current reads true too (the same divisor),
     # but the rest of the build is the 48200's (200 A): not a 48100 build
-    ("48100-v10", "OpenSeplos V10"): 1.0,
-    ("48100-v11", "OpenSeplos V10"): 1.0,
-    ("48200-v10", "OpenSeplos V10"): 1.0,
-    ("48200-v11", "OpenSeplos V10"): 0.5,
+    ("48100-v10", "OpenSeplos 48200-v10"): 1.0,
+    ("48100-v11", "OpenSeplos 48200-v10"): 1.0,
+    ("48200-v10", "OpenSeplos 48200-v10"): 1.0,
+    ("48200-v11", "OpenSeplos 48200-v10"): 0.5,
     # OpenSeplos's 48100 build divides by 10000 (both 48100s, the gain is
     # the board's calibration): true on the 48100s and, by the same
     # divisor, on a 48200 V10 (where it asks for at most 100 A), half on a
@@ -119,9 +118,9 @@ EXPECT = {
     ("48200-v10", "OpenSeplos 48100"): 1.0,
     ("48200-v11", "OpenSeplos 48100"): 0.5,
 }
-OPENSEPLOS = ("OpenSeplos", "OpenSeplos V10", "OpenSeplos 48100")
+OPENSEPLOS = ("OpenSeplos 48200-v11", "OpenSeplos 48200-v10", "OpenSeplos 48100")
 # The board each OpenSeplos build is made for (src/board.rs)
-OPENSEPLOS_FOR = {"OpenSeplos": ("48200-v11",), "OpenSeplos V10": ("48200-v10",),
+OPENSEPLOS_FOR = {"OpenSeplos 48200-v11": ("48200-v11",), "OpenSeplos 48200-v10": ("48200-v10",),
                   "OpenSeplos 48100": ("48100-v10", "48100-v11")}
 
 # (board, firmware) runs whose CAN 0x351 asks for more than the board
@@ -132,10 +131,10 @@ _FOR_200A = "a build for the 200 A board asks the 100 A board for the configured
 _SEPLOS_DCL = ("Seplos's 48100 builds send the configured discharge request as DCL unclamped "
                "(180 A on a 100 A board); their CCL stays within the 100 A curve")
 BREACH = {
-    ("48100-v10", "OpenSeplos"): _FOR_200A,
-    ("48100-v11", "OpenSeplos"): _FOR_200A,
-    ("48100-v10", "OpenSeplos V10"): _FOR_200A,
-    ("48100-v11", "OpenSeplos V10"): _FOR_200A,
+    ("48100-v10", "OpenSeplos 48200-v11"): _FOR_200A,
+    ("48100-v11", "OpenSeplos 48200-v11"): _FOR_200A,
+    ("48100-v10", "OpenSeplos 48200-v10"): _FOR_200A,
+    ("48100-v11", "OpenSeplos 48200-v10"): _FOR_200A,
     ("48100-v10", "48100 V1.18b V10"): _SEPLOS_DCL,
     ("48100-v10", "48100 V1.5D"): _SEPLOS_DCL,
     ("48100-v11", "48100 V1.30g V11"): _SEPLOS_DCL,
@@ -265,8 +264,8 @@ def main():
     ap.add_argument("--elf", default=os.path.join(ROOT, "target", "thumbv7m-none-eabi", "release", "openseplos"))
     ap.add_argument("--out", default=None, help="keep the logs here (default: a temporary directory, "
                                                 "kept when a run fails)")
-    ap.add_argument("--elf-v10", default=os.path.join(ROOT, "target", "v10", "thumbv7m-none-eabi", "release", "openseplos"),
-                    help="the --features v10 build")
+    ap.add_argument("--elf-48200-v10", default=os.path.join(ROOT, "target", "48200-v10", "thumbv7m-none-eabi", "release", "openseplos"),
+                    help="the --features board-48200-v10 build")
     ap.add_argument("--elf-48100", default=os.path.join(ROOT, "target", "48100", "thumbv7m-none-eabi", "release", "openseplos"),
                     help="the --features board-48100 build")
     ap.add_argument("--summary", default=None, help="append the matrix to FILE as Markdown")
@@ -277,11 +276,11 @@ def main():
     ci = bool(os.environ.get("CI"))
     if not os.path.exists(a.elf):
         sys.exit(f"missing {a.elf} (cargo build-fw --release)")
-    if not os.path.exists(a.elf_v10):
-        sys.exit(f"missing {a.elf_v10} (cargo build-fw --release --features v10 --target-dir target/v10)")
+    if not os.path.exists(a.elf_48200_v10):
+        sys.exit(f"missing {a.elf_48200_v10} (cargo build-fw --release --features board-48200-v10 --target-dir target/48200-v10)")
     if not os.path.exists(a.elf_48100):
         sys.exit(f"missing {a.elf_48100} (cargo build-fw --release --features board-48100 --target-dir target/48100)")
-    elfs = {"OpenSeplos": os.path.abspath(a.elf), "OpenSeplos V10": os.path.abspath(a.elf_v10),
+    elfs = {"OpenSeplos 48200-v11": os.path.abspath(a.elf), "OpenSeplos 48200-v10": os.path.abspath(a.elf_48200_v10),
             "OpenSeplos 48100": os.path.abspath(a.elf_48100)}
     a.seplos_bl = os.path.exists(SEPLOS_BL)
     missing = [] if a.seplos_bl else [SEPLOS_BL]

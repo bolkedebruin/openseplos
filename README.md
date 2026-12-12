@@ -36,8 +36,10 @@ testing without hardware ([`emulator/`](emulator/)).
   (200 A) and the 48100 (100 A), the 48200 as V10 (made before October
   2023; 8 shunts beside the terminals) and V11 (2 between them). The
   firmware cannot tell them apart, so the build decides (`src/board.rs`,
-  `boards/`): the default build for the 48200 V11, `-v10` for the 48200
-  V10, `-48100` for the 48100 (V10 and V11). The wrong build reads the
+  `boards/`). There are three builds, each named after its board in every
+  file and tool: **48200-v11**, **48200-v10**, and **48100** (one build for
+  the 48100 V10 and V11: they differ only in the shunt, and the build takes
+  the gain from the board's own calibration). The wrong build reads the
   current 2x or 0.5x and can ask the inverter for more than the board
   takes. Only the 48200 V11 build has run on a real pack; the 48200 V10
   and the 48100 builds have run in the emulator only, against Seplos's own
@@ -74,17 +76,17 @@ cargo test-host                 # host unit tests of the firmware's logic
 cargo test -p bootimage         # the bootloader's formats, slot choice, install plan
 cargo pack-sim                  # the firmware against a simulated pack: adversarial scenarios, safety invariants
 cargo check-fw                  # type-check the firmware (thumbv7m-none-eabi)
-cargo build-fw --release        # build the firmware ELF (the 48200 V11)
-cargo build-fw --release --features v10          # the 48200 V10
-cargo build-fw --release --features board-48100  # the 48100 (V10 and V11)
+cargo build-fw --release        # build the firmware ELF (48200-v11; also --features board-48200-v11)
+cargo build-fw --release --features board-48200-v10
+cargo build-fw --release --features board-48100   # the 48100, V10 and V11
 python3 tools/osbl/osbl.py build   # the Rust bootloader: both slots and stage 0, into target/osbl/
 ```
 
 The board's numbers (the current scaling, the charge and rated current,
 the factory capacities) come from its file in [`boards/`](boards/) at build
 time (`build.rs`, `src/board.rs`); the emulator reads the same files
-(`--board`). `cargo test-host --features v10` and `--features
-board-48100` run the host tests for those builds.
+(`--board`). `cargo test-host --features board-48200-v10` and
+`--features board-48100` run the host tests for those builds.
 
 `osbl.py` needs `arm-none-eabi-objcopy`/`nm` (the GNU Arm toolchain).
 Release builds take `DEFMT_LOG` from `.cargo/config.toml`; do not set it in
@@ -111,16 +113,18 @@ in `firmware/` and fails without them; CI skips those parts. See
 All updates go over the BMS's RS485 port (#1, the "Internal 485" jacks)
 with a USB-RS485 adapter; no debugger is needed.
 
-**Take the image and the installer pack for your board** (48200 V11, the
-default; 48200 V10, `-v10`; 48100, `-48100`; "Status and caveats" above).
-A running OpenSeplos says which build it is: the boot log names the board,
-and the tools show "V10" or "48100" after the version (Modbus 0xA00F).
+**Take the image and the installer pack named after your board**
+(`48200-v11`, `48200-v10`, `48100`; "Status and caveats" above). A running
+OpenSeplos says which build it is: the boot log and the tools name the board
+after the version, e.g. "OpenSeplos 2.2.1 48200-v11" (Modbus 0xA00F). The
+installer refuses a pack for another board on a pack that runs OpenSeplos
+(`--change-board` replaces a wrong build on purpose).
 
 - **An update image** for the Seplos bootloader protocol (what Seplos's
   UpdateBMS sends): `python3 tools/mkimage.py target/thumbv7m-none-eabi/release/openseplos out.ehex`.
   Keep the ELF of every image you flash: the firmware's log
   (`tools/rust_log.py`) is decoded with it.
-- **The installer pack** (`python3 tools/osbl/osbl.py pack [--board "48200 V10"|"48100"]`, into
+- **The installer pack** (`python3 tools/osbl/osbl.py pack [--board 48200-v11|48200-v10|48100]`, into
   `target/openseplos-installer/`; one pack per board) moves a pack from the Seplos firmware to
   OpenSeplos together with the OpenSeplos bootloader:
   `python3 install_openseplos.py --serial /dev/ttyUSB0 check`, then
@@ -137,11 +141,9 @@ unpatched cargo registry. Each release has:
 
 | File | What |
 |---|---|
-| `openseplos-installer-X.Y.Z.zip` | The installer pack for a 48200 V11: start here for a pack that runs the Seplos firmware (its `README.md` says how) |
-| `openseplos-installer-X.Y.Z-v10.zip`, `-48100.zip` | The same for a 48200 V10 and for a 48100 |
-| `openseplos-X.Y.Z.ehex` | The firmware update image (the default build, 48200 V11), for a pack that runs OpenSeplos |
-| `openseplos-X.Y.Z-v10.ehex`, `-48100.ehex` | The same for a 48200 V10 and for a 48100 |
-| `openseplos-X.Y.Z-bank-can.ehex`, `-c-limits.ehex` | The variants: the bank link on CAN; the C firmware's charge limits |
+| `openseplos-installer-X.Y.Z-<board>.zip` | The installer pack for the board (`48200-v11`, `48200-v10`, `48100`): start here for a pack that runs the Seplos firmware (its `README.md` says how) |
+| `openseplos-X.Y.Z-<board>.ehex` | The firmware update image for the board, for a pack that runs OpenSeplos |
+| `openseplos-X.Y.Z-48200-v11-bank-can.ehex`, `-48200-v11-c-limits.ehex` | The 48200-v11 build's variants: the bank link on CAN; the C firmware's charge limits |
 | `openseplos-X.Y.Z*.elf` | The ELF of each image: keep the one you flash, the log is decoded with it |
 | `openseplos-bootloader-A.B.C-slot_a.bin`, `-slot_b.bin`, `-stage0.bin` (+ `.elf`) | The OpenSeplos bootloader (its own version), for `tools/blupdate.py` |
 | `SHA256SUMS` | Checksums of all of the above |

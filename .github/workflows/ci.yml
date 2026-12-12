@@ -37,8 +37,8 @@ jobs:
           key: host
       - name: cargo test-host
         run: cargo test-host
-      - name: cargo test-host --features v10
-        run: cargo test-host --features v10
+      - name: cargo test-host --features board-48200-v10
+        run: cargo test-host --features board-48200-v10
       - name: cargo test-host --features board-48100
         run: cargo test-host --features board-48100
       - name: cargo test -p bootimage
@@ -78,16 +78,18 @@ jobs:
         run: echo "SHORT_SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
       - name: cargo check-fw
         run: cargo check-fw
-      - name: Build the firmware (default, bank-can, c-limits, v10, board-48100, installer)
+      - name: Build the firmware (one build per board, the 48200-v11's variants, the installers)
         run: |
           mkdir -p dist
-          for v in default bank-can c-limits v10 board-48100 stage0-install; do
-            feats=(); [ "$v" = default ] || feats=(--features "$v")
-            env -u DEFMT_LOG cargo build-fw --release "${feats[@]}"
+          for v in board-48200-v11 board-48200-v10 board-48100 \
+                   board-48200-v11,bank-can board-48200-v11,c-limits \
+                   board-48200-v11,stage0-install board-48200-v10,stage0-install board-48100,stage0-install; do
+            env -u DEFMT_LOG cargo build-fw --release --features "$v"
+            board="${v%%,*}"; board="${board#board-}"
             case "$v" in
-              default) name="openseplos-$SHORT_SHA" ;;
-              stage0-install) name="openseplos-installer-$SHORT_SHA" ;;
-              *) name="openseplos-$v-$SHORT_SHA" ;;
+              *,stage0-install) name="openseplos-installer-$board-$SHORT_SHA" ;;
+              *,*) name="openseplos-$board-${v#*,}-$SHORT_SHA" ;;
+              *) name="openseplos-$board-$SHORT_SHA" ;;
             esac
             cp target/thumbv7m-none-eabi/release/openseplos "dist/$name.elf"
           done
@@ -114,18 +116,18 @@ jobs:
           exit "$over"
       - name: Update images (mkimage.py)
         run: |
-          python3 tools/mkimage.py "dist/openseplos-$SHORT_SHA.elf" "dist/openseplos-$SHORT_SHA.ehex"
-          cp "dist/openseplos-$SHORT_SHA.ehex" dist/openseplos.ehex
-          for v in bank-can c-limits v10 board-48100; do
+          for v in 48200-v11 48200-v10 48100 48200-v11-bank-can 48200-v11-c-limits; do
             python3 tools/mkimage.py "dist/openseplos-$v-$SHORT_SHA.elf" "dist/openseplos-$v-$SHORT_SHA.ehex"
           done
       - name: Bootloader (osbl.py build)
         run: python3 tools/osbl/osbl.py build
       - name: Installer pack (osbl.py pack)
         run: |
-          python3 tools/osbl/osbl.py pack --no-build \
-            --normal-elf "dist/openseplos-$SHORT_SHA.elf" \
-            --installer-elf "dist/openseplos-installer-$SHORT_SHA.elf"
+          for b in 48200-v11 48200-v10 48100; do
+            python3 tools/osbl/osbl.py pack --no-build --board "$b" --out "target/openseplos-installer/$b" \
+              --normal-elf "dist/openseplos-$b-$SHORT_SHA.elf" \
+              --installer-elf "dist/openseplos-installer-$b-$SHORT_SHA.elf"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: openseplos-firmware-${{ env.SHORT_SHA }}

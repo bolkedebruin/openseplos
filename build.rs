@@ -30,51 +30,75 @@ fn main() {
     board();
 }
 
-/// The board the build is for (`src/board.rs`): its constants from the
-/// board's file in boards/ (the schema boards/board.schema.json; the
-/// emulator reads the same files), into OUT_DIR/board.rs. The default
-/// build is for the 48200 V11, `--features v10` for the 48200 V10,
-/// `--features board-48100` for the 48100 (V10 and V11 alike: the same
-/// divisor, the gain is the board's calibration; its file is the V11's,
-/// whose default gain Seplos's single 48100 build has).
+/// The board the build is for (`src/board.rs`): one build per name in the
+/// board files' "openseplos_build" (boards/*.json, the schema
+/// boards/board.schema.json; the emulator reads the same files). No board
+/// feature, or `board-48200-v11`: the 48200 V11; `board-48200-v10`: the
+/// 48200 V10; `board-48100`: the 48100, V10 and V11 alike. The files a
+/// build serves must agree on what the firmware uses; the constants go to
+/// OUT_DIR/board.rs.
 fn board() {
-    let v10 = std::env::var_os("CARGO_FEATURE_V10").is_some();
-    let b48100 = std::env::var_os("CARGO_FEATURE_BOARD_48100").is_some();
-    assert!(!(v10 && b48100), "features v10 and board-48100: one board per build");
-    let (name, shown) = if b48100 {
-        ("48100-v11", "48100")
-    } else if v10 {
-        ("48200-v10", "48200 V10")
-    } else {
-        ("48200-v11", "48200 V11")
-    };
-    let path = format!("boards/{name}.json");
-    println!("cargo:rerun-if-changed={path}");
-    let json = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let num = |key: &str, lo: i64, hi: i64| -> i64 {
-        let v = json_value(&json, key).unwrap_or_else(|| panic!("{path}: no \"{key}\""));
-        let n: i64 = v.parse().unwrap_or_else(|_| panic!("{path}: \"{key}\" {v} is not an integer"));
-        assert!((lo..=hi).contains(&n), "{path}: \"{key}\" {n} not in {lo}..={hi}");
-        n
-    };
-    let file_name = json_value(&json, "name").unwrap_or_default();
-    assert_eq!(file_name, format!("\"{name}\""), "{path}: \"name\" is not \"{name}\"");
-    let rated = num("rated_current_a", 1, 1000);
-    let charge = num("max_charge_current_a", 1, rated);
-    let divisor = num("current_divisor", 5000, 10000);
-    assert!(divisor == 5000 || divisor == 10000, "{path}: \"current_divisor\" {divisor}: 5000 or 10000");
-    let gain = num("current_gain", 1, 65535);
-    let capacity = num("rated_capacity_ah", 1, 655);
-    let coeff = num("current_temp_coefficient", 0, 65535);
+    let chosen: Vec<&str> = ["48200-v11", "48200-v10", "48100"]
+        .into_iter()
+        .filter(|b| std::env::var_os(format!("CARGO_FEATURE_BOARD_{}", b.replace('-', "_").to_uppercase())).is_some())
+        .collect();
+    assert!(chosen.len() <= 1, "board features {chosen:?}: one board per build");
+    let build = chosen.first().copied().unwrap_or("48200-v11");
+    println!("cargo:rerun-if-changed=boards");
+    let mut files: Vec<_> = std::fs::read_dir("boards")
+        .expect("boards/")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json") && !p.ends_with("board.schema.json"))
+        .collect();
+    files.sort();
+    const KEYS: [(&str, i64, i64); 6] = [
+        ("rated_current_a", 1, 1000),
+        ("max_charge_current_a", 1, 1000),
+        ("current_divisor", 5000, 10000),
+        ("default_current_gain", 1, 65535),
+        ("rated_capacity_ah", 1, 655),
+        ("current_temp_coefficient", 0, 65535),
+    ];
+    let mut served = Vec::new();
+    let mut values: Option<Vec<i64>> = None;
+    for path in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let json = std::fs::read_to_string(path).unwrap();
+        if json_value(&json, "openseplos_build").as_deref() != Some(&format!("\"{build}\"")) {
+            continue;
+        }
+        let name = json_value(&json, "name").unwrap_or_else(|| panic!("{}: no \"name\"", path.display()));
+        let v: Vec<i64> = KEYS
+            .iter()
+            .map(|&(key, lo, hi)| {
+                let s = json_value(&json, key).unwrap_or_else(|| panic!("{}: no \"{key}\"", path.display()));
+                let n: i64 = s.parse().unwrap_or_else(|_| panic!("{}: \"{key}\" {s} is not an integer", path.display()));
+                assert!((lo..=hi).contains(&n), "{}: \"{key}\" {n} not in {lo}..={hi}", path.display());
+                n
+            })
+            .collect();
+        if let Some(first) = &values {
+            for (i, (key, _, _)) in KEYS.iter().enumerate() {
+                assert_eq!(first[i], v[i], "{}: \"{key}\" differs from the other {build} boards'", path.display());
+            }
+        }
+        values = Some(v);
+        served.push(name.trim_matches('"').to_string());
+    }
+    let v = values.unwrap_or_else(|| panic!("no board file in boards/ has \"openseplos_build\": \"{build}\""));
+    let (rated, charge, divisor, gain, capacity, coeff) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+    assert!(charge <= rated, "{build}: max_charge_current_a {charge} above rated_current_a {rated}");
+    assert!(divisor == 5000 || divisor == 10000, "{build}: current_divisor {divisor}: 5000 or 10000");
     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("board.rs");
     std::fs::write(
         out,
         format!(
-            "// Generated by build.rs from {path}.\n\
-             /// The board's file in boards/ (without .json).\n\
-             pub const FILE: &str = \"{name}\";\n\
-             /// The board, as the boot log and the release names say it.\n\
-             pub const NAME: &str = \"{shown}\";\n\
+            "// Generated by build.rs from boards/*.json (\"openseplos_build\": \"{build}\").\n\
+             /// The build's name: the board features' (board-<this>), the release files'\n\
+             /// suffix, the boot log's.\n\
+             pub const NAME: &str = \"{build}\";\n\
+             /// The board files (boards/, without .json) this build serves.\n\
+             pub const BOARDS: &[&str] = &{served:?};\n\
              /// The current divisor: current (10 mA) = (raw - offset) x gain / this.\n\
              pub const CURRENT_DIVISOR: i32 = {divisor};\n\
              /// The calibration page's default current gain (when the factory page is\n\

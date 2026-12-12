@@ -16,6 +16,9 @@ Options: --dir D (the pack's files; default: this script's directory, else
 the repository's target/), --state-dir D (the config backup; default
 ./openseplos-install-state), --skip-slot-b (leave the second bootloader
 slot empty), --no-app-update (an installed pack: keep its application),
+--change-board (an installed pack that runs another board's OpenSeplos
+build, e.g. a 48200-v11 build on a 48200 V10: replace it with this pack's;
+without it the program stops there),
 --yes (no questions), --wait-scale F (every wait F times longer: slow
 links, the emulator). `recover`: --normal (the normal image even if this
 state directory has not seen the install), --image F (an image of your
@@ -424,10 +427,12 @@ def detect(link):
     s["build"] = hdr[16:24].decode("ascii", "replace").strip() if hdr else "?"
     v = read_input(link, 0xA00C, 4)  # the version, since 2.0.0 (older builds: 0)
     v = struct.unpack(">4H", v) if v else (0, 0, 0, 0)
-    # flags: bit 0 a pre-release, bit 1 a 48200 V10 build, bit 2 a 48100 build (src/board.rs)
-    s["version"] = (f"{v[0]}.{v[1]}.{v[2]}{'-pre' if v[3] & 1 else ''}{' V10' if v[3] & 2 else ''}"
-                    f"{' 48100' if v[3] & 4 else ''}"
+    # flags: bit 0 a pre-release, bit 1 the 48200-v10 build, bit 2 the 48100 build;
+    # neither the 48200-v11 (src/board.rs)
+    board = ('48100' if v[3] & 4 else '48200-v10' if v[3] & 2 else '48200-v11')
+    s["version"] = (f"{v[0]}.{v[1]}.{v[2]}{'-pre' if v[3] & 1 else ''} {board}"
                     if any(v[:3]) else None)
+    s["board"] = board if any(v[:3]) else None
     if st["stage0"]:
         w = struct.unpack(">9H", read_input(link, 0xB030, 9))
         s["install"] = {"state": w[0], "error": w[1], "steps": w[6], "programs": w[7], "variant": w[8]}
@@ -635,9 +640,19 @@ def finish(link, s, args, files, state_dir):
     st = s["status"]
     manifest = json.load(open(files["manifest"])) if files.get("manifest") else {}
     want = manifest.get("build")
+    pack_board = manifest.get("board")
+    if pack_board and s.get("board") and s["board"] != pack_board:
+        if not args.change_board:
+            raise Stop(f"this pack is for the {pack_board} board, but the pack runs the OpenSeplos build for the "
+                       f"{s['board']} board: use the installer pack for your board (the wrong build reads the "
+                       "current 2x or 0.5x); --change-board if the board is a "
+                       f"{pack_board} and its build is the wrong one")
+        say(f"--change-board: the {s['board']} build is replaced by this pack's {pack_board} build")
+    # The build id is the commit: the builds of one commit for two boards share it
+    other_board = bool(pack_board and s.get("board") and s["board"] != pack_board)
     if s["handover"] >> 8 != 0xB0:
         say("OpenSeplos runs, but was not started by the Rust bootloader at this start")
-    if want and s["build"] != want and not args.no_app_update:
+    if (want and s["build"] != want or other_board) and not args.no_app_update:
         say(f"the Rust bootloader is installed already; the application is build {s['build']}, the pack's is "
             f"{want}: updating the application only")
         backup(link, state_dir, s)
@@ -645,6 +660,8 @@ def finish(link, s, args, files, state_dir):
         s = detect(link)
         report(s)
         st = s["status"]
+        if pack_board and s.get("board") and s["board"] != pack_board:
+            raise Stop(f"after the update the pack runs the {s['board']} build, not the pack's {pack_board}")
     elif want and s["build"] == want:
         say(f"the Rust bootloader is installed already and the application is the pack's (build {want}): nothing to install")
     if s["handover"] >> 8 != 0xB0:
@@ -706,6 +723,7 @@ class Args:
         self.dir, self.state_dir = opt("--dir"), opt("--state-dir", "openseplos-install-state")
         self.yes, self.skip_slot_b = "--yes" in a, "--skip-slot-b" in a
         self.no_app_update, self.normal = "--no-app-update" in a, "--normal" in a
+        self.change_board = "--change-board" in a
         self.image = opt("--image")
         self.wait_scale = float(opt("--wait-scale", "1"))
         skip = {"--serial", "--tcp", "--baud", "--addr", "--dir", "--state-dir", "--wait-scale", "--image"}

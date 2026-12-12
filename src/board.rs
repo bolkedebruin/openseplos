@@ -2,17 +2,19 @@
 //! ("48200") or the 100 A board ("48100"). The 48200's V10 and V11
 //! revisions differ only in the current shunt (Seplos: V10 boards were made
 //! before October 2023, 8 shunts beside the terminals; V11 has 2 between
-//! them), and Seplos ships a build for each; so does OpenSeplos: the
-//! default build for the 48200 V11, `--features v10` for the 48200 V10,
-//! `--features board-48100` for the 48100 (one build for its V10 and V11:
-//! the same divisor, the gain is the board's calibration, as Seplos's
-//! single 48100 build). The firmware cannot tell the boards apart (no strap
+//! them), and Seplos ships a build for each; so does OpenSeplos, one build
+//! per board, named alike everywhere (the feature `board-<name>`, the
+//! release files' suffix, the boot log, the tools): `48200-v11` (also the
+//! build without a board feature), `48200-v10`, and `48100`, one build for
+//! its V10 and V11 (the same divisor; the gain is the board's calibration,
+//! as Seplos's single 48100 build). The firmware cannot tell the boards apart (no strap
 //! pin, no gauge register, overlapping calibrations), so the build decides.
 //! The wrong one reads the current 2x or 0.5x (Seplos's "current displayed
 //! as double") and asks the inverter for the wrong currents.
 //!
-//! The constants come from the board's file in `boards/` (`48200-v11.json`,
-//! `48200-v10.json`, `48100-v11.json`; the schema `boards/board.schema.json`),
+//! The constants come from the board files in `boards/` whose
+//! "openseplos_build" names the build (the 48100's: `48100-v10.json` and
+//! `48100-v11.json`, which must agree; the schema `boards/board.schema.json`),
 //! which the emulator reads too (`--board`): `build.rs` generates them.
 //!
 //! - [`CURRENT_DIVISOR`], [`DEFAULT_CURRENT_GAIN`]: the current is
@@ -39,9 +41,10 @@
 
 include!(concat!(env!("OUT_DIR"), "/board.rs"));
 
-/// Modbus FC04 0xA00F (the version flags) bit 1: a 48200 V10 build.
-pub const IS_V10: bool = cfg!(feature = "v10");
-/// Modbus FC04 0xA00F bit 2: a 48100 build.
+/// Modbus FC04 0xA00F (the version flags) bit 1: the 48200-v10 build.
+pub const IS_48200_V10: bool = cfg!(feature = "board-48200-v10");
+/// Modbus FC04 0xA00F bit 2: the 48100 build. Neither bit: the 48200-v11
+/// build (as every build before 2.2.0).
 pub const IS_48100: bool = cfg!(feature = "board-48100");
 
 #[cfg(test)]
@@ -56,13 +59,13 @@ mod tests {
         // 48100: 10 mA (10000 / 10000 x 10 mA).
         let ratings = (RATED_CURRENT_A, MAX_CHARGE_CURRENT_A, DEFAULT_CAPACITY_AH, DEFAULT_CURRENT_TEMP_COEFF);
         if IS_48100 {
-            assert_eq!((FILE, NAME, ua_per_count), ("48100-v11", "48100", 10_000));
+            assert_eq!((NAME, BOARDS, ua_per_count), ("48100", &["48100-v10", "48100-v11"][..], 10_000));
             assert_eq!(ratings, (100, 100, 100, 6));
-        } else if IS_V10 {
-            assert_eq!((FILE, NAME, ua_per_count), ("48200-v10", "48200 V10", 23_800));
+        } else if IS_48200_V10 {
+            assert_eq!((NAME, BOARDS, ua_per_count), ("48200-v10", &["48200-v10"][..], 23_800));
             assert_eq!(ratings, (200, 200, 200, 8));
         } else {
-            assert_eq!((FILE, NAME, ua_per_count), ("48200-v11", "48200 V11", 40_000));
+            assert_eq!((NAME, BOARDS, ua_per_count), ("48200-v11", &["48200-v11"][..], 40_000));
             assert_eq!(ratings, (200, 200, 200, 8));
         }
     }
