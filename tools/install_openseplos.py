@@ -424,7 +424,9 @@ def detect(link):
     s["build"] = hdr[16:24].decode("ascii", "replace").strip() if hdr else "?"
     v = read_input(link, 0xA00C, 4)  # the version, since 2.0.0 (older builds: 0)
     v = struct.unpack(">4H", v) if v else (0, 0, 0, 0)
-    s["version"] = f"{v[0]}.{v[1]}.{v[2]}{'-pre' if v[3] & 1 else ''}" if any(v[:3]) else None
+    # flags: bit 0 a pre-release, bit 1 a 48200 V10 build (src/board.rs)
+    s["version"] = (f"{v[0]}.{v[1]}.{v[2]}{'-pre' if v[3] & 1 else ''}{' V10' if v[3] & 2 else ''}"
+                    if any(v[:3]) else None)
     if st["stage0"]:
         w = struct.unpack(">9H", read_input(link, 0xB030, 9))
         s["install"] = {"state": w[0], "error": w[1], "steps": w[6], "programs": w[7], "variant": w[8]}

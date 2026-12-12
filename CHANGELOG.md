@@ -18,6 +18,18 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   so such a pack could stay at 99 %. The factory config now gives 3.40 V;
   a pack with a 3.50 V absorption (cell high-voltage alarm 3.55 V) keeps
   3.45 V (`src/IMPROVEMENTS.md` 53).
+- A build for the 48200 V10 board (made before October 2023; 8 shunts
+  beside the terminals): `--features v10` reads the current as Seplos's V10
+  builds do (raw x gain / 10000, default gain 23800; `src/board.rs`). The
+  default build is for the V11; on a V10 it reads the current 2x. Releases
+  carry `openseplos-<version>-v10.ehex` and `openseplos-installer-<version>-v10.zip`.
+  Modbus 0xA00F bit 1 tells a V10 build, and the boot log names the board.
+
+**Emulator.**
+- Board fixtures (`emulator/boards/*.json`, a JSON Schema) for the 48100
+  and 48200, V10 and V11, and `seplos_emu.py --board`. `ci/board_fixtures.py`
+  checks the current each firmware reads on each board; the integration
+  run shows it as a matrix in its job summary.
 
 ## 2.1.0
 

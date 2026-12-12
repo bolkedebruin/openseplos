@@ -46,15 +46,16 @@ def header(b):
 
 
 def version(b):
-    """FC04 0xA00C x 4 (REGISTERS.md): "2.0.0", "2.1.0-pre", or None (a build
-    before 2.0.0 reads 0; a link error is not fatal here)."""
+    """FC04 0xA00C x 4 (REGISTERS.md): "2.0.0", "2.1.0-pre", "2.2.0 V10" (a
+    48200 V10 build), or None (a build before 2.0.0 reads 0; a link error is
+    not fatal here)."""
     try:
         major, minor, patch, flags = struct.unpack(">4H", b.read(0x200C, 4))
     except (TimeoutError, PermissionError):
         return None
     if (major, minor, patch) == (0, 0, 0):
         return None
-    return f"{major}.{minor}.{patch}" + ("-pre" if flags & 1 else "")
+    return f"{major}.{minor}.{patch}" + ("-pre" if flags & 1 else "") + (" V10" if flags & 2 else "")
 
 
 def firmware_text(ver, build):

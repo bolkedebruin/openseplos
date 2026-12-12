@@ -897,7 +897,10 @@ So no one should flash it on a 48100 until this is done.
       48100 calibration page in the emulator (gain 10000, ÷ 10000).
     - Host tests for detection: model strings, gain ranges, ambiguous
       pages.
-- [ ] **48200 V10 is a third profile** (checked 2026-11-29).
+- [x] **48200 V10 is a third profile** (checked 2026-11-29; a build since
+      2026-12-12: `--features v10`, `src/board.rs`, release assets
+      `-v10`; checked in the emulator, `emulator/ci/board_fixtures.py`).
+      Automatic detection stays open with the board profile above.
   - **Older V10 builds are V11 code with the current constants changed:**
     V1.18b ↔ V1.30g (2024-03) and V1.18c ↔ V1.42d (2024-12), 4 bytes apart.
 
@@ -923,7 +926,8 @@ So no one should flash it on a 48100 until this is done.
     changed the V10 calibration, or that package is wrong. Ask Seplos
     before trusting it.
   - **Profile:** ÷ 10000 with the rated current 200 A (the other 48200
-    constants). Detection needs a marker other than the gain, see above.
+    constants), default gain 23800. Detection needs a marker other than
+    the gain, see above; until then the build decides.
   - **Emulator, a 48200 V10 board on a ÷ 5000 build (2026-12-12):** 50 A
     reads 100 A and the charge path goes to the current limiter in 2.9 s;
     120 A trips discharge over-current at 11 s (as 240 A); 250 A trips the

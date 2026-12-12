@@ -25,6 +25,11 @@ default = []
 # instead of the default dynamic limits from src/charge/dvcc.rs. For parity runs
 # against the C firmware; see src/comms/can/VICTRON_CVL.md.
 c-limits = []
+# The 48200 V10 board (made before October 2023): its current shunt, read
+# as Seplos's V10 builds do (raw x gain / 10000, default gain 23800;
+# `src/board.rs`). The default build is for the V11. The wrong build reads
+# the current 2x (V10 board, default build) or 0.5x.
+v10 = []
 # The bank's pack-to-pack link (`src/bank/DESIGN.md`, "Links") on CAN2
 # with the inverter, instead of RS485 #1 (UART4, shared with the PC tools).
 # A build carries one link, for flash: bank byte 0xA006 = 1 with it, 3

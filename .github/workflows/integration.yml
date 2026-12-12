@@ -70,6 +70,7 @@ jobs:
         id: build
         run: |
           env -u DEFMT_LOG cargo build-fw --release
+          env -u DEFMT_LOG cargo build-fw --release --features v10 --target-dir target/v10
           python3 tools/osbl/osbl.py build
           python3 tools/mkimage.py target/thumbv7m-none-eabi/release/openseplos target/openseplos.ehex
       - name: Boot scenarios
@@ -83,11 +84,12 @@ jobs:
       - name: Fault scenarios
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 emulator/ci/fault_scenarios.py --out fault-logs
-      # The four board fixtures (emulator/boards/): the current OpenSeplos
-      # reads on each (Seplos's builds and bootloader are local only).
+      # The four board fixtures (emulator/boards/): the current OpenSeplos's
+      # two builds (default, v10) read on each, as a matrix in the job
+      # summary (Seplos's builds and bootloader are local only).
       - name: Board fixtures
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 emulator/ci/board_fixtures.py --out board-logs
+        run: python3 emulator/ci/board_fixtures.py --out board-logs --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload the boot logs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -101,6 +103,13 @@ jobs:
         with:
           name: fault-logs-${{ github.sha }}
           path: fault-logs/
+          if-no-files-found: ignore
+      - name: Upload the board-fixture logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: board-logs-${{ github.sha }}
+          path: board-logs/
           if-no-files-found: ignore
 
   simulations:

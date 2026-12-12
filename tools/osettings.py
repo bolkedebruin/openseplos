@@ -98,7 +98,8 @@ def firmware_version(link):
         build = "?"
     if (major, minor, patch) == (0, 0, 0):
         return f"OpenSeplos before 2.0.0 (build {build})"
-    return f"OpenSeplos {major}.{minor}.{patch}{'-pre' if flags & 1 else ''} (build {build})"
+    # flags: bit 0 a pre-release, bit 1 a 48200 V10 build (src/board.rs)
+    return f"OpenSeplos {major}.{minor}.{patch}{'-pre' if flags & 1 else ''}{' V10' if flags & 2 else ''} (build {build})"
 
 
 def show(link):

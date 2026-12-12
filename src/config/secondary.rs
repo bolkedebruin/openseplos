@@ -19,7 +19,7 @@ pub const SECONDARY_BYTES: usize = SECONDARY_CONFIG_WORDS * 4; // 148
 pub const CELL_GAINS: usize = 0x00;
 /// +0x20: i16 current offset, raw gauge counts (Modbus 0x150D), C 0x080119EC.
 pub const CURRENT_OFFSET: usize = 0x20;
-/// +0x22: u16 current gain (x / 5000, Modbus 0x150E).
+/// +0x22: u16 current gain (x / [`crate::board::CURRENT_DIVISOR`], Modbus 0x150E).
 pub const CURRENT_GAIN: usize = 0x22;
 /// +0x24: i16 0 and +0x26: u16 10000 in the defaults; use not traced.
 pub const UNTRACED_24: usize = 0x24;
@@ -45,10 +45,11 @@ pub const SECONDARY_DEFAULTS: [u8; SECONDARY_BYTES] = {
         d[i + 1] = 0x13;
         i += 2;
     }
-    // Current offset 0, current gain 20000 (0x4E20); +0x24: i16 0, u16
-    // 10000 (0x2710).
-    d[CURRENT_GAIN] = 0x20;
-    d[CURRENT_GAIN + 1] = 0x4E;
+    // Current offset 0, current gain 20000 (0x4E20; V10 23800,
+    // `board::DEFAULT_CURRENT_GAIN`); +0x24: i16 0, u16 10000 (0x2710).
+    let gain = crate::board::DEFAULT_CURRENT_GAIN.to_le_bytes();
+    d[CURRENT_GAIN] = gain[0];
+    d[CURRENT_GAIN + 1] = gain[1];
     d[UNTRACED_24 + 2] = 0x10;
     d[UNTRACED_24 + 3] = 0x27;
     // Identity block
@@ -147,7 +148,8 @@ pub fn fix_serial_prefix(block: &mut [u8; SECONDARY_BYTES]) -> bool {
 pub mod bounds {
     /// Each cell gain (x / 5000): +-10 %.
     pub const CELL_GAIN: core::ops::RangeInclusive<u16> = 4500..=5500;
-    /// The current gain (x / 5000): half to twice C's default 20000. It is
+    /// The current gain (x / the board's divisor): half to twice C's
+    /// default 20000 (V10: 23800). It is
     /// per board (the development pack's: 25364), so no tighter window fits every
     /// board; [`CURRENT_GAIN_STEP_PERCENT`] bounds each round instead.
     pub const CURRENT_GAIN: core::ops::RangeInclusive<u16> = 10_000..=40_000;
@@ -178,7 +180,7 @@ pub fn zero_current_allowed(filtered_10ma: i16) -> bool {
 /// block's gain (deliberate difference: C stores any reading).
 pub fn zero_current(block: &[u8; SECONDARY_BYTES], raw: i16) -> Option<[u8; SECONDARY_BYTES]> {
     let gain = current_calibration(block).1;
-    if (raw as i32 * gain as i32 / 5000).abs() > bounds::ZERO_CURRENT_10MA {
+    if (raw as i32 * gain as i32 / crate::board::CURRENT_DIVISOR).abs() > bounds::ZERO_CURRENT_10MA {
         return None;
     }
     let mut d = *block;
@@ -360,10 +362,13 @@ mod tests {
         assert!(bounds::CURRENT_GAIN.contains(&current_calibration(&blk).1));
 
         // Zero: the offset is the raw reading, at most 2 A worth.
-        let mut blk = SECONDARY_DEFAULTS; // gain 20000: 1 count = 40 mA
-        blk = zero_current(&blk, 50).unwrap(); // 2.00 A
-        assert!(zero_current(&blk, 51).is_none());
-        assert!(zero_current(&blk, -51).is_none());
+        // V11: gain 20000 / 5000, 1 count = 40 mA, 50 counts = 2.00 A; V10:
+        // 23800 / 10000, 23.8 mA, 84 counts = 1.99 A.
+        let max = if crate::board::IS_V10 { 84 } else { 50 };
+        let mut blk = SECONDARY_DEFAULTS;
+        blk = zero_current(&blk, max).unwrap();
+        assert!(zero_current(&blk, max + 1).is_none());
+        assert!(zero_current(&blk, -max - 1).is_none());
     }
 
     #[test]
@@ -379,8 +384,10 @@ mod tests {
 
     #[test]
     fn defaults_match_c_firmware_bytes() {
-        // Spot-check against the V1.43l dump of 0x0801E540.
-        assert_eq!(&SECONDARY_DEFAULTS[0x20..0x28], &[0, 0, 0x20, 0x4E, 0, 0, 0x10, 0x27]);
+        // Spot-check against the V1.43l dump of 0x0801E540 (V10: V1.18c's,
+        // gain 23800 = 0x5CF8).
+        let gain: [u8; 2] = if crate::board::IS_V10 { [0xF8, 0x5C] } else { [0x20, 0x4E] };
+        assert_eq!(&SECONDARY_DEFAULTS[0x20..0x28], &[0, 0, gain[0], gain[1], 0, 0, 0x10, 0x27]);
         assert_eq!(SECONDARY_DEFAULTS[0x3C], b'X');
         assert_eq!(SECONDARY_DEFAULTS[0x50], b'1');
         assert!(SECONDARY_DEFAULTS[0x66..].iter().all(|&b| b == 0));

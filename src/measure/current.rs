@@ -93,7 +93,9 @@ impl GaugeWatch {
 pub const GAUGE_CONFIG: u16 = 0x0725;
 
 /// Raw gauge reading (register 1) -> pack current in 10 mA, as C
-/// 0x080119EC: `(raw - offset) * gain / 5000 + zero`, clamped to +-32000.
+/// 0x080119EC: `(raw - offset) * gain / divisor + zero`, clamped to +-32000;
+/// the divisor is the board's ([`crate::board::CURRENT_DIVISOR`]: 5000 on a
+/// V11, 10000 on a V10).
 /// `offset`/`gain` are the board's calibration
 /// (`config::secondary::current_calibration`), `zero` is rt+0x9C (never
 /// written in V1.43l: 0). Integer steps as C (32-bit wrapping multiply,
@@ -103,7 +105,7 @@ pub const GAUGE_CONFIG: u16 = 0x0725;
 /// none): the current divided by `1 + comp_ppm / 1e6`, rounded, clamped to
 /// +-32000 again.
 pub fn calibrate_current(raw: i16, offset: i16, gain: u16, zero: i16, comp_ppm: i32) -> i16 {
-    let mut x = (raw as i32 - offset as i32).wrapping_mul(gain as i32) / 5000 + zero as i32;
+    let mut x = (raw as i32 - offset as i32).wrapping_mul(gain as i32) / crate::board::CURRENT_DIVISOR + zero as i32;
     x = x.clamp(-32000, 32000);
     if comp_ppm != 0 {
         let num = x as i64 * 1_000_000;
@@ -349,21 +351,29 @@ mod tests {
         assert_eq!(f.update(-1234, true).filtered_current_a, (19 * 1234 - 1234) / 20 / 100);
     }
 
+    /// A gain given for a /5000 board, for this build's divisor.
+    fn g(gain_5000: u32) -> u16 {
+        (gain_5000 * crate::board::CURRENT_DIVISOR as u32 / 5000) as u16
+    }
+
     #[test]
     fn calibration_like_c() {
+        // The gains as for a /5000 board; g() scales them to this build's
+        // divisor, so the readings are the same on a V10 build.
         // Default calibration: gain 20000 = x4.
-        assert_eq!(calibrate_current(500, 0, 20000, 0, 0), 2000);
-        assert_eq!(calibrate_current(-500, 0, 20000, 0, 0), -2000);
+        assert_eq!(calibrate_current(500, 0, g(20000), 0, 0), 2000);
+        assert_eq!(calibrate_current(-500, 0, g(20000), 0, 0), -2000);
         // Unity gain, offset subtracted first, truncation toward zero.
-        assert_eq!(calibrate_current(103, 3, 5000, 0, 0), 100);
-        assert_eq!(calibrate_current(-7, 0, 4999, 0, 0), -6);
+        assert_eq!(calibrate_current(103, 3, g(5000), 0, 0), 100);
+        assert_eq!(calibrate_current(-7, 0, g(4999), 0, 0), -6);
         // Clamp at +-320 A.
-        assert_eq!(calibrate_current(10000, 0, 20000, 0, 0), 32000);
-        assert_eq!(calibrate_current(-10000, 0, 20000, 0, 0), -32000);
+        assert_eq!(calibrate_current(10000, 0, g(20000), 0, 0), 32000);
+        assert_eq!(calibrate_current(-10000, 0, g(20000), 0, 0), -32000);
     }
 
     #[test]
     fn temperature_compensation_relative_to_25_c() {
+        // Gains as for a /5000 board (g(), see calibration_like_c).
         use crate::config::switches::system::CURRENT_TEMP_COMPENSATION as ON;
         use crate::measure::temp_filter::POWER_NTC_FAULT;
         let k = |c: i32| (2731 + 10 * c) as u16;
@@ -374,13 +384,13 @@ mod tests {
         // 783 ppm/K (C's slope): +20 K reads 1.566 % high, -20 K as much low.
         assert_eq!(temp_comp_ppm(ON, 783, k(45), 0), 15_660);
         assert_eq!(temp_comp_ppm(ON, 783, k(5), 0), -15_660);
-        assert_eq!(calibrate_current(2500, 0, 20000, 0, 15_660), 9846); // 100 A -> 98.46 A
-        assert_eq!(calibrate_current(-2500, 0, 20000, 0, 15_660), -9846);
-        assert_eq!(calibrate_current(2500, 0, 20000, 0, -15_660), 10159);
+        assert_eq!(calibrate_current(2500, 0, g(20000), 0, 15_660), 9846); // 100 A -> 98.46 A
+        assert_eq!(calibrate_current(-2500, 0, g(20000), 0, 15_660), -9846);
+        assert_eq!(calibrate_current(2500, 0, g(20000), 0, -15_660), 10159);
         // Limited to +-10 %.
         assert_eq!(temp_comp_ppm(ON, 65535, k(60), 0), COMP_LIMIT_PPM);
         assert_eq!(temp_comp_ppm(ON, 65535, k(-30), 0), -COMP_LIMIT_PPM);
-        assert_eq!(calibrate_current(8000, 0, 20000, 0, -COMP_LIMIT_PPM), 32000); // clamped
+        assert_eq!(calibrate_current(8000, 0, g(20000), 0, -COMP_LIMIT_PPM), 32000); // clamped
         // The factory coefficient 8 read as ppm/K: next to nothing.
         assert_eq!(temp_comp_ppm(ON, 8, k(60), 0), 280);
     }

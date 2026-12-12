@@ -1332,7 +1332,7 @@ mod tests {
         let v = (-10000i16).to_be_bytes();
         let (_, action) = handle_request(&req(0x10, 0x150E, 1, &v), &make_state(&rt, &cfg), &mut out);
         let WriteAction::Secondary { block } = action else { panic!() };
-        assert_eq!(secondary::current_calibration(&block).1, (20000i32 * -10000 / -9800) as u16);
+        assert_eq!(secondary::current_calibration(&block).1, (crate::board::DEFAULT_CURRENT_GAIN as i32 * -10000 / -9800) as u16);
         // 0x150F
         cfg.cells_in_series = 16;
         let (_, action) = handle_request(&req(0x10, 0x150F, 1, &3310u16.to_be_bytes()), &make_state(&rt, &cfg), &mut out);

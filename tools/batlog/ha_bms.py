@@ -489,9 +489,10 @@ class BmsHa:
                 s.update(dvcc_phase=DVCC_PHASES.get(w[4]), dvcc_float_reason=FLOAT_REASONS.get(w[5]))
         elif fc == 4 and reg == 0xA00C and n == 4 and len(d) == 8:
             # The firmware version (REGISTERS.md, since 2.0.0; older builds
-            # read 0): major, minor, patch, flags (bit 0 pre-release).
+            # read 0): major, minor, patch, flags (bit 0 pre-release, bit 1
+            # a 48200 V10 build).
             major, minor, patch, flags = struct.unpack(">4H", d)
-            self.set_fw_version(f"{major}.{minor}.{patch}{'-pre' if flags & 1 else ''}"
+            self.set_fw_version(f"{major}.{minor}.{patch}{'-pre' if flags & 1 else ''}{' V10' if flags & 2 else ''}"
                                 if (major, minor, patch) != (0, 0, 0) else None)
         elif fc == 4 and reg == 0xA100 and n == 0x50 and len(d) == 160:
             s.update(learned(struct.unpack(">80H", d)))

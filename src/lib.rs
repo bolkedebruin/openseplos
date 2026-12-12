@@ -53,10 +53,15 @@ pub const fn parse_version_part(s: &str) -> u8 {
     v as u8
 }
 
-/// Modbus FC04 0xA00C-0xA00F: major, minor, patch, flags (bit 0
-/// pre-release). `src/comms/modbus/REGISTERS.md`.
+/// Modbus FC04 0xA00C-0xA00F: major, minor, patch, flags ([`fw_flags`]). `src/comms/modbus/REGISTERS.md`.
 pub const fn fw_version_words() -> [u16; 4] {
-    [FW_VERSION[0] as u16, FW_VERSION[1] as u16, FW_VERSION_PATCH as u16, FW_PRERELEASE as u16]
+    [FW_VERSION[0] as u16, FW_VERSION[1] as u16, FW_VERSION_PATCH as u16, fw_flags()]
+}
+
+/// The version flags (Modbus 0xA00F): bit 0 a pre-release, bit 1 a
+/// 48200 V10 build (`board`).
+pub const fn fw_flags() -> u16 {
+    FW_PRERELEASE as u16 | (board::IS_V10 as u16) << 1
 }
 
 /// The firmware's name: OpenSeplos (boot log, Home Assistant, docs; on the
@@ -74,6 +79,7 @@ pub const fn cycles_us(us: u32) -> u32 {
 extern crate std;
 
 // By area; each folder's mod.rs lists its modules.
+pub mod board;
 pub mod config;
 pub mod shared;
 pub mod measure;
@@ -126,6 +132,6 @@ mod version_tests {
         let core = format!("{major}.{minor}.{FW_VERSION_PATCH}");
         assert!(FW_VERSION_STR == core || FW_VERSION_STR.starts_with(&format!("{core}-")), "{FW_VERSION_STR}");
         assert_eq!(FW_PRERELEASE, FW_VERSION_STR.contains('-'));
-        assert_eq!(fw_version_words(), [major as u16, minor as u16, FW_VERSION_PATCH as u16, FW_PRERELEASE as u16]);
+        assert_eq!(fw_version_words(), [major as u16, minor as u16, FW_VERSION_PATCH as u16, fw_flags()]);
     }
 }

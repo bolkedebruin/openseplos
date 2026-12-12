@@ -268,13 +268,18 @@ FILE` your own (e.g. your board's real gain). `--fg-scale`, `--cal-gain`
 and `--cal-offset` override the board's values. Without `--board`: scale 1,
 gain 5000, reads true on a ÷ 5000 build.
 
-`ci/board_fixtures.py` runs every board with OpenSeplos and the Seplos builds
-that matter for it (the board's own, the cross-flashes), +40 A and -40 A,
-and checks the current each reports over Modbus against its expected
-factor: 1× on the board's own builds, 2× for a 48200 V10 under a ÷ 5000
-build (Seplos's "double current"), 2× for OpenSeplos on all but the 48200
-V11 until the board profile (TODO.md). Locally every run starts through the
-Seplos bootloader and needs Seplos's builds in `firmware/`
+`ci/board_fixtures.py` runs every board with OpenSeplos's two builds (the
+default, for the 48200 V11, and `--features v10`, for the 48200 V10; it
+needs both ELFs, the second from `cargo build-fw --release --features v10
+--target-dir target/v10`) and the Seplos builds that matter for it (the
+board's own, the cross-flashes), +40 A and -40 A, and checks the current
+each reports over Modbus against its expected factor: 1× on the board's own
+builds, 2× for a 48200 V10 under a ÷ 5000 build (Seplos's "double
+current"), 0.5× for a 48200 V11 under a ÷ 10000 build, 2× for the default
+OpenSeplos build on the 48100s until the board profile (TODO.md).
+`--summary FILE` appends the board × firmware matrix as Markdown; the
+integration run puts it in its job summary. Locally every run starts
+through the Seplos bootloader and needs Seplos's builds in `firmware/`
 (`firmware/README.md`); CI runs OpenSeplos only.
 
 ## Runtime state

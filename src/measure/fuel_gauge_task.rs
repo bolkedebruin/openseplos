@@ -14,7 +14,8 @@ use crate::shared::Shared;
 /// 100 ms branch of the main loop).
 ///   Register 0: config, written once at start (0x0725, C 0x0800FD60).
 ///   Register 1: current. Raw value to rt+0x9A, calibrated (board offset
-///               and gain from the secondary config, /5000) and, with
+///               and gain from the secondary config, / the board's
+///               divisor, `board::CURRENT_DIVISOR`) and, with
 ///               cfg+0xDC bit7, temperature-compensated to rt+0x98 in
 ///               10 mA (`current::calibrate_current`, `temp_comp_ppm`).
 ///   Register 2: voltage, x 125 / 100 = mV to rt+0xD2.
@@ -41,7 +42,7 @@ pub async fn fuel_gauge_task(
         crate::config::secondary::current_calibration(&secondary.get())
     };
     let (mut offset, mut gain) = calibration();
-    defmt::info!("current sense: offset {} gain {}/5000", offset, gain);
+    defmt::info!("current sense: offset {} gain {}/{}", offset, gain, crate::board::CURRENT_DIVISOR);
     let mut generation = crate::config::GENERATION.load(core::sync::atomic::Ordering::Acquire);
 
     let mut buf = [0u8; 2];

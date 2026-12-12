@@ -42,7 +42,7 @@ writes).
         zero-writes on the boot path half done in every bit pattern
         class), for booting each in the emulator.
 
-    osbl.py pack [--out DIR] [--no-build] [--normal-elf E --installer-elf E]
+    osbl.py pack [--out DIR] [--no-build] [--normal-elf E --installer-elf E] [--board B]
         The installer pack for other owners (tools/install_openseplos.py):
         builds the normal image and the installer image (cargo build-fw
         --release, and with --features stage0-install; env without
@@ -50,9 +50,11 @@ writes).
         target/openseplos-installer/): both .ehex images, slot_a.bin,
         slot_b.bin, stage0.bin, the driver and blupdate.py, the ELFs (elf/,
         for the log), manifest.json, README.md and SHA256SUMS. The images
-        are named openseplos[-installer]-<version>-<build>; the version
+        are named openseplos[-installer]-<version>-<build>[-v10]; the version
         (Cargo.toml) and the bootloader's are in manifest.json and at the
-        top of README.md. No Seplos
+        top of README.md. --board "48200 V10" builds (or names, with
+        --no-build) the V10 board's images (--features v10, src/board.rs);
+        the default is "48200 V11". No Seplos
         bytes: the installer identifies the Seplos bootloader by CRC and
         patches it on the pack.
 """
@@ -544,9 +546,13 @@ def pack(args):
     if build_id.endswith("+"):
         print("WARNING: the tree has changes: the images are not a commit's (build id with '+')")
     version = fw_version()
-    tag = f"{version}-{build_id}"
     elfs = {}
-    for name, feats, opt in (("normal", (), "--normal-elf"), ("installer", ("stage0-install",), "--installer-elf")):
+    board = args.get("--board", "48200 V11")
+    if board not in ("48200 V11", "48200 V10"):
+        raise SystemExit(f"--board {board!r}: \"48200 V11\" or \"48200 V10\" (src/board.rs)")
+    v10 = ("v10",) if board == "48200 V10" else ()
+    tag = f"{version}-{build_id}" + ("-v10" if v10 else "")
+    for name, feats, opt in (("normal", v10, "--normal-elf"), ("installer", ("stage0-install",) + v10, "--installer-elf")):
         if opt in args:
             src = args[opt]
         elif "--no-build" in args:
@@ -580,8 +586,10 @@ def pack(args):
     readme = open(os.path.join(HERE, "pack_readme.md")).read()
     title, rest = readme.split("\n", 1)
     open(os.path.join(out, "README.md"), "w").write(
-        f"{title}\n\nOpenSeplos {version} (build {build_id}), OpenSeplos bootloader {bl_version}.\n{rest}")
-    manifest = {"version": version, "build": build_id, "normal": os.path.basename(images["normal"]),
+        f"{title}\n\nOpenSeplos {version} (build {build_id}), OpenSeplos bootloader {bl_version}, "
+        f"for the {board} board.\n{rest}")
+    manifest = {"version": version, "build": build_id, "board": board,
+                "normal": os.path.basename(images["normal"]),
                 "installer": os.path.basename(images["installer"]),
                 "stage0": {"len": len(s0), "crc32": f"{crc32(s0):08X}"},
                 "bootloader_version": bl_version,

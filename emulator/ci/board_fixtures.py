@@ -3,8 +3,9 @@
 the firmwares that run on them: the current each one reports for the same
 current through the shunt.
 
-    python3 emulator/ci/board_fixtures.py [--elf ELF] [--out DIR]
+    python3 emulator/ci/board_fixtures.py [--elf ELF] [--elf-v10 ELF] [--out DIR]
                                           [--only BOARD[,BOARD..]] [--jobs N]
+                                          [--summary FILE]
 
 Every run starts through the Seplos bootloader (firmware/seplos_bootloader.bin,
 as on the board) with --board, and the battery scenario "reading" of
@@ -14,13 +15,16 @@ median over the last 5 s of each step is compared with the expected
 reading: the true current times the run's factor (EXPECT below), within
 2 % + 0.3 A.
 
-Firmwares: the OpenSeplos ELF on every board, and Seplos's builds from
-firmware/ (local only, never in the repository; firmware/README.md). A
-local run fails without them; CI (CI set) has none and runs OpenSeplos
-only, directly from its vector table.
+Firmwares: OpenSeplos's two builds on every board (the default, for the
+48200 V11, and --features v10, for the 48200 V10; src/board.rs), and
+Seplos's builds from firmware/ (local only, never in the repository;
+firmware/README.md). A local run fails without them; CI (CI set) has none
+and runs OpenSeplos only, directly from its vector table. --summary
+appends the matrix as a Markdown table (CI: the job summary).
 
-Needs: the engine and the venv (emulator/README.md), the release ELF
-(cargo build-fw --release).
+Needs: the engine and the venv (emulator/README.md), both release ELFs:
+    cargo build-fw --release
+    cargo build-fw --release --features v10 --target-dir target/v10
 """
 import argparse
 import json
@@ -76,14 +80,22 @@ EXPECT = {
     # labelled "V10" of 2025-11-18 included (TODO.md, "Board variants")
     ("48200-v10", "48200 V1.5D"): 2.0,
     ("48200-v10", "48200 V1.50D \"V10\""): 2.0,
-    # OpenSeplos divides by 5000 on every board: true on a 48200 V11 only,
-    # until the board profile (TODO.md, "A board profile with automatic
-    # detection"); then these become 1.0
+    # OpenSeplos's default build divides by 5000: true on a 48200 V11 only.
+    # The 48100s need the board profile (TODO.md, "A board profile with
+    # automatic detection"); then these become 1.0
     ("48100-v10", "OpenSeplos"): 2.0,
     ("48100-v11", "OpenSeplos"): 2.0,
     ("48200-v10", "OpenSeplos"): 2.0,
     ("48200-v11", "OpenSeplos"): 1.0,
+    # OpenSeplos's V10 build divides by 10000: true on a 48200 V10, half on
+    # a V11. On the 48100s the current reads true too (the same divisor),
+    # but the rest of the build is the 48200's (200 A): not a 48100 build
+    ("48100-v10", "OpenSeplos V10"): 1.0,
+    ("48100-v11", "OpenSeplos V10"): 1.0,
+    ("48200-v10", "OpenSeplos V10"): 1.0,
+    ("48200-v11", "OpenSeplos V10"): 0.5,
 }
+OPENSEPLOS = ("OpenSeplos", "OpenSeplos V10")
 
 
 class Fail(Exception):
@@ -150,11 +162,48 @@ def run_one(board, fw, path, a, out, env):
     return board, fw, time.time() - t0, ok, res
 
 
+def made_for(fw, board):
+    """The build is made for the board: OpenSeplos's for the 48200 V11 and
+    V10 (src/board.rs), Seplos's as the board's seplos_builds say."""
+    if fw in OPENSEPLOS:
+        return board == ("48200-v10" if fw == "OpenSeplos V10" else "48200-v11")
+    return SEPLOS[fw][1] in boards.load(board)["seplos_builds"]
+
+
+def write_summary(path, boards_, firmwares, results):
+    """The matrix, firmware x board: the factor read (1x = true), the
+    +40 A step's reading, and whether it is the expected one."""
+    with open(path, "a") as f:
+        f.write("### Board fixtures: the current each firmware reads (+40 A through the shunt)\n\n")
+        f.write("| Firmware | " + " | ".join(boards_) + " |\n")
+        f.write("|---|" + "---|" * len(boards_) + "\n")
+        for fw in firmwares:
+            cells = []
+            for b in boards_:
+                if (b, fw) not in results:
+                    cells.append("")
+                    continue
+                ok, res = results[(b, fw)]
+                want = EXPECT[(b, fw)]
+                mark = "" if made_for(fw, b) else " ⚠"
+                if ok:
+                    amps = res.split(": ")[1].split(" / ")[1]
+                    cells.append(f"{amps} A ({want:g}×){mark}")
+                else:
+                    cells.append("❌ " + res[6:].replace("|", "/"))
+            f.write(f"| {fw} | " + " | ".join(cells) + " |\n")
+        f.write("\n1× reads the true current. ⚠ a build not made for that board (a "
+                "cross-flash), at its expected reading. ❌ not the expected reading.\n\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--elf", default=os.path.join(ROOT, "target", "thumbv7m-none-eabi", "release", "openseplos"))
     ap.add_argument("--out", default=None, help="keep the logs here (default: a temporary directory, "
                                                 "kept when a run fails)")
+    ap.add_argument("--elf-v10", default=os.path.join(ROOT, "target", "v10", "thumbv7m-none-eabi", "release", "openseplos"),
+                    help="the --features v10 build")
+    ap.add_argument("--summary", default=None, help="append the matrix to FILE as Markdown")
     ap.add_argument("--only", default=None, help="comma-separated boards")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--timeout", type=float, default=600, help="wall seconds per run")
@@ -162,7 +211,9 @@ def main():
     ci = bool(os.environ.get("CI"))
     if not os.path.exists(a.elf):
         sys.exit(f"missing {a.elf} (cargo build-fw --release)")
-    a.elf = os.path.abspath(a.elf)
+    if not os.path.exists(a.elf_v10):
+        sys.exit(f"missing {a.elf_v10} (cargo build-fw --release --features v10 --target-dir target/v10)")
+    elfs = {"OpenSeplos": os.path.abspath(a.elf), "OpenSeplos V10": os.path.abspath(a.elf_v10)}
     a.seplos_bl = os.path.exists(SEPLOS_BL)
     missing = [] if a.seplos_bl else [SEPLOS_BL]
     missing += [os.path.join(FW, f) for f, _ in SEPLOS.values() if not os.path.exists(os.path.join(FW, f))]
@@ -179,18 +230,23 @@ def main():
         for (b, fw) in EXPECT:
             if b != board:
                 continue
-            if fw == "OpenSeplos":
-                jobs.append((board, fw, a.elf))
+            if fw in OPENSEPLOS:
+                jobs.append((board, fw, elfs[fw]))
             elif os.path.exists(os.path.join(FW, SEPLOS[fw][0])):
                 jobs.append((board, fw, os.path.join(FW, SEPLOS[fw][0])))
     out = os.path.abspath(a.out) if a.out else tempfile.mkdtemp(prefix="board_fixtures.")
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ)
     failed = 0
+    results = {}
     with ThreadPoolExecutor(max_workers=a.jobs) as pool:
         for board, fw, dt, ok, res in pool.map(lambda j: run_one(*j, a, out, env), jobs):
             failed += not ok
+            results[(board, fw)] = (ok, res)
             print(f"{board:10s} {fw:22s} {dt:6.1f} s  {res}", flush=True)
+    if a.summary:
+        write_summary(a.summary, sel, [fw for fw in [*OPENSEPLOS, *SEPLOS]
+                                       if any((b, fw) in results for b in sel)], results)
     if ci and missing:
         print("SKIP (CI): without " + ", ".join(os.path.basename(m) for m in missing))
     print(f"logs: {out}")
