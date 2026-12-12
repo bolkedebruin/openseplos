@@ -8,12 +8,24 @@ current through the shunt.
                                           [--summary FILE]
 
 Every run starts through the Seplos bootloader (firmware/seplos_bootloader.bin,
-as on the board) with --board, and the battery scenario "reading" of
-ci/board_battery.json: idle, +40 A, -40 A, idle. ci/fault_probe.py reads
-FC04 0x1000 (the pack current, 0x1001, signed 10 mA) every 200 ms; the
-median over the last 5 s of each step is compared with the expected
-reading: the true current times the run's factor (EXPECT below), within
-2 % + 0.3 A.
+as on the board) with --board, the development pack's config page
+(testdata/pack_config_page.bin: 16S, 290 Ah, charge and discharge request
+180 A) and the battery scenario "reading" of ci/board_battery.json: idle,
++40 A, -40 A, idle. Two checks:
+
+  - The current: ci/fault_probe.py reads FC04 0x1000 (the pack current,
+    0x1001, signed 10 mA) every 200 ms; the median over the last 5 s of
+    each step is compared with the expected reading: the true current
+    times the run's factor (EXPECT below), within 2 % + 0.3 A.
+  - The limits: the emulator's --board-limits check (seplos_emu.py) on
+    every CAN 0x351: CCL at most the board's max_charge_current_a and the
+    configured 180 A, DCL at most its rated_current_a and 180 A. A build
+    made for the board must never break them, nor any run not in BREACH;
+    the runs in BREACH must (a build for a 200 A board on a 100 A board,
+    asking for the configured 180 A; Seplos's 48100 builds, which pass the
+    configured discharge request to DCL unclamped). The emulator's default ends a run at the breach (exit
+    code 4); here it runs on (--board-limits warn) so the current is
+    measured too, and the test fails instead.
 
 Firmwares: OpenSeplos's two builds on every board (the default, for the
 48200 V11, and --features v10, for the 48200 V10; src/board.rs), and
@@ -29,6 +41,7 @@ Needs: the engine and the venv (emulator/README.md), both release ELFs:
 import argparse
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -41,6 +54,7 @@ EMU = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(EMU)
 CI = os.path.join(EMU, "ci")
 BATTERY = os.path.join(CI, "board_battery.json")
+CONFIG_PAGE = os.path.join(ROOT, "testdata", "pack_config_page.bin")
 FW = os.path.join(ROOT, "firmware")
 SEPLOS_BL = os.environ.get("SEPLOS_BOOTLOADER") or os.path.join(FW, "seplos_bootloader.bin")
 sys.path.insert(0, EMU)
@@ -97,14 +111,33 @@ EXPECT = {
 }
 OPENSEPLOS = ("OpenSeplos", "OpenSeplos V10")
 
+# (board, firmware) runs whose CAN 0x351 asks for more than the board
+# allows (the emulator's "BOARD LIMIT"), and why. Every other run must stay
+# within the board and the config; an OpenSeplos build made for the board
+# never may.
+_FOR_200A = "a build for the 200 A board asks the 100 A board for the configured 180 A (CCL and DCL)"
+_SEPLOS_DCL = ("Seplos's 48100 builds send the configured discharge request as DCL unclamped "
+               "(180 A on a 100 A board); their CCL stays within the 100 A curve")
+BREACH = {
+    ("48100-v10", "OpenSeplos"): _FOR_200A,
+    ("48100-v11", "OpenSeplos"): _FOR_200A,
+    ("48100-v10", "OpenSeplos V10"): _FOR_200A,
+    ("48100-v11", "OpenSeplos V10"): _FOR_200A,
+    ("48100-v10", "48100 V1.18b V10"): _SEPLOS_DCL,
+    ("48100-v10", "48100 V1.5D"): _SEPLOS_DCL,
+    ("48100-v11", "48100 V1.30g V11"): _SEPLOS_DCL,
+    ("48100-v11", "48100 V1.5D"): _SEPLOS_DCL,
+}
+
 
 class Fail(Exception):
     pass
 
 
 def readings(ev_path):
-    """(t, current A) of every FC04 0x1000 answer."""
-    out, steps = [], []
+    """(t, current A) of every FC04 0x1000 answer, the scenario's steps, and
+    the highest CCL and DCL (A) of CAN 0x351."""
+    out, steps, ccl, dcl = [], [], 0, 0
     for line in open(ev_path):
         e = json.loads(line)
         if e["k"] == "step":
@@ -112,7 +145,11 @@ def readings(ev_path):
         elif e["k"] == "mb" and e.get("fc") == 4 and e.get("reg") == 0x1000 and e.get("d"):
             d = bytes.fromhex(e["d"])
             out.append((e["t"], int.from_bytes(d[2:4], "big", signed=True) / 100))
-    return out, steps
+        elif e["k"] == "can" and e.get("id") == 0x351:
+            d = bytes.fromhex(e["d"])
+            ccl = max(ccl, int.from_bytes(d[2:4], "little") / 10)
+            dcl = max(dcl, int.from_bytes(d[4:6], "little") / 10)
+    return out, steps, ccl, dcl
 
 
 def run_one(board, fw, path, a, out, env):
@@ -124,22 +161,31 @@ def run_one(board, fw, path, a, out, env):
     cmd = ["uv", "run", "--project", EMU, "--no-sync", os.path.join(CI, "fault_probe.py"),
            "--events", ev, path, "-v", "--board", board,
            "--eeprom", os.path.join(out, f"{name}.eeprom"),
+           "--cfg-page", CONFIG_PAGE, "--board-limits", "warn",
            "--scenario-file", BATTERY, "--scenario", "reading", "--stop-ms", str(STOP_MS)]
     if a.seplos_bl:
         cmd += ["--seplos-bootloader", SEPLOS_BL]
     t0 = time.time()
     want = EXPECT[(board, fw)]
-    if fw in SEPLOS and SEPLOS[fw][1] in boards.load(board)["seplos_builds"] and want != 1.0:
-        return board, fw, 0.0, False, f"FAIL  {fw} is in {board}'s seplos_builds but EXPECT says {want:g}x"
+    info = {"factor": want, "amps": None, "ccl": None, "dcl": None, "breach": None}
+    if made_for(fw, board) and (want != 1.0 or (fw in OPENSEPLOS and (board, fw) in BREACH)):
+        return board, fw, 0.0, False, f"FAIL  {fw} is made for {board} but EXPECT / BREACH say otherwise", info
     try:
         with open(log, "w") as f:
             subprocess.run(cmd, cwd=out, env=env, stdout=f, stderr=subprocess.STDOUT,
                            timeout=a.timeout, check=True)
+        text = open(log).read()
         if fw in SEPLOS:
             profile = SEPLOS[fw][1]
-            if f"Firmware profile: {profile} " not in open(log).read():
+            if f"Firmware profile: {profile} " not in text:
                 raise Fail(f"not the image of profile {profile}")
-        rd, steps = readings(ev)
+        rd, steps, info["ccl"], info["dcl"] = readings(ev)
+        m = re.search(r"BOARD LIMIT: (.*)", text)
+        info["breach"] = m.group(1) if m else None
+        if info["breach"] and (board, fw) not in BREACH:
+            raise Fail(f"BOARD LIMIT: {info['breach']}")
+        if not info["breach"] and (board, fw) in BREACH:
+            raise Fail(f"no BOARD LIMIT (CCL {info['ccl']:g} A, DCL {info['dcl']:g} A), expected one")
         if len(steps) != len(STEPS):
             raise Fail(f"{len(steps)} scenario steps, not {len(STEPS)}")
         got = []
@@ -153,13 +199,16 @@ def run_one(board, fw, path, a, out, env):
             if abs(m - exp) > 0.02 * abs(exp) + 0.3:
                 raise Fail(f"{label}: reads {m:+.2f} A, expected {exp:+.2f} A ({want:g} x {amps:+g} A)")
             got.append(f"{m:+.2f}")
-        res = f"ok    {want:g}x: " + " / ".join(got) + " A"
+            if amps > 0:
+                info["amps"] = m
+        res = (f"ok    {want:g}x: " + " / ".join(got) + f" A; CCL {info['ccl']:g} A, DCL {info['dcl']:g} A"
+               + ("; BOARD LIMIT (expected)" if info["breach"] else ""))
         ok = True
     except Fail as e:
         res, ok = f"FAIL  {e}", False
     except Exception as e:      # noqa: BLE001 - report every run
         res, ok = f"FAIL  {type(e).__name__}: {e}", False
-    return board, fw, time.time() - t0, ok, res
+    return board, fw, time.time() - t0, ok, res, info
 
 
 def made_for(fw, board):
@@ -171,10 +220,12 @@ def made_for(fw, board):
 
 
 def write_summary(path, boards_, firmwares, results):
-    """The matrix, firmware x board: the factor read (1x = true), the
-    +40 A step's reading, and whether it is the expected one."""
+    """The matrix, firmware x board: the +40 A step's reading and its factor
+    (1x = true), the highest CCL / DCL on CAN 0x351, and whether that is
+    the expected one."""
     with open(path, "a") as f:
-        f.write("### Board fixtures: the current each firmware reads (+40 A through the shunt)\n\n")
+        f.write("### Board fixtures: the current each firmware reads (+40 A through the shunt) "
+                "and the most it asks for (CCL / DCL; configured 180 A)\n\n")
         f.write("| Firmware | " + " | ".join(boards_) + " |\n")
         f.write("|---|" + "---|" * len(boards_) + "\n")
         for fw in firmwares:
@@ -183,17 +234,17 @@ def write_summary(path, boards_, firmwares, results):
                 if (b, fw) not in results:
                     cells.append("")
                     continue
-                ok, res = results[(b, fw)]
-                want = EXPECT[(b, fw)]
+                ok, res, info = results[(b, fw)]
                 mark = "" if made_for(fw, b) else " ⚠"
                 if ok:
-                    amps = res.split(": ")[1].split(" / ")[1]
-                    cells.append(f"{amps} A ({want:g}×){mark}")
+                    lim = f"{info['ccl']:g} / {info['dcl']:g} A" + (" 🛑" if info["breach"] else "")
+                    cells.append(f"{info['amps']:+.2f} A ({info['factor']:g}×), {lim}{mark}")
                 else:
                     cells.append("❌ " + res[6:].replace("|", "/"))
             f.write(f"| {fw} | " + " | ".join(cells) + " |\n")
-        f.write("\n1× reads the true current. ⚠ a build not made for that board (a "
-                "cross-flash), at its expected reading. ❌ not the expected reading.\n\n")
+        f.write("\n1× reads the true current. 🛑 CCL or DCL above the board's current (the "
+                "emulator's BOARD LIMIT). ⚠ a build not made for that board (a cross-flash), "
+                "as expected. ❌ not the expected result.\n\n")
 
 
 def main():
@@ -240,9 +291,9 @@ def main():
     failed = 0
     results = {}
     with ThreadPoolExecutor(max_workers=a.jobs) as pool:
-        for board, fw, dt, ok, res in pool.map(lambda j: run_one(*j, a, out, env), jobs):
+        for board, fw, dt, ok, res, info in pool.map(lambda j: run_one(*j, a, out, env), jobs):
             failed += not ok
-            results[(board, fw)] = (ok, res)
+            results[(board, fw)] = (ok, res, info)
             print(f"{board:10s} {fw:22s} {dt:6.1f} s  {res}", flush=True)
     if a.summary:
         write_summary(a.summary, sel, [fw for fw in [*OPENSEPLOS, *SEPLOS]

@@ -3,9 +3,18 @@
   "name": "48200-v10",
   "description": "Seplos BMS 3.0 16S 200 A, V10 (made before October 2023; 8 shunts beside the terminals). Gain: the V1.18b/V1.18c V10 builds' default. Seplos's \"V1.50D V10\" (2025-11-18) divides by 5000 and reads it double.",
   "rated_current_a": 200,
+  "max_charge_current_a": 200,
   "rated_capacity_ah": 200,
   "current_divisor": 10000,
-  "current_sense": {"counts_per_10ma": 0.42017},
-  "calibration": {"current_gain": 23800, "current_offset": 0, "model": "BMS16S200A-SP05B"},
-  "seplos_builds": ["c-48200-v1.18b-v10"]
+  "current_sense": {
+    "counts_per_10ma": 0.42017
+  },
+  "calibration": {
+    "current_gain": 23800,
+    "current_offset": 0,
+    "model": "BMS16S200A-SP05B"
+  },
+  "seplos_builds": [
+    "c-48200-v1.18b-v10"
+  ]
 }

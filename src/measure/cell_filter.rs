@@ -68,7 +68,8 @@ pub fn step_limits(current_10ma: i16, flow: u8, pack_state: u8) -> (u16, u16) {
     } else {
         0
     };
-    let x = (mag as u32 * 10_000) / 200_000;
+    // C: / 200000 on the 48200 (rated 200 A), / 100000 on the 48100
+    let x = (mag as u32 * 10_000) / (crate::board::RATED_CURRENT_A as u32 * 1000);
     if pack_state & state::ACTIVE == 0 {
         return (50, 50);
     }

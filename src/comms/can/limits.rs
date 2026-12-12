@@ -74,6 +74,10 @@ fn temp_window(low_k10: u16, high_k10: u16, lfp: (i16, i16)) -> (i16, i16) {
 /// DVCC never asks for more in either direction, whatever the configured
 /// currents say; `config::write::check` refuses them above it too.
 pub const BOARD_RATED_A: u16 = crate::config::write::bounds::BOARD_RATED_A;
+/// The most the board may be charged with (A,
+/// `config::write::bounds::BOARD_CHARGE_A`, `board::MAX_CHARGE_CURRENT_A`):
+/// DVCC's charge limit never asks for more.
+pub const BOARD_CHARGE_A: u16 = crate::config::write::bounds::BOARD_CHARGE_A;
 
 /// The cell stop (mV): no cell should pass it in a normal charge. 15 mV
 /// below the cell high-voltage alarm (3550 mV on the development pack, 3500
@@ -122,7 +126,7 @@ pub fn dvcc_config(cfg: &BmsConfig, settings: &Settings) -> DvccConfig {
     #[cfg(feature = "c-limits")]
     let curve = crate::charge::derating::curve_for(cfg.cell_ov_protection_mv);
     let ceiling = dvcc_ceiling_mv(cfg);
-    let max_charge = amps_to_da({ cfg.charge_request_current_a }.min(BOARD_RATED_A));
+    let max_charge = amps_to_da({ cfg.charge_request_current_a }.min(BOARD_CHARGE_A));
     // What CCL never exceeds on the highest cell: C's curve in the parity
     // build; else the backstop, 1C of the rated capacity to 0 A at the
     // ceiling (`derating::ChargeCurve`), not C's percentages of the 48200

@@ -217,8 +217,9 @@ pub fn interpolate_derating_curve(voltage_mv: u16, table: &[DeratingEntry; 4]) -
         }
     }
 
-    // Scale from 0..1000 to 0..200 (firmware does: result * 200 / 1000)
-    (factor as u32 * 200 / 1000) as u16
+    // Scale from 0..1000 to 0..200 A (firmware does: result * 200 / 1000;
+    // 100 on the 48100): the board's charge current
+    (factor as u32 * crate::board::MAX_CHARGE_CURRENT_A as u32 / 1000) as u16
 }
 
 /// Result of computing charge/discharge limits.

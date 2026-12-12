@@ -26,10 +26,18 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   Modbus 0xA00F bit 1 tells a V10 build, and the boot log names the board.
 
 **Emulator.**
-- Board fixtures (`emulator/boards/*.json`, a JSON Schema) for the 48100
-  and 48200, V10 and V11, and `seplos_emu.py --board`. `ci/board_fixtures.py`
-  checks the current each firmware reads on each board; the integration
-  run shows it as a matrix in its job summary.
+- Board files (`boards/*.json`, a JSON Schema) for the 48100 and 48200, V10
+  and V11: the current sense, the factory calibration, the rated and the
+  charge current. The firmware build takes its board constants from them
+  (`build.rs`: the current divisor, the default gain, the charge current
+  for CCL, the configured charge request and C's curve, the rated current
+  for DCL, the discharge request and the cell filter), and so does
+  `seplos_emu.py --board`, which also stops a run whose CAN 0x351 asks for
+  more than the board or the config allows (`--board-limits`).
+  `emulator/ci/board_fixtures.py` checks the current each firmware reads and
+  the limits it sends on each board; the integration run shows the matrix
+  in its job summary. Seplos's own 48100 builds send the configured
+  discharge request as DCL unclamped (180 A on a 100 A board).
 
 ## 2.1.0
 

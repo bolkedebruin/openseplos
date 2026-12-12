@@ -84,9 +84,10 @@ jobs:
       - name: Fault scenarios
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 emulator/ci/fault_scenarios.py --out fault-logs
-      # The four board fixtures (emulator/boards/): the current OpenSeplos's
-      # two builds (default, v10) read on each, as a matrix in the job
-      # summary (Seplos's builds and bootloader are local only).
+      # The four board fixtures (boards/): the current OpenSeplos's two
+      # builds (default, v10) read on each and the CCL/DCL they send against
+      # the board's limits, as a matrix in the job summary (Seplos's builds
+      # and bootloader are local only).
       - name: Board fixtures
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 emulator/ci/board_fixtures.py --out board-logs --summary "$GITHUB_STEP_SUMMARY"

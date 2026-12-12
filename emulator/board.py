@@ -1,10 +1,12 @@
-"""Board definitions for the emulator (seplos_emu.py --board NAME|FILE).
+"""Board definitions (the repository's boards/; seplos_emu.py --board
+NAME|FILE).
 
 A board is a JSON file checked against boards/board.schema.json: what the
 board brings to the firmware (its current sense, its factory calibration,
-its rated current and capacity), apart from the firmware build. The four
-Seplos BMS 3.0 16S boards are in boards/ (48100 / 48200, V10 / V11; their
-sources in each file's description and in TODO.md, "Board variants").
+its rated and charge current, its default capacity), apart from the
+firmware build. The four Seplos BMS 3.0 16S boards are in boards/ (48100 /
+48200, V10 / V11; their sources in each file's description and in TODO.md,
+"Board variants"). The firmware build reads them too (build.rs).
 
 The check covers the parts of JSON Schema the schema uses (type, required,
 properties, additionalProperties, enum, minimum, maximum,
@@ -15,7 +17,7 @@ import json
 import os
 import re
 
-BOARDS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "boards")
+BOARDS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "boards")
 SCHEMA = os.path.join(BOARDS_DIR, "board.schema.json")
 
 _TYPES = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float)}
@@ -60,6 +62,9 @@ def validate(board, schema=None):
     schema = schema or json.load(open(SCHEMA))
     errs = []
     _check(board, schema, "board", errs)
+    # Beyond the schema: the charge current within the rated current
+    if not errs and board["max_charge_current_a"] > board["rated_current_a"]:
+        errs.append("board.max_charge_current_a: above rated_current_a")
     return errs
 
 

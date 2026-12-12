@@ -249,14 +249,18 @@ board in `firmware/` (ignored by git; never commit them), more runs:
 The firmware reads the current as raw × gain ÷ divisor: raw from the fuel
 gauge, gain (and offset) from the calibration page, the divisor built in
 (÷ 10000 in every 48100 build and the 48200 V10 builds, ÷ 5000 in the 48200
-V11 builds and OpenSeplos). A board is what the hardware brings to that,
-apart from the build: a JSON file checked against
-`boards/board.schema.json` (JSON Schema 2020-12; `board.py` checks it at
-load, `python3 board.py [FILE..]` by hand):
+V11 builds and OpenSeplos's default build). A board is what the hardware
+brings to that, apart from the build: a JSON file in the repository's
+`boards/`, checked against `boards/board.schema.json` (JSON Schema 2020-12;
+`board.py` checks it at load, `python3 board.py [FILE..]` by hand). The
+firmware build reads the same files (`build.rs`, `src/board.rs`: the
+default build `48200-v11.json`, `--features v10` `48200-v10.json`):
 
 | Field | What |
 |---|---|
-| `rated_current_a`, `rated_capacity_ah` | the board's rating; the capacity goes to the config page (cfg+0xB0/0xB2) |
+| `rated_current_a` | the board's rated current: the most DCL (CAN 0x351) and the configured discharge request may be (firmware and `--board-limits`) |
+| `max_charge_current_a` | the most the board may be charged with: the most CCL and the configured charge request may be, the top of C's charge curve (firmware and `--board-limits`); 100 A on the 48100, 200 A on the 48200 |
+| `rated_capacity_ah` | the factory's default capacity, for the config page (cfg+0xB0/0xB2) when `--config` sets none |
 | `current_divisor` | the divisor of the Seplos builds made for the board |
 | `current_sense.counts_per_10ma` | the gauge's raw counts per 10 mA through the shunt (`--fg-scale`) |
 | `calibration.current_gain`, `.current_offset`, `.model` | the factory calibration page: +0x22, +0x20, the model string +0x3C (`--cal-gain`, `--cal-offset`) |
@@ -268,6 +272,14 @@ FILE` your own (e.g. your board's real gain). `--fg-scale`, `--cal-gain`
 and `--cal-offset` override the board's values. Without `--board`: scale 1,
 gain 5000, reads true on a ÷ 5000 build.
 
+With `--board` the emulator checks every CAN 0x351 the firmware sends
+(`--board-limits`): CCL at most `max_charge_current_a` and the configured
+charge request (cfg+0xCC), DCL at most `rated_current_a` and the configured
+discharge request (cfg+0xCE). The first breach logs `BOARD LIMIT: ...` and,
+with `error` (the default), ends the run with exit code 4; `warn` logs
+only, `off` checks nothing. E.g. a build for the 200 A board with a config
+of 180 A on `--board 48100-v11` stops at its first 0x351.
+
 `ci/board_fixtures.py` runs every board with OpenSeplos's two builds (the
 default, for the 48200 V11, and `--features v10`, for the 48200 V10; it
 needs both ELFs, the second from `cargo build-fw --release --features v10
@@ -276,7 +288,12 @@ board's own, the cross-flashes), +40 A and -40 A, and checks the current
 each reports over Modbus against its expected factor: 1× on the board's own
 builds, 2× for a 48200 V10 under a ÷ 5000 build (Seplos's "double
 current"), 0.5× for a 48200 V11 under a ÷ 10000 build, 2× for the default
-OpenSeplos build on the 48100s until the board profile (TODO.md).
+OpenSeplos build on the 48100s until the board profile (TODO.md). Every run
+uses the development pack's config page (`testdata/pack_config_page.bin`,
+180 A charge and discharge request) and the board limits: a build made for
+the board must stay within them; OpenSeplos's builds (for the 200 A board)
+on a 48100 must break them, and so do Seplos's own 48100 builds (DCL 180 A:
+they pass the configured discharge request on unclamped).
 `--summary FILE` appends the board × firmware matrix as Markdown; the
 integration run puts it in its job summary. Locally every run starts
 through the Seplos bootloader and needs Seplos's builds in `firmware/`

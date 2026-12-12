@@ -183,11 +183,14 @@ pub fn write_config_coils(base: &[u8; CONFIG_BYTES], addr: u16, count: u16, data
 
 /// The bounds of [`check`]'s rules.
 pub mod bounds {
-    /// The board's rated current (A): the 48200 (V11), the only board
-    /// OpenSeplos supports (TODO.md "Board variants"). The configured
-    /// charge and discharge request currents (cfg+0xCC / +0xCE, what DVCC
-    /// asks the inverter for at most) stay within it.
-    pub const BOARD_RATED_A: u16 = 200;
+    /// The board's rated current (A, `board::RATED_CURRENT_A`, from its
+    /// file in boards/): the configured discharge request current
+    /// (cfg+0xCE, what DVCC asks the inverter for at most) stays within it.
+    pub const BOARD_RATED_A: u16 = crate::board::RATED_CURRENT_A;
+    /// The most the board may be charged with (A,
+    /// `board::MAX_CHARGE_CURRENT_A`): the configured charge request
+    /// current (cfg+0xCC) stays within it.
+    pub const BOARD_CHARGE_A: u16 = crate::board::MAX_CHARGE_CURRENT_A;
 
     /// LFP (cell OV protection below 4100 mV, `charge::derating::is_li_ion`):
     /// the highest cell OV protection. LFP cells end their charge at
@@ -303,7 +306,7 @@ const RULES: [(Rule, Check); 20] = {
         (Rule::CellCount, |c| (1..=16).contains(&{ c.cells_in_series })),
         (Rule::RequestCurrent, |c| {
             let (chg, dsg) = (c.charge_request_current_a, c.discharge_request_current_a as i16);
-            chg <= BOARD_RATED_A && dsg.unsigned_abs() <= BOARD_RATED_A
+            chg <= BOARD_CHARGE_A && dsg.unsigned_abs() <= BOARD_RATED_A
         }),
         (Rule::CellHigh, |c| {
             high_side(c.cell_high_alarm_release_mv, c.cell_high_alarm_mv, c.cell_ov_protection_release_mv, c.cell_ov_protection_mv, u16::MAX)

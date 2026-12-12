@@ -2419,7 +2419,9 @@ class SeplosEmulator:
     """STM32F103VC emulator for Seplos BMS firmware."""
 
     stop_ms = None      # --stop-ms (set on the class by main, as vbat_path)
-    board = None        # --board: a board (board.py, boards/*.json; None: the defaults below)
+    board = None        # --board: a board (board.py, the repository's boards/*.json; None: the defaults below)
+    board_limits = "error"  # --board-limits error|warn|off
+    board_violation = None  # the first limit the firmware broke (--board-limits error ends the run)
     cal_gain = 5000     # --cal-gain: the calibration page's current gain
     cal_offset = 0      # --cal-offset: its current offset
     cal_page = "emu"    # --cal-page emu|erased|FILE
@@ -2434,8 +2436,9 @@ class SeplosEmulator:
         self.firmware_path = hex_file  # Needed for defmt decoding (ELF path)
         self.bms_config = load_bms_config(config_path)
         if self.board:
-            # --board: the board's rated capacity (cfg+0xB0/0xB2)
-            self.bms_config.setdefault("battery", {})["rated_capacity_ah"] = self.board["rated_capacity_ah"]
+            # --board: the factory's default capacity (cfg+0xB0/0xB2), when
+            # the --config sets none
+            self.bms_config.setdefault("battery", {}).setdefault("rated_capacity_ah", self.board["rated_capacity_ah"])
         self.battery = BatteryModel()
         self._periph_shadow = {}  # Fallback storage for unregistered MMIO reads
         self.display = CLIDisplay()
@@ -3040,6 +3043,8 @@ class SeplosEmulator:
                         clocked=apb1(bxcan.CAN1_RCC_BIT), **can_io)
         self.can2 = CAN("CAN2", bxcan.CAN2_IRQS, self.can_filters, can2=True,
                         clocked=apb1(bxcan.CAN2_RCC_BIT), **can_io)
+        if self.board and self.board_limits != "off":
+            self._watch_board_limits()
 
         def can_rcc_reset(reg, bits):
             if reg == RCC.APB1RSTR:
@@ -3408,6 +3413,46 @@ class SeplosEmulator:
         pending a masked or already-active exception is idempotent.
         """
         self.uc.ctl_nvic_set_pending(16 + irq_num)
+
+    # ----- The board's limits -----
+
+    def _watch_board_limits(self):
+        """--board: every CAN 0x351 the firmware sends (CVL, CCL, DCL in
+        0.1 V / 0.1 A, little-endian; Pylon and Victron alike) must ask for
+        no more than the board allows and the config page says: CCL at
+        most the board's max_charge_current_a and the configured charge
+        request (cfg+0xCC, A), DCL at most its rated_current_a and the
+        configured discharge request (cfg+0xCE, A, stored negative). A
+        configured 0 bounds nothing. The first breach is logged ("BOARD
+        LIMIT") and, with --board-limits error (the default), ends the run
+        with exit code 4."""
+        can = self.can2
+        orig = can._log_tx
+        b = self.board
+
+        def log_tx(tir_offset):
+            orig(tir_offset)
+            fid, data = can.tx_log[-1]
+            if fid != 0x351 or len(data) < 6:
+                return
+            ccl = int.from_bytes(bytes(data[2:4]), "little")
+            dcl = int.from_bytes(bytes(data[4:6]), "little")
+            cfg = bytes(self.uc.mem_read(FLASH_CONFIG_ADDR + 0xCC, 4))
+            chg_cfg = int.from_bytes(cfg[0:2], "little")
+            dsg_cfg = abs(int.from_bytes(cfg[2:4], "little", signed=True))
+            breaches = []
+            for what, got, board_a, cfg_a, key in (
+                    ("CCL", ccl, b["max_charge_current_a"], chg_cfg, "max_charge_current_a"),
+                    ("DCL", dcl, b["rated_current_a"], dsg_cfg, "rated_current_a")):
+                if got > board_a * 10:
+                    breaches.append(f"{what} {got / 10:g} A above the board's {board_a} A ({b['name']} {key})")
+                if 0 < cfg_a < 0xFFFF and got > cfg_a * 10:
+                    breaches.append(f"{what} {got / 10:g} A above the configured {cfg_a} A")
+            if breaches and not self.board_violation:
+                self.board_violation = f"t={self.since_power_on_ms():.0f} ms: " + "; ".join(breaches)
+                log.error(f"BOARD LIMIT: {self.board_violation}")
+
+        can._log_tx = log_tx
 
     # ----- Battery Data Injection -----
 
@@ -4380,6 +4425,9 @@ class SeplosEmulator:
                     self.vcycles += BATCH_SIZE * self.CPI
                 self.tick_count += 1
                 self.insn_count += count
+                if self.board_violation and self.board_limits == "error":
+                    log.error(f"--board-limits: stopping: {self.board_violation}")
+                    break
                 if self.stop_ms is not None and self.since_power_on_ms() >= self.stop_ms:
                     log.warning(f"--stop-ms: {self.since_power_on_ms():.0f} ms of guest time "
                                 f"since power-on, stopping")
@@ -4896,9 +4944,15 @@ def main():
     parser.add_argument("--board", default=None, metavar="NAME|FILE",
                         help="The board: a name in boards/ (%s) or a JSON file "
                              "(boards/board.schema.json): its current sense (--fg-scale), its factory "
-                             "calibration (--cal-gain, --cal-offset, model string) and rated capacity. "
+                             "calibration (--cal-gain, --cal-offset, model string) and default capacity "
+                             "(when --config sets none). "
                              "Without it: --fg-scale 1, --cal-gain 5000 (reads true on a /5000 build)"
                              % ", ".join(boards.names()))
+    parser.add_argument("--board-limits", choices=("error", "warn", "off"), default="error",
+                        help="With --board: CAN 0x351's CCL above the board's max_charge_current_a or the "
+                             "configured charge request, or its DCL above the rated current or the configured "
+                             "discharge request: error (log \"BOARD LIMIT\", end the run, exit code 4; the "
+                             "default), warn (log only), off")
     parser.add_argument("--fg-scale", type=float, default=None, metavar="F",
                         help="Fuel gauge: raw current counts per 10 mA that flow (default 1.0, or "
                              "the --board's)")
@@ -4948,6 +5002,7 @@ def main():
     except ValueError as e:
         parser.error(str(e))
     SeplosEmulator.board = board
+    SeplosEmulator.board_limits = args.board_limits
     cal = board["calibration"] if board else {}
     SeplosEmulator.cal_gain = args.cal_gain if args.cal_gain is not None else cal.get("current_gain", 5000)
     SeplosEmulator.cal_offset = args.cal_offset if args.cal_offset is not None else cal.get("current_offset", 0)
@@ -5124,6 +5179,8 @@ def main():
 
     if emu.gdb:
         emu.gdb.stop()
+    if emu.board_violation and emu.board_limits == "error":
+        sys.exit(4)
 
 
 if __name__ == "__main__":
