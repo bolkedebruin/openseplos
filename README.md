@@ -15,7 +15,8 @@ are listed in [`src/IMPROVEMENTS.md`](src/IMPROVEMENTS.md); the main ones are
 dynamic charge limits for the inverter (DVCC, [`src/comms/can/VICTRON_CVL.md`](src/comms/can/VICTRON_CVL.md)),
 an EKF state of charge, a balancing and resistance learner, and an optional
 pack-to-pack protocol for several packs in parallel ("bank mode",
-[`src/bank/DESIGN.md`](src/bank/DESIGN.md)).
+[`src/bank/DESIGN.md`](src/bank/DESIGN.md)). Connecting a pack to a Victron
+GX, with the GX and ESS settings to use: [`docs/victron-gx.md`](docs/victron-gx.md).
 
 The repository also holds a small A/B **bootloader** in Rust
 ([`bootloader/`](bootloader/DESIGN.md)) that installs next to the Seplos
@@ -197,6 +198,7 @@ with another `CARGO_HOME`, or take them from CI.
 
 | Path | What |
 |---|---|
+| `docs/` | guides for owners: [`docs/victron-gx.md`](docs/victron-gx.md), connecting to a Victron GX |
 | `src/` | the firmware (`src/ARCHITECTURE.md`; Modbus map `src/comms/modbus/REGISTERS.md`; CAN `src/comms/can/PROTOCOLS.md`) |
 | `bootimage/`, `bootloader/` | the bootloader's shared formats (host-tested) and the bootloader itself (`bootloader/DESIGN.md`) |
 | `examples/` | host programs: replays of recorded data, the bank and pack simulators (`examples/pack_sim/README.md`), equivalence checks |
