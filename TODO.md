@@ -379,8 +379,9 @@ CAN identical with `c-limits`, protection timing within 0.2-0.8 s.
 ## GPIO / drive audit (2026-11-24, C V1.43l vs Rust; static, drive, V11 board, emulator)
 
 Pin map is right for the V11 board (V1.42d/V1.5D use the same pins, ADC
-channels, bit-bang buses and current scale /5000 as V1.43l; V10 builds
-divide by 10000, the "double current"). The 100 ms MOSFET driver matches
+channels, bit-bang buses and current scale /5000 as V1.43l; the 48200 V10
+builds divide by 10000, the "double current", and so does every 48100
+build, see "Board variants"). The 100 ms MOSFET driver matches
 C line by line, and the FET/PE9/PC4/PC5/PD11 init matches. Open, by risk:
 
 - [x] **Current calibration** (2026-11-24, `current::calibrate_current`):
@@ -832,7 +833,7 @@ rated current.
 | Charge-current curve top: factor × … ÷ 1000 (0x0801515E) | 100 A | 200 A |
 | Gain calibration window (0x0800A6C0) | −70…−30 A, ±20 A | −140…−60 A, ±40 A |
 | Zero-current window (0x0800A714, Modbus 0x150D) | ±20 A | ±40 A |
-| Current temperature compensation (0x0800E340; off by default) | 1103 / 5934, 1.5 / 1.0 A | 979 / 4124, 3.0 / 2.0 A |
+| Current temperature compensation (0x0800E340; off by default; the thresholds compare the filtered current in whole amps) | 1103 / 5934, 15 / 10 A | 979 / 4124, 30 / 20 A |
 | cfg+0xD2 default (that compensation's coefficient) | 6 | 8 |
 | Default capacities (cfg+0xB0/B2/B4, capacity record) | 100 / 100 / 50 Ah | 200 / 200 / 100 Ah |
 
@@ -859,13 +860,25 @@ So no one should flash it on a 48100 until this is done.
        factory writes the real model there:** the development pack's 0x1700
        identity reads "BMS16S200A-SP05B" (2026-11-30). **C's own built-in
        default is "XZH16S100A-TEST01" in the 48100 and the 48200 builds
-       alike** (V10: "ZXH16S100A-TEST01"). So only a factory string counts,
-       not the default. The model string doesn't say V10 or V11.
-    2. Else the calibrated current gain: 48100 near 10000 (÷ 10000), 48200
-       V11 near 20000 (÷ 5000; the development pack has 25364). Accept only clear
-       ranges. **It cannot tell a 48200 V10 from a V11:** V10's default is
-       23800 (÷ 10000), inside V11's range. V10 needs another marker or
-       the manual setting.
+       alike**. "ZXH16S100A-TEST01" is a typo in every 2024-03 build (V10
+       and V11), fixed in V11's V1.42d and kept in 48200 V10 V1.18c: not a
+       V10 marker. So only a factory string counts, not the default. The
+       model string doesn't say V10 or V11.
+    2. Else the calibrated current gain: 48100 near 10000 (V11) or 6250
+       (V10), both ÷ 10000; 48200 V11 near 20000 (÷ 5000; the development
+       pack has 25364). Accept only clear ranges. **It cannot tell a 48200
+       V10 from a V11:** V10's default is 23800 (÷ 10000), inside V11's
+       range. V10 needs another marker or the manual setting.
+    3. A hint, not proof: the serial prefix (secondary +0x50, the first two
+       characters of 0x1700's serial) is the version of the last Seplos
+       build that ran, written at every start ("07"/"08" by the 48200 V10
+       builds V1.18b/V1.18c, "13"/"14"/"15" by the V11 lineage, "15" by
+       every V1.5D/V1.50D). Seplos's own rule "0.x = V10, 1.x = V11" reads
+       this prefix, so it names the last build, not the board. Read it once
+       at the first start, before `fix_serial_prefix` overwrites it.
+  - **Gain bounds per profile:** `secondary::bounds::CURRENT_GAIN`
+    (10000..=40000) refuses every gain calibration on a 48100 V10 (about
+    6250). The bounds come from the profile.
   - **When detection is unsure: don't guess.** Either wrong profile is
     unsafe one way or the other:
     - a 48200 run as a 48100 reads half the current, so the protections
@@ -911,6 +924,31 @@ So no one should flash it on a 48100 until this is done.
     before trusting it.
   - **Profile:** ÷ 10000 with the rated current 200 A (the other 48200
     constants). Detection needs a marker other than the gain, see above.
+  - **Emulator, a 48200 V10 board on a ÷ 5000 build (2026-12-12):** 50 A
+    reads 100 A and the charge path goes to the current limiter in 2.9 s;
+    120 A trips discharge over-current at 11 s (as 240 A); 250 A trips the
+    fast over-current in 0.3 s; the SOC counts 2× fast.
+- [x] **The 48100 V10 needs no profile of its own** (checked 2026-12-12,
+      static and emulator).
+  - 48100 V10 V1.18b and V11 V1.30g (2024-03) are the same code: 5 bytes
+    apart, all defaults (gain 6250 against 10000, cfg+0xDC bit 7 on
+    against off, serial prefix "07" against "13"). Every 48100 build
+    divides by 10000, V10 and V11 alike.
+  - Seplos's single 48100 build (V1.42d on) reads a 48100 V10 right: the
+    factory gain stays on the calibration page (a factory reset doesn't
+    touch it). In the emulator, V1.5D on a V10 board gives the same
+    readings, trips and SOC rate as V1.18b. With the calibration page
+    lost it reads 1.6× high (default gain 10000), until a 0x150E
+    calibration. A factory reset under V1.42d on turns the temperature
+    compensation off (V10's default was on).
+  - So the 48100 profile covers both revisions, with the gain bounds
+    wide enough for 6250. Not seen yet: a real 48100 calibration page.
+  - Raw counts per amp at the default gains: 48100 V10 160, V11 100;
+    48200 V10 42, V11 25 (the development pack 19.7). V10's sense element
+    gives 1.6-1.7× V11's counts; the 100 A board's about 4× the 200 A's.
+  - Seplos: V10 boards are those made before October 2023, 8 shunts
+    beside the terminals; V11 has 2 between them. The firmware has no way
+    to tell them apart.
 
 ## Multi-pack (later)
 

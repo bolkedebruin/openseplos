@@ -1479,6 +1479,8 @@ class I2CFuelGauge(I2CSlave):
       Register 2: raw voltage (u16, scaled to mV)
     """
 
+    scale = 1.0     # --fg-scale (set on the class by main)
+
     def __init__(self, battery, gate=None):
         self.battery = battery
         # --fet-current: gate(current) -> the current that flows through
@@ -1517,6 +1519,9 @@ class I2CFuelGauge(I2CSlave):
             raw = self.battery.pack_current  # 10mA units
             if self.gate:
                 raw = self.gate(raw)
+            # --fg-scale: gauge counts per 10 mA that flow (the board's
+            # sense element; 1.0 = one count per 10 mA)
+            raw = round(raw * self.scale)
             raw = max(-32000, min(32000, raw))
             val = raw & 0xFFFF
         elif reg == 2:
@@ -1920,12 +1925,27 @@ FW_IMAGES = {
                  "c99855cc3c6e7709610d23fb996d9d66e2dfe0a2b6958070cb1db49a2d4071b6"),
     "c-v1.5d": (0x08008000, 101096,
                 "e86f9a73e848c39a90ea8dace5366a699be2cb3b94a98acceaca006dca41a0eb"),
+    # Seplos's other BMS 3.0 builds (the 48100 board, the V10 boards): the C
+    # heuristics (the RAM address scan: the display, the BLE module's and
+    # the bridge's pack address) work on them; no fixed-address hooks.
+    "c-48100-v1.18b-v10": (0x08008000, 84572,
+                           "db92a2ea3e1f0e35ad9adab2ddd39ea7883454cf791016534c2037f6d93628fa"),
+    "c-48100-v1.30g-v11": (0x08008000, 84572,
+                           "2c8b26f61867223137f138f2998c214de091717e66c213967031f7d0e6bcaacd"),
+    "c-48100-v1.5d": (0x08008000, 101092,
+                      "433d21cca0a3c2296907aec12331d940d7f2cd49244b6dd81a445e85cd0a551f"),
+    "c-48200-v1.18b-v10": (0x08008000, 84572,
+                           "8bafe9d652b20db8501591438e5cd4c4c8f20945fd20f94690cfcffe0f5dddb2"),
+    "c-48200-v1.30g-v11": (0x08008000, 84576,
+                           "466f4ab028ab2813de3f73efb9380913017ce35745ec9af99947c822a7976d9d"),
+    "c-48200-v1.50d-v10": (0x08008000, 93304,
+                           "866229faac3220c8e02c2437a118050be2dc45384fd6b8bf84a98fccfeac8d32"),
 }
-FW_PROFILES = ("auto", "c-v1.43l", "c-v1.5d", "none")
+FW_PROFILES = ("auto",) + tuple(FW_IMAGES) + ("none",)
 # Profiles that get the C-firmware heuristics (RAM addresses found by C
 # instruction patterns, the spin-wait breaker): any known C image. The hooks
 # at fixed C V1.43l addresses need "c-v1.43l".
-C_PROFILES = ("c-v1.43l", "c-v1.5d")
+C_PROFILES = tuple(FW_IMAGES)
 
 # The boot stand-in (emulator/bootstub/bootstub.S): its signature in the
 # first KB and its download loop (where the Seplos download mode would run).
@@ -2398,6 +2418,10 @@ class SeplosEmulator:
     """STM32F103VC emulator for Seplos BMS firmware."""
 
     stop_ms = None      # --stop-ms (set on the class by main, as vbat_path)
+    cal_gain = 5000     # --cal-gain: the calibration page's current gain
+    cal_offset = 0      # --cal-offset: its current offset
+    cal_page = "emu"    # --cal-page emu|erased|FILE
+    cfg_page = "emu"    # --cfg-page emu|erased|FILE
 
     def __init__(self, hex_file, trace=False, verbose=False, config_path=None,
                  bootloader=None, marker=True, fw_profile=None, flash=None):
@@ -3776,6 +3800,14 @@ class SeplosEmulator:
         # ----- Write flash config to 0x0803E000 -----
         # flash_config_verify_and_restore reads bms_config_t from here.
         flash_cfg = build_flash_config(self.bms_config)
+        if self.cfg_page == "erased":
+            # --cfg-page erased: the firmware finds no config and uses
+            # (and writes) its own built-in defaults
+            flash_cfg = b"\xff" * len(flash_cfg)
+        elif self.cfg_page != "emu":
+            # --cfg-page FILE: a raw config page (e.g. another board's, as
+            # its firmware left it)
+            flash_cfg = open(self.cfg_page, "rb").read()
         if not self.restored:  # after a system reset the flash is the firmware's
             uc.mem_write(FLASH_CONFIG_ADDR, flash_cfg)
             uc.mem_write(FLASH_CONFIG_ADDR - FLASH_BASE, flash_cfg)
@@ -3788,8 +3820,8 @@ class SeplosEmulator:
         cfg2 = bytearray(0x94)  # 148 bytes = 37 words
         for i in range(16):
             struct.pack_into('<H', cfg2, i * 2, 5000)  # cell calibration
-        struct.pack_into('<H', cfg2, 0x20, 0)      # current offset = 0
-        struct.pack_into('<H', cfg2, 0x22, 5000)   # current cal_factor = 5000 (unity)
+        struct.pack_into('<H', cfg2, 0x20, self.cal_offset & 0xFFFF)  # current offset (--cal-offset, 0)
+        struct.pack_into('<H', cfg2, 0x22, self.cal_gain)   # current cal_factor (--cal-gain; 5000 = unity for /5000)
         # Product identity (Modbus FC04 0x1700 = cfg2[0x28:0x8E], raw ASCII),
         # as in V1.43l's built-in defaults at 0x0801E540. The Seplos PC tool
         # reads this block first when scanning for a BMS.
@@ -3801,6 +3833,12 @@ class SeplosEmulator:
         for i in range(36):
             checksum = (checksum + struct.unpack_from('<I', cfg2, i * 4)[0]) & 0xFFFFFFFF
         struct.pack_into('<I', cfg2, 0x90, (~checksum - 1) & 0xFFFFFFFF)
+        if self.cal_page == "erased":
+            # --cal-page erased: the firmware's own calibration defaults
+            cfg2 = bytearray(b"\xff" * len(cfg2))
+        elif self.cal_page != "emu":
+            # --cal-page FILE: a raw calibration page (0x94 bytes)
+            cfg2 = bytearray(open(self.cal_page, "rb").read())
         if not self.restored:
             uc.mem_write(FLASH_CONFIG2_ADDR, bytes(cfg2))
             uc.mem_write(FLASH_CONFIG2_ADDR - FLASH_BASE, bytes(cfg2))
@@ -4847,6 +4885,19 @@ def main():
                         help="The scenario's current flows only through the MOSFETs the firmware has on "
                              "(charge: PA11 or PE13, discharge: PA10 or PD0); otherwise the current "
                              "sense reads 0, as on a pack whose FETs opened")
+    parser.add_argument("--fg-scale", type=float, default=1.0, metavar="F",
+                        help="Fuel gauge: raw current counts per 10 mA that flow (default 1.0)")
+    parser.add_argument("--cal-gain", type=int, default=5000, metavar="N",
+                        help="Calibration page (0x0803F000) current gain at +0x22 (default 5000: "
+                             "unity for a /5000 build)")
+    parser.add_argument("--cal-offset", type=int, default=0, metavar="N",
+                        help="Calibration page current offset at +0x20 (default 0)")
+    parser.add_argument("--cal-page", default="emu", metavar="emu|erased|FILE",
+                        help="The calibration page 0x0803F000: emu (built here, --cal-gain/--cal-offset), "
+                             "erased (the firmware's own defaults), or a raw page from FILE")
+    parser.add_argument("--cfg-page", default="emu", metavar="emu|erased|FILE",
+                        help="The config page 0x0803E000: emu (from --config), erased (the firmware's "
+                             "own defaults), or a raw page from FILE")
     parser.add_argument("--chain", action="store_true",
                         help="CAN hub: PD3-PD6 on the pack chain's wires (the RJ45 pins 3, 4, 6 "
                              "between neighbours, the hub's pack_chain.py; gpio_chain.py)")
@@ -4877,6 +4928,11 @@ def main():
     SeplosEmulator.stop_ms = args.stop_ms
     SeplosEmulator.clone_timer_ug = args.clone_timer_ug
     SeplosEmulator.fet_gating = args.fet_current
+    SeplosEmulator.cal_gain = args.cal_gain
+    SeplosEmulator.cal_offset = args.cal_offset
+    SeplosEmulator.cal_page = args.cal_page
+    SeplosEmulator.cfg_page = args.cfg_page
+    I2CFuelGauge.scale = args.fg_scale
     emu = SeplosEmulator(args.firmware, trace=args.trace, verbose=args.verbose,
                          config_path=args.config, bootloader=args.seplos_bootloader,
                          marker=not args.no_marker, fw_profile=args.fw_profile, flash=flash)

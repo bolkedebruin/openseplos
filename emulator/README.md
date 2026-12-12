@@ -238,6 +238,19 @@ board in `firmware/` (ignored by git; never commit them), more runs:
   OpenSeplos (`seplos_emu.py image.hex`; the C-specific hooks switch on by
   its SHA-256); `tools/app_parity.py` compares both firmwares' Modbus
   answers.
+- Seplos's other BMS 3.0 builds run too, with the C heuristics but no
+  fixed-address hooks (`FW_IMAGES`: 48100 V1.18b V10, V1.30g V11, V1.5D;
+  48200 V1.18b V10, V1.30g V11, "V1.50D V10"). The board's current sense
+  is set apart from the build: the firmware reads raw × gain ÷ divisor
+  (÷ 10000 in every 48100 build and the 48200 V10 builds, ÷ 5000 in the
+  48200 V11 builds), the gauge gives `--fg-scale` counts per 10 mA, and
+  the calibration page holds `--cal-gain`/`--cal-offset`. A board at its
+  factory gain: 48100 V10 `--fg-scale 1.6 --cal-gain 6250`, 48100 V11
+  `--fg-scale 1 --cal-gain 10000`, 48200 V10 `--fg-scale 0.42 --cal-gain
+  23800`, 48200 V11 `--fg-scale 0.25 --cal-gain 20000` (the default,
+  gain 5000 at scale 1, reads the same). `--cal-page erased` and
+  `--cfg-page erased` start a build on its own defaults; `--cal-page FILE`
+  and `--cfg-page FILE` load raw pages, e.g. one another build left.
 
 ## Runtime state
 
