@@ -2030,6 +2030,7 @@ mod tests {
     /// Tail current while the top cell is regulated ends the charge as
     /// `TopCellTail`, which is not a full charge (the interval keeps running).
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn test_dvcc_top_cell_tail_is_not_full() {
         let mut config = seplos_full_config();
         config.cvl_ramp_per_sec = 0;
@@ -2202,6 +2203,7 @@ mod tests {
 
     /// Temperature zero points from the config move the derating windows.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn test_dvcc_temperature_zero_points() {
         let mut config = seplos_config();
         config.ccl_ramp_per_sec = 0;

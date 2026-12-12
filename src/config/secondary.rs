@@ -148,11 +148,14 @@ pub fn fix_serial_prefix(block: &mut [u8; SECONDARY_BYTES]) -> bool {
 pub mod bounds {
     /// Each cell gain (x / 5000): +-10 %.
     pub const CELL_GAIN: core::ops::RangeInclusive<u16> = 4500..=5500;
-    /// The current gain (x / the board's divisor): half to twice C's
-    /// default 20000 (V10: 23800). It is
-    /// per board (the development pack's: 25364), so no tighter window fits every
-    /// board; [`CURRENT_GAIN_STEP_PERCENT`] bounds each round instead.
-    pub const CURRENT_GAIN: core::ops::RangeInclusive<u16> = 10_000..=40_000;
+    /// The current gain (x / the board's divisor): half to twice the
+    /// board's default (`board::DEFAULT_CURRENT_GAIN`: 48200 V11 20000, so
+    /// 10000..=40000; 48200 V10 23800; 48100 10000, so 5000..=20000, which
+    /// holds a 48100 V10 near 6250). It is per board (the development
+    /// pack's: 25364), so no tighter window fits every board;
+    /// [`CURRENT_GAIN_STEP_PERCENT`] bounds each round instead.
+    pub const CURRENT_GAIN: core::ops::RangeInclusive<u16> =
+        crate::board::DEFAULT_CURRENT_GAIN / 2..=crate::board::DEFAULT_CURRENT_GAIN.saturating_mul(2);
     /// The current gain calibration: the real current within this many
     /// percent of the measured one (C: within 40 A, up to 67 % at 60 A).
     pub const CURRENT_GAIN_STEP_PERCENT: i32 = 10;
@@ -189,18 +192,21 @@ pub fn zero_current(block: &[u8; SECONDARY_BYTES], raw: i16) -> Option<[u8; SECO
 }
 
 /// Modbus 0x150E current gain calibration (C 0x0800A6C4): `actual` is the
-/// real current in 10 mA, a discharge of 60..140 A (-14000..-6000), within
-/// 40 A of the filtered current rt+0x8B; then gain = actual x gain /
-/// measured (signed, truncating). `None` = exception 03.
+/// real current in 10 mA, a discharge of 0.3 to 0.7 times the board's rated
+/// current (48200: 60..140 A, -14000..-6000; 48100: 30..70 A, C 0x0800A6C0),
+/// within 0.2 times it of the filtered current rt+0x8B (40 A, 20 A); then
+/// gain = actual x gain / measured (signed, truncating). `None` = exception 03.
 ///
 /// Deliberate differences ([`bounds`]): `actual` within 10 % of the
 /// measured current, and the new gain within [`bounds::CURRENT_GAIN`].
 pub fn calibrate_current_gain(block: &[u8; SECONDARY_BYTES], actual: i16, filtered_10ma: i16) -> Option<[u8; SECONDARY_BYTES]> {
-    if (actual as i32 + 0x36B0) as u32 > 0x1F40 {
+    // 48200: actual + 14000 within 0..=8000 (0x36B0, 0x1F40); diff < 4000 (0xFA0)
+    let rated = crate::board::RATED_CURRENT_A as i32;
+    if (actual as i32 + 70 * rated) as u32 > (40 * rated) as u32 {
         return None;
     }
     let diff = (filtered_10ma as i32 - actual as i32).unsigned_abs() as u16;
-    if diff >= 0xFA0 {
+    if diff as i32 >= 20 * rated {
         return None;
     }
     if 100 * diff as i32 > bounds::CURRENT_GAIN_STEP_PERCENT * (actual as i32).abs() {
@@ -299,6 +305,7 @@ mod tests {
 
     /// Calibrations as C computes them (the development pack's page as start).
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn calibrations_like_c() {
         let mut blk = SECONDARY_DEFAULTS;
         blk[0x22..0x24].copy_from_slice(&25364u16.to_le_bytes());
@@ -331,6 +338,7 @@ mod tests {
     /// Repeated calibrations stop at the bounds: 0x150F at +50 mV a round,
     /// 0x150E at +10 %, 0x150D with 2 A flowing each time.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn repeated_calibrations_are_bounded() {
         let mut blk = SECONDARY_DEFAULTS;
         let mut rounds = 0;
@@ -383,6 +391,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn defaults_match_c_firmware_bytes() {
         // Spot-check against the V1.43l dump of 0x0801E540 (V10: V1.18c's,
         // gain 23800 = 0x5CF8).

@@ -302,6 +302,7 @@ mod tests {
     /// DVCC never asks for more than the board's rated current, whatever
     /// the configured currents say.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn board_rating_caps_the_configured_currents() {
         let mut c = BmsConfig::c_factory_default();
         c.charge_request_current_a = 180;
@@ -371,6 +372,7 @@ mod tests {
     /// The development pack's config page (2026-11-25): alarm 3550, so absorption
     /// 3500 (56.0 V), stop 3535, top-cell target 3520, all below the alarm.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn dvcc_config_real_pack() {
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pack_config_page.bin");
         let flash = std::fs::read(p).unwrap();
@@ -398,6 +400,7 @@ mod tests {
     /// configured current.
     #[cfg(not(feature = "c-limits"))]
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn dvcc_backstop_from_the_pack() {
         use crate::charge::derating::ChargeCurve;
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pack_config_page.bin");
@@ -599,6 +602,7 @@ mod tests {
     /// changes nothing; it binds with a colder alarm, a higher configured
     /// current or a smaller capacity.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn the_cold_limit_and_the_temperature_window() {
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pack_config_page.bin");
         let flash = std::fs::read(p).unwrap();

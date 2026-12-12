@@ -1176,6 +1176,7 @@ mod tests {
     /// FC10 0x1300 as C 0x0801235A: n > 1 saves, n = 1 does not, a bad
     /// range answers 02 and still saves, rt+0xDC bit3 answers 06.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn fc10_1300_config_write() {
         let mut rt = zeroed_runtime();
         rt.full_capacity_ah100 = 18000;
@@ -1190,7 +1191,7 @@ mod tests {
         assert!(save);
         assert_eq!(&c[0x14..0x18], &[0x7A, 0x0D, 0xDE, 0x0D]);
         assert_eq!(cfgw::capacities(&c), (18000, 9000), "live capacities");
-        let mut want = crate::config::defaults::C_FACTORY_PRIMARY;
+        let mut want = crate::config::defaults::FACTORY_PRIMARY;
         want[0x14..0x18].copy_from_slice(&[0x7A, 0x0D, 0xDE, 0x0D]);
         cfgw::set_capacities(&mut want, 18000, 9000);
         assert_eq!(c, want, "nothing else changes");
@@ -1309,6 +1310,7 @@ mod tests {
 
     /// 0x150D-0x150F calibrations and 0x151B.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn fc10_calibrations_and_parameter_reset() {
         let mut rt = zeroed_runtime();
         rt.current_raw = -12;

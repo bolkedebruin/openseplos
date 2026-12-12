@@ -167,6 +167,7 @@ fn paused_and_bleeding_windows_are_dropped() {
 /// before the backstop: 153 / 64 A, and 180 / 100 A compensated.)
 #[cfg(not(feature = "c-limits"))] // the default build's backstop (`dvcc_config`)
 #[test]
+#[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
 fn high_current_bulk() {
     let cfg = pack();
     let d = dvcc_config(&cfg, &crate::storage::settings::Settings::DEFAULT);
@@ -493,6 +494,7 @@ fn skew(profile: &[(i32, u32)], filtered: bool) -> (i32, u32, i32) {
 /// correction then, the filtered current takes I x R off a voltage that
 /// does not have it yet. So the runner keeps rt+0x02; this pins why.
 #[test]
+#[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
 fn current_and_voltage_skew() {
     // The steps: from rest to 100 A, down to 20 A, up to 120 A, from -50 A
     // discharge to +120 A, off (the cells stay below the stop).

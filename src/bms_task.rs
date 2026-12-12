@@ -660,6 +660,7 @@ mod tests {
     /// direction does not release the protection while the cell is above
     /// it; below, it does.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn a_current_offset_toward_discharge_keeps_the_over_voltage_protection() {
         let _g = globals();
         let (mut p, mut rt, cfg) = healthy();

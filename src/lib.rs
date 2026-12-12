@@ -59,9 +59,9 @@ pub const fn fw_version_words() -> [u16; 4] {
 }
 
 /// The version flags (Modbus 0xA00F): bit 0 a pre-release, bit 1 a
-/// 48200 V10 build (`board`).
+/// 48200 V10 build, bit 2 a 48100 build (`board`).
 pub const fn fw_flags() -> u16 {
-    FW_PRERELEASE as u16 | (board::IS_V10 as u16) << 1
+    FW_PRERELEASE as u16 | (board::IS_V10 as u16) << 1 | (board::IS_48100 as u16) << 2
 }
 
 /// The firmware's name: OpenSeplos (boot log, Home Assistant, docs; on the

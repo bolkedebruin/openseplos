@@ -319,8 +319,8 @@ fn load_config() {
             if let Some(flash_cfg) = openseplos::config::runtime::load_primary() {
                 cfg_bytes[..flash_cfg.len()].copy_from_slice(&flash_cfg);
             } else {
-                defmt::error!("Config page (and backup) checksum bad: C factory defaults (not written to flash)");
-                let d = &openseplos::config::defaults::C_FACTORY_PRIMARY;
+                defmt::error!("Config page (and backup) checksum bad: the factory defaults (not written to flash)");
+                let d = &openseplos::config::defaults::FACTORY_PRIMARY;
                 cfg_bytes[..d.len()].copy_from_slice(d);
                 rt.task_flags |= task::RELOAD_SOC;
             }

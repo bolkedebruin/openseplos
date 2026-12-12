@@ -5,6 +5,7 @@
   "rated_current_a": 200,
   "max_charge_current_a": 200,
   "rated_capacity_ah": 200,
+  "current_temp_coefficient": 8,
   "current_divisor": 10000,
   "current_sense": {
     "counts_per_10ma": 0.42017

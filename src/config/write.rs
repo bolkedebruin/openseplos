@@ -114,10 +114,11 @@ pub fn primary_page(cfg: &[u8; CONFIG_BYTES]) -> [u32; PRIMARY_CONFIG_WORDS] {
 }
 
 
-/// C 0x08014614 "Parameter Reset": the factory defaults (0x0801E5D4,
-/// [`super::defaults::C_FACTORY_PRIMARY`]) with cfg+0xD9 bit5 kept.
+/// C 0x08014614 "Parameter Reset": the factory defaults (0x0801E5D4, for
+/// the build's board: [`super::defaults::FACTORY_PRIMARY`]) with cfg+0xD9
+/// bit5 kept.
 pub fn factory_reset(old: &[u8; CONFIG_BYTES]) -> [u8; CONFIG_BYTES] {
-    let mut c = super::defaults::C_FACTORY_PRIMARY;
+    let mut c = super::defaults::FACTORY_PRIMARY;
     let at = cfg::LOCK_SWITCHES;
     c[at] = (c[at] & !ZERO_CALIBRATED) | (old[at] & ZERO_CALIBRATED);
     c
@@ -558,6 +559,7 @@ pub mod tests {
     /// The development pack's page and C's defaults keep every rule, and either
     /// may be written over the other (BMS-Studio, 0x151B).
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn real_page_and_c_defaults_pass() {
         let real = real_pack_page();
         for c in [&real, &C_FACTORY_PRIMARY] {
@@ -583,6 +585,7 @@ pub mod tests {
 
     /// The red-team writes, each on the development pack's page: refused.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn writes_that_weaken_a_protection_are_refused() {
         let real = real_pack_page();
         let refused = |f: &dyn Fn(&mut BmsConfig), want: Rule| {
@@ -734,6 +737,6 @@ pub mod tests {
         old[0xD9] = 0x20;
         let f = factory_reset(&old);
         assert_eq!(f[0xD9], 0x23);
-        assert_eq!(&f[..0xD9], &C_FACTORY_PRIMARY[..0xD9]);
+        assert_eq!(&f[..0xD9], &crate::config::defaults::FACTORY_PRIMARY[..0xD9]);
     }
 }

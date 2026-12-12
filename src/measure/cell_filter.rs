@@ -295,6 +295,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn step_table_like_c() {
         assert_eq!(step_limits(0, 0, 0), (50, 50));
         let (charging, discharging) = (current_flow::CHARGING, current_flow::DISCHARGING);
@@ -317,6 +318,7 @@ mod tests {
     /// while another cell rises. C shares one, and every rise clears it, so
     /// there the falling cell would not move at all.
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn sub_mv_steps_per_cell() {
         let (mut rt, cfg) = setup(3400);
         rt.pack_state = state::CHARGING;
@@ -381,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "board-48100", ignore = "the 48200's numbers; src/board.rs tests the 48100")]
     fn against_the_current_moves_slowly() {
         // Charging at 100 A (x = 500, slow 2 = 0.2 mV per tick): a falling
         // cell moves 1 mV every 5 ticks.

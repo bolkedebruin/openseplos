@@ -55,7 +55,8 @@ def version(b):
         return None
     if (major, minor, patch) == (0, 0, 0):
         return None
-    return f"{major}.{minor}.{patch}" + ("-pre" if flags & 1 else "") + (" V10" if flags & 2 else "")
+    return (f"{major}.{minor}.{patch}" + ("-pre" if flags & 1 else "") + (" V10" if flags & 2 else "")
+            + (" 48100" if flags & 4 else ""))
 
 
 def firmware_text(ver, build):

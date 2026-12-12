@@ -6,7 +6,7 @@ members = ["bootimage", "bootloader"]
 
 [package]
 name = "openseplos"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Open-source firmware for the Seplos BMS 3.0 48200 board (a Rust reimplementation of the C firmware V1.43l)"
 license = "MIT"
@@ -30,6 +30,11 @@ c-limits = []
 # `src/board.rs`). The default build is for the V11. The wrong build reads
 # the current 2x (V10 board, default build) or 0.5x.
 v10 = []
+# The 48100 board (100 A), V10 and V11 alike (the gain is the board's
+# calibration): raw x gain / 10000, 100 A charge and rated current, the
+# 48100's factory capacities (`boards/48100-v11.json`, `src/board.rs`).
+# Not with v10.
+board-48100 = []
 # The bank's pack-to-pack link (`src/bank/DESIGN.md`, "Links") on CAN2
 # with the inverter, instead of RS485 #1 (UART4, shared with the PC tools).
 # A build carries one link, for flash: bank byte 0xA006 = 1 with it, 3

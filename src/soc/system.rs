@@ -486,7 +486,7 @@ mod hal_task {
     ) {
         // Rated capacity cfg+0xB0, Ah x 100 -> mAh.
         let nominal_mah = config.with(|c| c.rated_capacity_ah100) as i32 * 10;
-        let mut sys = SocSystem::new(if nominal_mah > 0 { nominal_mah } else { 200_000 });
+        let mut sys = SocSystem::new(if nominal_mah > 0 { nominal_mah } else { crate::board::DEFAULT_CAPACITY_AH as i32 * 1000 });
 
         // Let the first measurements arrive.
         Timer::after(Duration::from_millis(1000)).await;

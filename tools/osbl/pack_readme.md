@@ -1,9 +1,17 @@
 # OpenSeplos installer
 
-This folder moves a Seplos BMS 3.0 (the 48 V 200 A board, "48200") from the
-Seplos firmware to OpenSeplos, together with the OpenSeplos bootloader. You
-need only the RS485 port of the BMS and a USB-RS485 adapter. No debugger, no
-Windows program.
+This folder moves a Seplos BMS 3.0 16S from the Seplos firmware to
+OpenSeplos, together with the OpenSeplos bootloader. You need only the RS485
+port of the BMS and a USB-RS485 adapter. No debugger, no Windows program.
+
+**This pack is for one board, named above** (and in `manifest.json`,
+"board"). There are three packs: the 48200 V11 (200 A, made from October
+2023, 2 shunts between the terminals), the 48200 V10 (200 A, made before
+October 2023, 8 shunts beside the terminals) and the 48100 (100 A, V10 or
+V11). The firmware cannot tell them apart. The wrong pack reads the current
+2x or 0.5x, so the protections and the SOC are wrong, and can ask the
+inverter for more current than the board takes. If you are not sure which
+board you have, look at the board or ask your seller before you start.
 
 Read all of this before you start. You change the software of the device
 that protects your battery. Do it with the battery idle (no charge, no

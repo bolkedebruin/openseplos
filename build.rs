@@ -33,9 +33,21 @@ fn main() {
 /// The board the build is for (`src/board.rs`): its constants from the
 /// board's file in boards/ (the schema boards/board.schema.json; the
 /// emulator reads the same files), into OUT_DIR/board.rs. The default
-/// build is for the 48200 V11, `--features v10` for the 48200 V10.
+/// build is for the 48200 V11, `--features v10` for the 48200 V10,
+/// `--features board-48100` for the 48100 (V10 and V11 alike: the same
+/// divisor, the gain is the board's calibration; its file is the V11's,
+/// whose default gain Seplos's single 48100 build has).
 fn board() {
-    let name = if std::env::var_os("CARGO_FEATURE_V10").is_some() { "48200-v10" } else { "48200-v11" };
+    let v10 = std::env::var_os("CARGO_FEATURE_V10").is_some();
+    let b48100 = std::env::var_os("CARGO_FEATURE_BOARD_48100").is_some();
+    assert!(!(v10 && b48100), "features v10 and board-48100: one board per build");
+    let (name, shown) = if b48100 {
+        ("48100-v11", "48100")
+    } else if v10 {
+        ("48200-v10", "48200 V10")
+    } else {
+        ("48200-v11", "48200 V11")
+    };
     let path = format!("boards/{name}.json");
     println!("cargo:rerun-if-changed={path}");
     let json = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -52,8 +64,8 @@ fn board() {
     let divisor = num("current_divisor", 5000, 10000);
     assert!(divisor == 5000 || divisor == 10000, "{path}: \"current_divisor\" {divisor}: 5000 or 10000");
     let gain = num("current_gain", 1, 65535);
-    // "48200-v11" -> "48200 V11"
-    let shown = name.replacen('-', " ", 1).to_uppercase();
+    let capacity = num("rated_capacity_ah", 1, 655);
+    let coeff = num("current_temp_coefficient", 0, 65535);
     let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("board.rs");
     std::fs::write(
         out,
@@ -71,7 +83,11 @@ fn board() {
              /// The board's rated current, A.\n\
              pub const RATED_CURRENT_A: u16 = {rated};\n\
              /// The most the board may be charged with, A.\n\
-             pub const MAX_CHARGE_CURRENT_A: u16 = {charge};\n"
+             pub const MAX_CHARGE_CURRENT_A: u16 = {charge};\n\
+             /// The factory's default rated capacity, Ah (cfg+0xB0/0xB2).\n\
+             pub const DEFAULT_CAPACITY_AH: u16 = {capacity};\n\
+             /// The factory default of cfg+0xD2 (the current's temperature coefficient).\n\
+             pub const DEFAULT_CURRENT_TEMP_COEFF: u16 = {coeff};\n"
         ),
     )
     .unwrap();

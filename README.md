@@ -31,10 +31,16 @@ testing without hardware ([`emulator/`](emulator/)).
   CAN) since November 2026, first directly through the Seplos bootloader,
   then through the OpenSeplos bootloader. That is all the field
   experience there is.
-- **One board only: the 48200 (V11).** The 48100 board uses the same
-  source with different current scaling: OpenSeplos on a 48100 would read
-  the current twice too high and ask the inverter for up to 200 A. Do not
-  flash it on anything else (`TODO.md`, "board profile").
+- **One build per board.** The Seplos BMS 3.0 16S comes as the 48200
+  (200 A) and the 48100 (100 A), the 48200 as V10 (made before October
+  2023; 8 shunts beside the terminals) and V11 (2 between them). The
+  firmware cannot tell them apart, so the build decides (`src/board.rs`,
+  `boards/`): the default build for the 48200 V11, `-v10` for the 48200
+  V10, `-48100` for the 48100 (V10 and V11). The wrong build reads the
+  current 2x or 0.5x and can ask the inverter for more than the board
+  takes. Only the 48200 V11 build has run on a real pack; the 48200 V10
+  and the 48100 builds have run in the emulator only, against Seplos's own
+  builds for those boards (`emulator/ci/board_fixtures.py`).
 - The installer (stock Seplos bootloader to OpenSeplos bootloader) has been
   tested in the emulator only; it knows exactly two Seplos bootloader
   builds and refuses any other.
@@ -113,8 +119,10 @@ unpatched cargo registry. Each release has:
 
 | File | What |
 |---|---|
-| `openseplos-installer-X.Y.Z.zip` | The installer pack: start here for a pack that runs the Seplos firmware (its `README.md` says how) |
-| `openseplos-X.Y.Z.ehex` | The firmware update image (the default build), for a pack that runs OpenSeplos |
+| `openseplos-installer-X.Y.Z.zip` | The installer pack for a 48200 V11: start here for a pack that runs the Seplos firmware (its `README.md` says how) |
+| `openseplos-installer-X.Y.Z-v10.zip`, `-48100.zip` | The same for a 48200 V10 and for a 48100 |
+| `openseplos-X.Y.Z.ehex` | The firmware update image (the default build, 48200 V11), for a pack that runs OpenSeplos |
+| `openseplos-X.Y.Z-v10.ehex`, `-48100.ehex` | The same for a 48200 V10 and for a 48100 |
 | `openseplos-X.Y.Z-bank-can.ehex`, `-c-limits.ehex` | The variants: the bank link on CAN; the C firmware's charge limits |
 | `openseplos-X.Y.Z*.elf` | The ELF of each image: keep the one you flash, the log is decoded with it |
 | `openseplos-bootloader-A.B.C-slot_a.bin`, `-slot_b.bin`, `-stage0.bin` (+ `.elf`) | The OpenSeplos bootloader (its own version), for `tools/blupdate.py` |

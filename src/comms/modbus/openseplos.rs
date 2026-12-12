@@ -15,7 +15,7 @@
 //! | 0xA009 | R/W | what replaces the backstop on the raw voltage: 0 auto, 1 off (the backstop on the raw voltage), 2 the compensated curve only, 3 the state-of-power limit only (`charge::ccl`) |
 //! | 0xA00A | R/W | the cold C-rate limit: 0 on, 1 off |
 //! | 0xA00B | W | 1: forget the learned resistances (after a busbar repair); reads 0 |
-//! | 0xA00C..0xA00F | R | this firmware's version: major, minor, patch, flags (bit 0 pre-release, bit 1 a 48200 V10 build) (`crate::fw_version_words`; Cargo.toml) |
+//! | 0xA00C..0xA00F | R | this firmware's version: major, minor, patch, flags (bit 0 pre-release, bit 1 a 48200 V10 build, bit 2 a 48100 build) (`crate::fw_version_words`; Cargo.toml) |
 //! | 0xA010..0xA029 | R | bank status (`comms::can::bank_link::STATUS`; layout at [`reg::BANK_STATUS`]) |
 //! | 0xA030..0xA03C | R/W | the bank's system block (`bank::sysconfig`); writes go to the master. Bank mode only |
 //! | 0xA040..0xA04F | R | what the SOC estimator learned: standby drain, the open interval, capacity estimates and anchor (`soc::learn`; layout at [`reg::SOC_LEARNED`]) |

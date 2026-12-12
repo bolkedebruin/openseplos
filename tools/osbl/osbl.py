@@ -52,9 +52,9 @@ writes).
         for the log), manifest.json, README.md and SHA256SUMS. The images
         are named openseplos[-installer]-<version>-<build>[-v10]; the version
         (Cargo.toml) and the bootloader's are in manifest.json and at the
-        top of README.md. --board "48200 V10" builds (or names, with
-        --no-build) the V10 board's images (--features v10, src/board.rs);
-        the default is "48200 V11". No Seplos
+        top of README.md. --board "48200 V10" / "48100" builds (or names,
+        with --no-build) that board's images (--features v10 /
+        board-48100, src/board.rs); the default is "48200 V11". No Seplos
         bytes: the installer identifies the Seplos bootloader by CRC and
         patches it on the pack.
 """
@@ -548,10 +548,11 @@ def pack(args):
     version = fw_version()
     elfs = {}
     board = args.get("--board", "48200 V11")
-    if board not in ("48200 V11", "48200 V10"):
-        raise SystemExit(f"--board {board!r}: \"48200 V11\" or \"48200 V10\" (src/board.rs)")
-    v10 = ("v10",) if board == "48200 V10" else ()
-    tag = f"{version}-{build_id}" + ("-v10" if v10 else "")
+    feature = {"48200 V11": (), "48200 V10": ("v10",), "48100": ("board-48100",)}
+    if board not in feature:
+        raise SystemExit(f"--board {board!r}: one of {', '.join(map(repr, feature))} (src/board.rs)")
+    v10 = feature[board]
+    tag = f"{version}-{build_id}" + {"48200 V11": "", "48200 V10": "-v10", "48100": "-48100"}[board]
     for name, feats, opt in (("normal", v10, "--normal-elf"), ("installer", ("stage0-install",) + v10, "--installer-elf")):
         if opt in args:
             src = args[opt]

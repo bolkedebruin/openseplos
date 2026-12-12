@@ -20,6 +20,27 @@ pub const C_FACTORY_PRIMARY: [u8; 0xE0] = [
     0x00, 0x00, 0x08, 0x00, 0xFF, 0xFF, 0x3F, 0x01, 0x7B, 0x23, 0x9B, 0x0F, 0x03, 0x6F, 0x00, 0x00,
 ];
 
+/// The factory defaults for the build's board: [`C_FACTORY_PRIMARY`] (the
+/// 48200's) with the board's capacities and current temperature
+/// coefficient (`board`): cfg+0xB0/0xB2 the rated capacity (Ah x 100),
+/// 0xB4 half of it, 0xD2 the coefficient. Seplos's 48100 builds: 100 / 100
+/// / 50 Ah and 6; the 48200's 200 / 200 / 100 Ah and 8 (TODO.md, "Board
+/// variants"). Byte-identical to C's on the 48200.
+pub const FACTORY_PRIMARY: [u8; 0xE0] = {
+    let mut d = C_FACTORY_PRIMARY;
+    let cap = (crate::board::DEFAULT_CAPACITY_AH as u32 * 100) as u16;
+    let words = [(0xB0, cap), (0xB2, cap), (0xB4, cap / 2), (0xD2, crate::board::DEFAULT_CURRENT_TEMP_COEFF)];
+    let mut i = 0;
+    while i < words.len() {
+        let (at, v) = words[i];
+        let b = v.to_le_bytes();
+        d[at] = b[0];
+        d[at + 1] = b[1];
+        i += 1;
+    }
+    d
+};
+
 impl BmsConfig {
     /// C's factory defaults ([`C_FACTORY_PRIMARY`]).
     pub fn c_factory_default() -> Self {
@@ -41,5 +62,20 @@ mod tests {
         assert_eq!({ c.cell_uv_protection_mv }, 2700);
         assert_eq!({ c.balance_start_mv }, 3400);
         assert_eq!({ c.charge_request_voltage_10mv }, 5760);
+    }
+}
+
+#[cfg(test)]
+mod board_tests {
+    use super::*;
+
+    #[test]
+    fn factory_defaults_for_the_board() {
+        let w = |at: usize| u16::from_le_bytes([FACTORY_PRIMARY[at], FACTORY_PRIMARY[at + 1]]);
+        if crate::board::IS_48100 {
+            assert_eq!((w(0xB0), w(0xB2), w(0xB4), w(0xD2)), (10000, 10000, 5000, 6));
+        } else {
+            assert_eq!(FACTORY_PRIMARY, C_FACTORY_PRIMARY);
+        }
     }
 }

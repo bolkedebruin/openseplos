@@ -39,6 +39,8 @@ jobs:
         run: cargo test-host
       - name: cargo test-host --features v10
         run: cargo test-host --features v10
+      - name: cargo test-host --features board-48100
+        run: cargo test-host --features board-48100
       - name: cargo test -p bootimage
         run: cargo test -p bootimage
       # The firmware against a simulated pack (examples/pack_sim/README.md):
@@ -76,10 +78,10 @@ jobs:
         run: echo "SHORT_SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
       - name: cargo check-fw
         run: cargo check-fw
-      - name: Build the firmware (default, bank-can, c-limits, v10, installer)
+      - name: Build the firmware (default, bank-can, c-limits, v10, board-48100, installer)
         run: |
           mkdir -p dist
-          for v in default bank-can c-limits v10 stage0-install; do
+          for v in default bank-can c-limits v10 board-48100 stage0-install; do
             feats=(); [ "$v" = default ] || feats=(--features "$v")
             env -u DEFMT_LOG cargo build-fw --release "${feats[@]}"
             case "$v" in
@@ -114,7 +116,7 @@ jobs:
         run: |
           python3 tools/mkimage.py "dist/openseplos-$SHORT_SHA.elf" "dist/openseplos-$SHORT_SHA.ehex"
           cp "dist/openseplos-$SHORT_SHA.ehex" dist/openseplos.ehex
-          for v in bank-can c-limits v10; do
+          for v in bank-can c-limits v10 board-48100; do
             python3 tools/mkimage.py "dist/openseplos-$v-$SHORT_SHA.elf" "dist/openseplos-$v-$SHORT_SHA.ehex"
           done
       - name: Bootloader (osbl.py build)

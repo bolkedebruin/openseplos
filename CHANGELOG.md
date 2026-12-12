@@ -4,7 +4,13 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
-## Unreleased
+## 2.2.0
+
+Firmware 2.2.0, OpenSeplos bootloader 1.1.0 (unchanged). Three builds, one
+per board: the 48200 V11 (the default), the 48200 V10 (`-v10`) and the 48100
+(`-48100`), each with its installer pack. Only the 48200 V11 build has run
+on a real pack; the 48200 V10 and the 48100 builds have run in the emulator
+only.
 
 **Firmware.**
 - The SOC holds at 99 % until the pack is shown full (the full anchor or
@@ -24,6 +30,18 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   default build is for the V11; on a V10 it reads the current 2x. Releases
   carry `openseplos-<version>-v10.ehex` and `openseplos-installer-<version>-v10.zip`.
   Modbus 0xA00F bit 1 tells a V10 build, and the boot log names the board.
+- A build for the 48100 (100 A) board, V10 and V11 alike (`--features
+  board-48100`; the gain is the board's calibration, as Seplos's single
+  48100 build): the current raw x gain / 10000, CCL, DCL and the configured
+  charge and discharge request at most 100 A, the top of C's charge curve
+  100 A, the cell filter's C-rate of 100 A, the gain calibration (0x150E)
+  at 30-70 A within 20 A and its gain within 5000-20000, the factory
+  config's capacities 100 / 100 / 50 Ah and current coefficient 6. Releases
+  carry `openseplos-<version>-48100.ehex` and
+  `openseplos-installer-<version>-48100.zip`; Modbus 0xA00F bit 2 tells a
+  48100 build.
+- The board's numbers come from `boards/<board>.json` at build time
+  (`build.rs`, `src/board.rs`), the files the emulator's `--board` reads.
 
 **Emulator.**
 - Board files (`boards/*.json`, a JSON Schema) for the 48100 and 48200, V10
