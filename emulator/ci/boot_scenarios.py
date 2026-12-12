@@ -22,7 +22,8 @@ Scenarios (each a fresh emulator process, its own flash and EEPROM files):
             power-on starts slot B
   seplos    local only: the application through firmware/seplos_bootloader.bin
             (from your own board, or SEPLOS_BOOTLOADER=path).
-            Skipped when absent.
+            Required on a local run: absent, it fails. Skipped only in CI
+            (CI set, as GitHub Actions does), which has no Seplos binaries.
 
 Needs: the engine and the venv (emulator/README.md), the release ELF
 (cargo build-fw --release), the bootloader images (python3
@@ -218,7 +219,10 @@ def sc_slot(r):
 
 def sc_seplos(r):
     if not os.path.exists(SEPLOS_BL):
-        return None
+        if os.environ.get("CI"):
+            return None
+        raise RuntimeError(f"no {SEPLOS_BL}: put the Seplos bootloader there (local runs always "
+                           "run it; firmware/README.md) or set SEPLOS_BOOTLOADER")
     log = r.emulate("seplos", ["--seplos-bootloader", SEPLOS_BL, "--trace-boot"], 15000)
     expect([b for b, _ in boots(log)][-1:] == ["app"], f"boot path {boots(log)}")
     return f"app at {boots(log)[-1][1]} ms, {len(can_frames(log))} CAN frames"
@@ -256,7 +260,7 @@ def main():
         t0 = time.time()
         try:
             res = fn(r)
-            status = "SKIP (no firmware/seplos_bootloader.bin)" if res is None else f"ok    {res}"
+            status = "SKIP (CI: no firmware/seplos_bootloader.bin)" if res is None else f"ok    {res}"
         except Exception as e:      # noqa: BLE001 - report every scenario
             status = f"FAIL  {e}"
             failed += 1
