@@ -3,8 +3,9 @@
 [![CI](https://github.com/bolkedebruin/openseplos/actions/workflows/ci.yml/badge.svg)](https://github.com/bolkedebruin/openseplos/actions/workflows/ci.yml)
 [![Integration](https://github.com/bolkedebruin/openseplos/actions/workflows/integration.yml/badge.svg)](https://github.com/bolkedebruin/openseplos/actions/workflows/integration.yml)
 
-An open-source firmware for the **Seplos BMS 3.0, 48 V 200 A board
-("48200", hardware V11)**, written in Rust (`no_std`, [Embassy]). It
+An open-source firmware for the **Seplos BMS 3.0 16S boards: the 48 V
+200 A board ("48200", hardware V10 and V11) and the 100 A board ("48100")**,
+one build per board, written in Rust (`no_std`, [Embassy]). It
 reimplements Seplos's C firmware V1.43l, reverse-engineered from the binary,
 with **behavioral parity** as the first goal: the same protections, alarms,
 Modbus registers and inverter CAN protocols (Pylon, Victron, and the other
@@ -73,9 +74,17 @@ cargo test-host                 # host unit tests of the firmware's logic
 cargo test -p bootimage         # the bootloader's formats, slot choice, install plan
 cargo pack-sim                  # the firmware against a simulated pack: adversarial scenarios, safety invariants
 cargo check-fw                  # type-check the firmware (thumbv7m-none-eabi)
-cargo build-fw --release        # build the firmware ELF
+cargo build-fw --release        # build the firmware ELF (the 48200 V11)
+cargo build-fw --release --features v10          # the 48200 V10
+cargo build-fw --release --features board-48100  # the 48100 (V10 and V11)
 python3 tools/osbl/osbl.py build   # the Rust bootloader: both slots and stage 0, into target/osbl/
 ```
+
+The board's numbers (the current scaling, the charge and rated current,
+the factory capacities) come from its file in [`boards/`](boards/) at build
+time (`build.rs`, `src/board.rs`); the emulator reads the same files
+(`--board`). `cargo test-host --features v10` and `--features
+board-48100` run the host tests for those builds.
 
 `osbl.py` needs `arm-none-eabi-objcopy`/`nm` (the GNU Arm toolchain).
 Release builds take `DEFMT_LOG` from `.cargo/config.toml`; do not set it in
@@ -86,11 +95,15 @@ battery data, the bank simulator, the settings tools) are in
 CI (`.github/workflows/ci.yml`) runs these on every push and pull request
 and uploads the images of each commit (firmware ELF and `.ehex`, the
 bootloader slots and stage 0, the installer pack) as build artifacts;
-`integration.yml` runs the boot and update paths in the emulator on `main`;
+`integration.yml` runs the boot and update paths and the protections in the
+emulator on `main`, and each build on each board (`emulator/ci/board_fixtures.py`:
+the current it reads and the most it asks the inverter for, as a matrix in
+the run's summary);
 `release.yml` makes the releases ("Releases" below).
 
-A few tests can also use the stock bootloader from your own board;
-without it they skip that part and say so. See
+A few tests also use the stock Seplos bootloader and Seplos's own builds
+for each board, which the repository does not hold: a local run needs them
+in `firmware/` and fails without them; CI skips those parts. See
 [`firmware/README.md`](firmware/README.md).
 
 ## Flashing
@@ -98,12 +111,17 @@ without it they skip that part and say so. See
 All updates go over the BMS's RS485 port (#1, the "Internal 485" jacks)
 with a USB-RS485 adapter; no debugger is needed.
 
+**Take the image and the installer pack for your board** (48200 V11, the
+default; 48200 V10, `-v10`; 48100, `-48100`; "Status and caveats" above).
+A running OpenSeplos says which build it is: the boot log names the board,
+and the tools show "V10" or "48100" after the version (Modbus 0xA00F).
+
 - **An update image** for the Seplos bootloader protocol (what Seplos's
   UpdateBMS sends): `python3 tools/mkimage.py target/thumbv7m-none-eabi/release/openseplos out.ehex`.
   Keep the ELF of every image you flash: the firmware's log
   (`tools/rust_log.py`) is decoded with it.
-- **The installer pack** (`python3 tools/osbl/osbl.py pack`, into
-  `target/openseplos-installer/`) moves a pack from the Seplos firmware to
+- **The installer pack** (`python3 tools/osbl/osbl.py pack [--board "48200 V10"|"48100"]`, into
+  `target/openseplos-installer/`; one pack per board) moves a pack from the Seplos firmware to
   OpenSeplos together with the OpenSeplos bootloader:
   `python3 install_openseplos.py --serial /dev/ttyUSB0 check`, then
   `install`. Read its README ([`tools/osbl/pack_readme.md`](tools/osbl/pack_readme.md))
@@ -179,6 +197,7 @@ with another `CARGO_HOME`, or take them from CI.
 | `bootimage/`, `bootloader/` | the bootloader's shared formats (host-tested) and the bootloader itself (`bootloader/DESIGN.md`) |
 | `examples/` | host programs: replays of recorded data, the bank and pack simulators (`examples/pack_sim/README.md`), equivalence checks |
 | `tools/` | PC tools: image builder, installer, settings, log reader, battery logger (`tools/batlog/`) |
+| `boards/` | the boards (48200 V10 and V11, 48100 V10 and V11) as JSON with a schema: the firmware build and the emulator read them |
 | `emulator/` | the board emulator |
 | `testdata/` | test fixtures |
 | `firmware/` | your own board's files for the emulator and a few tests ([`firmware/README.md`](firmware/README.md)) |
