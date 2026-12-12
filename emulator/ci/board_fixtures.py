@@ -305,7 +305,8 @@ def main():
                 jobs.append((board, fw, os.path.join(FW, SEPLOS[fw][0])))
     out = os.path.abspath(a.out) if a.out else tempfile.mkdtemp(prefix="board_fixtures.")
     os.makedirs(out, exist_ok=True)
-    env = dict(os.environ)
+    # the engine: LIBUNICORN_PATH, or the one emulator/engine/build.sh built (CI)
+    env = dict(os.environ, LIBUNICORN_PATH=os.environ.get("LIBUNICORN_PATH", os.path.join(EMU, "engine", "build", "lib")))
     failed = 0
     results = {}
     with ThreadPoolExecutor(max_workers=a.jobs) as pool:
