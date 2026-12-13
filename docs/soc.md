@@ -81,8 +81,8 @@ The voltage corrects the SOC only when both are true:
 
 - **The pack has rested for 30 minutes:** the current has stayed below 1 A
   the whole time. Under load, and for a long time after a charge, the cell
-  voltage sits tens of mV away from the rest curve. On the development
-  pack a long charge at about 50 A held the cells 60-80 mV above it, and
+  voltage sits tens of mV away from the rest curve. On a 290 Ah pack a
+  long charge at about 50 A held the cells 60-80 mV above it, and
   after a full charge they took hours to come down. The filter does not
   try to model that: under load it counts only.
 - **The curve is steep at the SOC:** at least 0.25 mV per 0.1 % of SOC.
