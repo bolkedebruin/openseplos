@@ -31,7 +31,7 @@ testing without hardware ([`emulator/`](emulator/)).
 
 **Experimental.** Read this before you put it on a battery.
 
-- It has run on one development pack (16S LiFePO4, 290 Ah, Victron GX on
+- It has run on one pack (16S LiFePO4, 290 Ah, Victron GX on
   CAN) since November 2026, first directly through the Seplos bootloader,
   then through the OpenSeplos bootloader. That is all the field
   experience there is.

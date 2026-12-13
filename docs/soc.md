@@ -16,8 +16,8 @@ real full charge.
 ![Cell voltage against SOC, with the method OpenSeplos uses in each region](soc-curve.svg)
 
 The curve is the rest voltage of one cell against its SOC, at 25 °C: the
-table the firmware uses. From 10 to 90 % it was measured on the
-development pack (16 cells, 290 Ah, 120 days of history: the cell voltage
+table the firmware uses. From 10 to 90 % it was measured on a 16-cell
+290 Ah pack (120 days of history: the cell voltage
 after at least 10 minutes with less than 3 A, against the counted SOC).
 Below 10 % the pack never rested in that data, so the two lowest points
 are typical LFP values.
@@ -118,7 +118,7 @@ asks the inverter for, and never below 3375 mV or above 3450 mV:
 
 | Charge voltage per cell | Full anchor |
 |---|---|
-| 3500 mV (OpenSeplos's absorption, the development pack) | 3450 mV |
+| 3500 mV (OpenSeplos's absorption, cell high-voltage alarm 3.55 V or higher) | 3450 mV |
 | 3450 mV (absorption with Seplos's factory config) | 3400 mV |
 | 3600 mV (Seplos's 57.6 V, in the `c-limits` build) | 3450 mV (the upper bound) |
 
@@ -142,7 +142,7 @@ Above 99.9 % (after a sync) the SOC does not rise again; it falls with the
 drain or a discharge until the next sync.
 
 This keeps a count that drifted high from showing 100 % with the cells
-still below the knee. On the development pack, 13 days after its last
+still below the knee. On a 290 Ah pack, 13 days after its last
 full charge, the count reached 100 % with the highest cell at 3.415 V and
 18 A still flowing; the rest of that charge went uncounted. With the hold
 the SOC stops at 99.9 % and reaches 100 % only when the pack is full.
@@ -168,7 +168,7 @@ it.
 - A longer interval weighs more (0.2 per day, between 0.1 and 0.5), and one
   estimate moves the drain by at most 25 mA. One odd charge moves it
   little; a real change takes a few full charges.
-- The drain stays between 0 and 300 mA. On the development pack the count
+- The drain stays between 0 and 300 mA. On a 290 Ah pack the count
   read high by 1.0-1.4 Ah a day without it (40-60 mA).
 
 ### The capacity

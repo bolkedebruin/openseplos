@@ -17,7 +17,7 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 - **The charge current follows the highest cell near the top**, with
   dbus-serialbattery's default curve measured from the top-cell target: 25 %
   of the configured current 50 mV below it, 5 % 25 mV below, 0.5 % at it. On
-  the development pack's full-charge request a cell ran from 3.48 to 3.53 V
+  a full-charge request a cell ran from 3.48 to 3.53 V
   in 80 s at 60 A and the charge ended on a cell stop, unbalanced, with the
   SOC at 99 %. Modbus 0xA063 code 11, "top-cell curve" in the tools and Home
   Assistant.
@@ -138,7 +138,7 @@ with the installer pack.
   wherever the cycle count goes (Modbus 0x1007, BMS-Studio "Cycle times";
   the system block 0x2000/0x2100; the display and BLE) and drives the SOH's
   cycle model: one number, computed once. A pack updated from 2.0.0 shows
-  fewer cycles (the development pack: 179 instead of 224); the discharge
+  fewer cycles (a 290 Ah pack: 179 instead of 224); the discharge
   counter (0x1004) it comes from is unchanged.
 - New read-only registers at Modbus FC04 0xA050: the SOH's source, the
   measured capacity, the qualified estimates
@@ -280,6 +280,6 @@ any other).
 Assistant integration (`tools/batlog/`), a board emulator (`emulator/`),
 replays of recorded data and a bank simulator.
 
-**Known limits.** One development pack of field experience (16S LiFePO4,
+**Known limits.** One pack of field experience (16S LiFePO4,
 Victron GX on CAN). Not for the 48100 board (current scaling). See
 `TODO.md` for the open points.

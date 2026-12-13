@@ -59,7 +59,7 @@
 <text transform="translate(22 260.0) rotate(-90)" text-anchor="middle" fill="#222">Cell voltage (mV)</text>
 <rect x="80" y="89.0" width="840" height="47.5" fill="#f4a261" fill-opacity="0.18"/>
 <line x1="80" y1="89.0" x2="920" y2="89.0" stroke="#c0392b" stroke-width="2" stroke-dasharray="7 4"/>
-<text x="96.8" y="82.0" fill="#a02a1d">Full anchor 3450 mV (development pack): mean cell while charging below C/20 for 3 min sets 100 %</text>
+<text x="96.8" y="82.0" fill="#a02a1d">Full anchor 3450 mV (absorption 3500 mV): mean cell while charging below C/20 for 3 min sets 100 %</text>
 <line x1="80" y1="136.5" x2="920" y2="136.5" stroke="#c0392b" stroke-width="1" stroke-dasharray="2 3"/>
 <text x="96.8" y="151.5" fill="#a02a1d">Lowest anchor 3375 mV (the anchor is 50 mV below the charge voltage, within 3375-3450 mV)</text>
 <polyline id="ocv" points="80.00,437.33 122.00,310.67 164.00,249.87 206.00,239.10 248.00,220.73 290.00,209.33 332.00,200.47 374.00,194.77 416.00,193.50 458.00,192.87 500.00,192.23 542.00,190.97 584.00,188.43 626.00,177.03 668.00,167.53 710.00,164.37 752.00,162.47 794.00,159.93 836.00,158.03 878.00,156.13 920.00,153.60" fill="none" stroke="#1f4e9c" stroke-width="2.5"/>
@@ -115,5 +115,5 @@
 <text x="100" y="534" fill="#333">count only (curve flat: a few mV of error would be many % of SOC)</text>
 <rect x="80" y="543" width="14" height="12" fill="#fde0c5" stroke="#999"/>
 <text x="100" y="554" fill="#333">the top (not to scale): the 99.9 % hold and the full sync. The anchor voltages are charging voltages, above the rest curve.</text>
-<text x="80" y="578" fill="#666" font-size="12">Below 10 % the table holds typical LFP values (the development pack never rested there).</text>
+<text x="80" y="578" fill="#666" font-size="12">Below 10 % the table holds typical LFP values (no measured rest there).</text>
 </svg>
