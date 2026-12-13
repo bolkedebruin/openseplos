@@ -817,9 +817,8 @@ pub mod binding {
     /// The CCL sent is below the target: it rises at its ramp, or holds
     /// after a decrease.
     pub const RAMP: u16 = 10;
-    /// C/25 for the rest of a due full charge's absorption, after the
-    /// top-cell regulation (`dvcc::regulated_absorption_ccl`).
-    pub const REGULATED: u16 = 11;
+    /// The top-cell curve (`dvcc::top_cell_ccl`).
+    pub const TOP_CELL: u16 = 11;
 }
 
 /// The report words: DVCC's limiters (`parts`, `dvcc::ccl_part` order),
@@ -835,7 +834,7 @@ pub fn report(r: &Runner, parts: &[u16; crate::charge::dvcc::CCL_PARTS], sent: u
         5 => binding::COMPENSATED,
         6 => binding::SOP,
         7 => binding::COLD,
-        8 => binding::REGULATED,
+        8 => binding::TOP_CELL,
         k => k,
     };
     let code = if sent == 0 && target > 0 {
@@ -1330,9 +1329,9 @@ pub(crate) mod tests {
         let raw = [1800, 1800, 1800, 1800, 1800, 1000, u16::MAX, u16::MAX, u16::MAX];
         r.out.curve = r.out.raw;
         assert_eq!(report(&r, &raw, 1000, &l, &base)[3], binding::BACKSTOP);
-        // C/25 after the regulation in a due full charge.
+        // The top-cell curve.
         let reg = [1800, 1800, 1800, 1800, 1800, 2900, u16::MAX, u16::MAX, 116];
-        assert_eq!(report(&r, &reg, 116, &l, &base)[3], binding::REGULATED);
+        assert_eq!(report(&r, &reg, 116, &l, &base)[3], binding::TOP_CELL);
     }
 
     /// The runner's deadband: a state-of-power decrease of up to 2 A is

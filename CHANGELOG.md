@@ -14,12 +14,16 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   and Home Assistant.
 - The release workflow also refuses a version that is not above the
   release before it, or that has no CHANGELOG.md section.
-- **A due full charge holds the charge current at C/25 once the top cell
-  is regulated** (11.6 A on a 290 Ah pack), until the charge ends. On the
-  development pack's full-charge request the regulation and the charger
-  cycled 0 <-> 30 A every ~90 s and the charge ended on a cell stop after 16
-  minutes, unbalanced, with the SOC still at 99 %. Modbus 0xA063 code 11,
-  "regulated absorption (C/25)" in the tools and Home Assistant.
+- **The charge current follows the highest cell near the top**, with
+  dbus-serialbattery's default curve measured from the top-cell target: 25 %
+  of the configured current 50 mV below it, 5 % 25 mV below, 0.5 % at it. On
+  the development pack's full-charge request a cell ran from 3.48 to 3.53 V
+  in 80 s at 60 A and the charge ended on a cell stop, unbalanced, with the
+  SOC at 99 %. Modbus 0xA063 code 11, "top-cell curve" in the tools and Home
+  Assistant.
+- **The SOC rises to 99.9 % without a full sync** (was 99.0 %), so the last
+  percent of a charge shows; 100 % still needs the sync. The GX gets whole
+  percent (99).
 
 ## 2.2.2
 

@@ -49,9 +49,7 @@ and the SOC resets at 100 %. OpenSeplos does this in two steps.
 1. **A full charge is due after 14 days without one.** A full charge is a
    charge that ends balanced or on the tail current. While one is due, the
    BMS starts a new charge at 98 % instead of 90 % and allows up to 6 hours
-   of absorption. Once one cell runs ahead and the BMS holds it back, the
-   charge current stays at C/25 (11.6 A on a 290 Ah pack) for the rest of
-   the absorption, so the other cells and the balancer catch up. The charge
+   of absorption. The charge
    ends when the pack is balanced, after the 6 hours, or when a cell
    reaches its stop voltage; any of these ends the due full charge. The source of the charge does not matter: the sun, the grid,
    or a charge planned by Dynamic ESS.

@@ -172,7 +172,8 @@ fn high_current_bulk() {
     let cfg = pack();
     let d = dvcc_config(&cfg, &crate::storage::settings::Settings::DEFAULT);
     let l = crate::charge::ccl::tests::learned(16, &[(2, 1000)], &[0; 16]);
-    for (amps, old_want, new_want) in [(100i32, 1530, 1800), (150, 1073, 1350)] {
+    // Old at 150 A: the top-cell curve on the raw 3480 mV (no I x R known).
+    for (amps, old_want, new_want) in [(100i32, 1530, 1800), (150, 306, 1350)] {
         let mut rt: BmsRuntimeState = crate::shared::zeroed();
         rt.mosfet_flags = mosfet::STARTUP_COMPLETE;
         rt.cell_voltages = [(3330 + amps) as u16; 16]; // OCV 3330 + I x 1 mΩ

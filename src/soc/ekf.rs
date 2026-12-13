@@ -300,14 +300,16 @@ pub fn full_anchor_mv(charge_cell_mv: u16) -> i16 {
 /// charge that reaches it.
 pub const FULL_HOLD_MS: i32 = 180_000;
 
-/// Without a full sync SOC rises no higher than this (‰): 99 %. A count that
+/// Without a full sync SOC rises no higher than this (‰): 99.9 % (99.0 %
+/// until 2026-12-13: the last percent showed nothing of the charge; the GX
+/// gets whole percent, 99, either way). A count that
 /// drifted high over days without a full charge otherwise reached 100 %
 /// with the cells below the knee (the development pack, 2026-12-11: 100 %
 /// at a highest cell of 3.415 V and 18 A, after 13 days without a full
 /// charge; the charge after it went uncounted). Above it only after a sync,
 /// and from there SOC does not rise again: it moves down with the drain or
 /// a discharge until the next sync (`src/IMPROVEMENTS.md` 53).
-pub const HOLD_BELOW_FULL_PERMILLE: f32 = 990.0;
+pub const HOLD_BELOW_FULL_PERMILLE: f32 = 999.0;
 
 /// The count goes into the SOC state in multiples of this (‰, 2^-10:
 /// exact in f32 below 1024 ‰, so the sum loses nothing).
@@ -975,7 +977,7 @@ mod tests {
     /// drain or a discharge and rises no higher than it was until the next
     /// (the development pack, 2026-12-11: 100 % at 3.415 V and 18 A).
     #[test]
-    fn soc_holds_at_99_until_a_full_sync() {
+    fn soc_holds_below_full_until_a_full_sync() {
         let hold = HOLD_BELOW_FULL_PERMILLE as i16;
         let mut ekf = SocEkf::new(); // 200 Ah
         ekf.init_from_soc(950);
@@ -1003,8 +1005,8 @@ mod tests {
             ekf.update(12_000, 3460, 200);
         }
         assert_eq!(ekf.state.soc_permille, 1000);
-        // A small discharge to 99.5 %, then a charge without a sync: it does
-        // not rise again.
+        // A small discharge to 99.5 %, then a charge without a sync: it
+        // rises to the hold (99.9 %), not to 100 %.
         for _ in 0..(3600 * 5 / 20) {
             ekf.update(-20_000, 3300, 200); // 3 min at 20 A: 1 Ah = 5 ‰
         }
@@ -1013,8 +1015,8 @@ mod tests {
         for _ in 0..3600 * 5 / 10 {
             ekf.update(20_000, 3400, 200);
         }
-        assert_eq!(ekf.state.soc_permille, after);
-        // Down below the hold and back: 99 % again, not 100 %.
+        assert_eq!(ekf.state.soc_permille, hold);
+        // Down below the hold and back: 99.9 % again, not 100 %.
         for _ in 0..3600 * 5 / 2 {
             ekf.update(-20_000, 3300, 200); // 10 Ah = 5 %
         }

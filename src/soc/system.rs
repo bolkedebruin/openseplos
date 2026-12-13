@@ -775,9 +775,9 @@ mod tests {
             top = top.max(r.soc_permille);
             assert!(!r.synced);
         }
-        assert_eq!(top, 990, "the count alone stops at 99 %");
+        assert_eq!(top, 999, "the count alone stops at 99.9 %");
         let (full, rem) = capacity_ah100(sys.ekf.params.capacity_mah, sys.ekf.state.soc_permille);
-        assert_eq!((full, rem), (29_000, 28_710));
+        assert_eq!((full, rem), (29_000, 28_971));
         // The cells-full latch sets: 100 %.
         sys.cells_full(true);
         let r = sys.update(2_000, 3460, 120, 200);
@@ -1064,10 +1064,10 @@ mod tests {
         assert_eq!(sys.ekf.state.soc_permille, 1000);
         assert!(capacity_anchor, "the capacity learning's full anchor");
         assert_eq!(sys.step.phase, step::Phase::Armed, "the plateau step armed");
-        // The old fixed anchor: no sync, SOC held at 99 %, no anchors.
+        // The old fixed anchor: no sync, SOC below the hold (99.9 %), no anchors.
         let (sys, synced, capacity_anchor) = factory_cv_tail(Some(crate::soc::ekf::FULL_ANCHOR_DEFAULT_MV));
         assert!(!synced && !capacity_anchor);
-        assert_eq!(sys.ekf.state.soc_permille, 990);
+        assert!(sys.ekf.state.soc_permille < 1000);
         assert_eq!(sys.step.phase, step::Phase::Idle);
     }
 

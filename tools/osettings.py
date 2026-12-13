@@ -338,7 +338,7 @@ CCL = 0xA060
 IR_MODES = ["auto", "off", "compensated", "sop"]
 BINDING = ["configured current", "OVP taper", "temperature window", "SOC taper", "GX lost", "backstop (raw)",
            "backstop (compensated)", "state of power", "cold limit", "hard stop", "ramp",
-           "regulated absorption (C/25)"]
+           "top-cell curve"]
 STATES = ["learning", "active", "rejected", "?"]
 
 

@@ -257,21 +257,27 @@ charges from the grid at 5 A.
    most 30 mV less.
 6. The state-of-power limit (below).
 7. The cold limit: a C-rate cap by the lowest cell temperature (below).
-8. While a full charge is due, once the top-cell regulation was active in
-   this absorption: C/25 (four fifths of the tail current, 11.6 A on the
-   development pack) until the charge ends (`dvcc::regulated_absorption_ccl`,
-   since 2026-12-13). On the development pack's first full-charge request
-   with this firmware (2026-12-13) the regulation cut CVL to the pack, the
-   cell relaxed, CVL rose and the charger came back at 20-30 A (CCL 50-90
-   A): four ~90 s cycles 0 <-> 30 A, the cell 16 mV past its target, a
-   cell stop after 16 min of absorption with the cells 60 mV apart, and the
-   SOC's full sync (3 min below C/20) never came. At C/25 the regulation
-   holds the cell, the balancer gets the long absorption and the current
-   is in the full sync's window. The cap also keeps the due charge from
-   ending on the tail current: it ends balanced, on the absorption time or
-   on a cell stop. Everyday charges are not capped. `dvcc_sim` does not
-   reproduce the cycling (its top-of-charge runs settle with and without
-   the cap; the cap changes their highest cell by at most 4 mV).
+8. The top-cell curve (since 2026-12-13, `dvcc::top_cell_ccl`): the charge
+   current by the highest cell's distance below the top-cell target (less
+   I x R when known, as 1.), in fractions of the configured current: 100 %
+   75 mV below, 25 % 50 mV below, 5 % 25 mV below, 0.5 % at the target, 0
+   50 mV above, linear between. These are dbus-serialbattery's defaults
+   (`CELL_VOLTAGES_WHILE_CHARGING` 3.375-3.500 V around its 3.450 V
+   `MAX_CELL_VOLTAGE`), measured from our target: 45 A at 3.470 V, 9 A at
+   3.495 V, ~1 A at 3.520 V on the development pack (180 A). Pylontech's
+   and Victron's BMSs also lower the CCL near full but publish no curve.
+   Why: with the backstop alone (0.2C 30 mV below the cell stop) a cell 60
+   mV ahead went from 3.476 to 3.532 V in 80 s at 60 A (the development
+   pack, 2026-12-13, a full-charge request) and the charge ended on the
+   cell stop a minute into absorption; earlier that day the regulation and
+   the charger cycled 0 <-> 30 A every ~90 s until a cell stop after 16
+   min, and the SOC's full sync never came. While the curve binds, the tail
+   is the current below half its CCL; with the curve below the tail current
+   and the highest cell above absorption, a tail is a regulated one
+   (`TopCellTail`: ends an everyday charge, not a due one). `dvcc_sim`: the
+   highest cell 3.520-3.522 V (up to 3.531 V before), the 22 A PV swing 6.4
+   A -> 0; imbalanced packs absorb longer at low current (first float up
+   to ~1.5 h later).
 
 CCL drops at once and rises at 5 A/s, but only after 30 s without another
 drop (`can::limits::CCL_RISE_HOLD_SECS`, since 2026-11-28). Near the top the

@@ -326,7 +326,7 @@ def learned(w):
 
 CCL_BINDING = ["configured current", "OVP taper", "temperature window", "SOC taper", "GX lost", "backstop (raw)",
                "backstop (compensated)", "state of power", "cold limit", "hard stop", "ramp",
-               "regulated absorption (C/25)"]
+               "top-cell curve"]
 CCL_MODES = ["backstop (raw)", "compensated", "state of power", "compensated + state of power"]
 IR_MODE_SET = ["auto", "off", "compensated only", "state of power only"]
 R_STATES = ["learning", "active", "rejected", "?"]

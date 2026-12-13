@@ -282,33 +282,60 @@ pub const BALANCED_HYST_MV: u16 = 5;
 /// absorption (Victron: 4-8 h a month on a heavily cycled ESS).
 pub const LONG_ABSORPTION_SECS: u16 = 6 * 3600;
 
-/// The CCL (0.1 A) for the rest of a due full charge's absorption once
-/// the top-cell regulation was active: C/25, four fifths of the tail
-/// current C/20 (`DvccConfig::tail_current_da`); no cap without a tail
-/// current.
+/// The top-cell curve: the charge current by the highest cell's distance
+/// below `DvccConfig::top_cell_target_mv` (mV; negative above it), in
+/// permille of the configured current, linear between the points; no limit
+/// further below. dbus-serialbattery's defaults (`CELL_VOLTAGES_WHILE_CHARGING`
+/// 3.500, 3.450, 3.425, 3.400, 3.375 V, `MAX_CHARGE_CURRENT_CV_FRACTION`
+/// 0, 0.005, 0.05, 0.25, 1 of `MAX_BATTERY_CHARGE_CURRENT`, with their
+/// target `MAX_CELL_VOLTAGE` 3.450 V) measured from our target.
+pub const TOP_CURVE: [(i16, u32); 5] = [(75, 1000), (50, 250), (25, 50), (0, 5), (-50, 0)];
+
+/// The CCL (0.1 A) of the top-cell curve ([`TOP_CURVE`], [`ccl_part::TOP_CELL`])
+/// for the highest cell `max_cell_mv`: u16::MAX without the top-cell
+/// regulation or a reading.
 ///
-/// On the development pack (2026-12-13, a full-charge request, one cell
-/// ahead) the regulation cut CVL to the pack voltage, the cell relaxed, CVL
-/// rose again and the charger came back at 20-30 A (the CCL was 50-90 A):
-/// four cycles of ~90 s, 0 <-> 30 A, the cell 3.536 V past its target, and
-/// the charge ended on the cell stop after 16 min with the cells 60 mV
-/// apart. The current never stayed below C/20 for the 3 min the SOC's full
-/// sync needs (`soc::ekf::FULL_HOLD_MS`), so the SOC stayed at 99 %. At C/25
-/// the cell's I x R and RC rise is a third of that at 30 A, the regulation
-/// holds it, the balancer gets the long absorption, and the current sits
-/// in the window of the SOC's full sync.
+/// Near the top an LFP cell's voltage rises steeply, and one that runs
+/// ahead crosses the few mV between the regulation target and the cell
+/// stop faster than CVL and the charger react. On the development pack
+/// (2026-12-13, a full-charge request, one cell 60 mV ahead):
+/// - with the backstop alone (0.2C, ~56 A, 30 mV below the stop) the cell
+///   went from 3.476 V to 3.532 V in 80 s at 60 A, and the charge ended on
+///   the cell stop a minute into absorption;
+/// - earlier that day the regulation cut CVL to the pack, the cell relaxed,
+///   CVL rose and the charger came back at 20-30 A: four ~90 s cycles, a
+///   cell stop after 16 min, the cells 60 mV apart, and the SOC's full sync
+///   (3 min below C/20, `soc::ekf::FULL_HOLD_MS`) never came.
 ///
-/// Only while a full charge is due: an everyday charge ends on the
-/// regulated tail (`FloatReason::TopCellTail`) as before. The cap keeps a
-/// due charge from ending on the tail current (its CCL is below C/20): it
-/// ends balanced, on the absorption time or on a cell stop.
-pub fn regulated_absorption_ccl(config: &DvccConfig) -> u16 {
-    if config.tail_current_da == 0 {
-        u16::MAX
-    } else {
-        (config.tail_current_da as u32 * 4 / 5).max(1) as u16
+/// With the curve (180 A configured) the charge current is 45 A 50 mV below
+/// the target, 9 A 25 mV below and ~1 A at it: the high cell approaches
+/// slowly, the passive balancer keeps up, and the current is in the full
+/// sync's window. The backstop (`derating::BACKSTOP_POINTS`, on the cell
+/// stop) stays as the ceiling. Pylontech's and Victron's BMSs also lower
+/// the CCL near full, but publish no curve.
+pub fn top_cell_ccl(config: &DvccConfig, max_cell_mv: u16) -> u16 {
+    let target = config.top_cell_target_mv;
+    if target == 0 || max_cell_mv == 0 {
+        return u16::MAX;
     }
+    let below = target as i32 - max_cell_mv as i32;
+    let (top, _) = TOP_CURVE[0];
+    if below >= top as i32 {
+        return u16::MAX;
+    }
+    let mut permille = 0;
+    for w in TOP_CURVE.windows(2) {
+        let ((d0, p0), (d1, p1)) = (w[0], w[1]);
+        if below <= d0 as i32 && below >= d1 as i32 {
+            let span = (d0 - d1) as i32;
+            let t = (d0 as i32 - below) as i64; // 0 at d0
+            permille = (p0 as i64 + (p1 as i64 - p0 as i64) * t / span as i64) as u32;
+            break;
+        }
+    }
+    (config.max_charge_current as u32 * permille / 1000) as u16
 }
+
 /// Charge current (0.1 A) that ends the DCL hold at empty (`dcl_empty`).
 pub const DCL_EMPTY_CHARGE_DA: i16 = 20;
 /// The DCL taper above `DvccConfig::dcl_soc_zero_permille` (permille).
@@ -395,10 +422,6 @@ pub struct DvccState {
     /// Modbus 0xA060) and the one that set the target.
     pub ccl_parts: [u16; CCL_PARTS],
     pub ccl_binding: u8,
-    /// The top-cell regulation was active in this absorption while a full
-    /// charge is due: CCL at most [`regulated_absorption_ccl`] until the
-    /// charge ends ([`ccl_part::REGULATED`]).
-    pub reg_capped: bool,
 }
 
 /// The CCL limiters, in [`DvccState::ccl_parts`].
@@ -421,9 +444,8 @@ pub mod ccl_part {
     pub const SOP: u8 = 6;
     /// The cold C-rate limit (`DvccInputs::ccl_cold_da`).
     pub const COLD: u8 = 7;
-    /// C/25 for the rest of a due full charge's absorption once the
-    /// top-cell regulation was active ([`DvccState::reg_capped`]).
-    pub const REGULATED: u8 = 8;
+    /// The top-cell curve ([`top_cell_ccl`]).
+    pub const TOP_CELL: u8 = 8;
 }
 
 impl DvccState {
@@ -455,7 +477,6 @@ impl DvccState {
             reg_fast_secs: 0,
             ccl_parts: [0; CCL_PARTS],
             ccl_binding: 0,
-            reg_capped: false,
         }
     }
 
@@ -535,17 +556,7 @@ impl DvccState {
         let target_cvl = self.compute_target_cvl(config, inputs);
 
         // --- Target CCL ---
-        // A due full charge, once the top cell was regulated: C/25 until
-        // the charge ends (`regulated_absorption_ccl`).
-        if self.in_float || !self.full_charge_due {
-            self.reg_capped = false;
-        } else if self.regulating {
-            self.reg_capped = true;
-        }
         self.ccl_parts = Self::ccl_limits(config, inputs);
-        if self.reg_capped {
-            self.ccl_parts[ccl_part::REGULATED as usize] = regulated_absorption_ccl(config);
-        }
         let (k, target_ccl) = self.ccl_parts.iter().copied().enumerate().min_by_key(|&(_, v)| v).unwrap_or((0, 0));
         self.ccl_binding = k as u8;
 
@@ -598,7 +609,14 @@ impl DvccState {
         let regulating = self.regulate_top_cell(config, inputs, phase_cvl);
         self.regulating = regulating;
         self.update_cv_timers(config, inputs, at_absorption, regulating);
-        self.check_charge_done(config, inputs, regulating, float_cvl);
+        // The top-cell curve below the tail current with the high cell above
+        // absorption (a cell ahead, not a pack at absorption) is the
+        // regulation by current: a tail then ends an everyday charge as
+        // TopCellTail, and not a due one.
+        let top_held = regulating
+            || (self.ccl_parts[ccl_part::TOP_CELL as usize] < config.tail_current_da
+                && inputs.max_cell_voltage_mv > config.max_cell_voltage_mv + BALANCED_HYST_MV);
+        self.check_charge_done(config, inputs, top_held, float_cvl);
         self.check_rebulk(config, inputs, at_absorption);
 
         if self.in_float {
@@ -787,7 +805,6 @@ impl DvccState {
         } else if inputs.current_da < -CHARGE_END_DISCHARGE_DA {
             self.discharge_secs = self.discharge_secs.saturating_add(1);
             if self.discharge_secs == CHARGE_END_DISCHARGE_SECS {
-                self.reg_capped = false;
                 self.absorb_secs = 0;
                 self.near_stop_secs = 0;
                 self.at_max_voltage_secs = 0;
@@ -796,13 +813,17 @@ impl DvccState {
         // (The state-of-power limit holding the highest cell at its target
         // is the cell voltage limiting the current, as in the CV phase:
         // its CCL just above the current does not make it "derated".)
+        // Under the top-cell curve the tail is the current below half its
+        // CCL: the cells take less than allowed.
         let sop_binds = self.ccl_binding == ccl_part::SOP;
+        let capped = self.ccl_binding == ccl_part::TOP_CELL;
+        let tail_da = if capped { (self.ccl / 2).min(config.tail_current_da) } else { config.tail_current_da };
         if !self.in_float
             && config.tail_current_da > 0
-            && (self.ccl > config.tail_current_da || sop_binds)
+            && (self.ccl > config.tail_current_da || sop_binds || capped)
             && pack_at_cvl
             && inputs.current_da > 0
-            && (inputs.current_da as u16) < config.tail_current_da
+            && (inputs.current_da as u16) < tail_da
         {
             self.tail_secs = self.tail_secs.saturating_add(1);
         } else {
@@ -948,7 +969,13 @@ impl DvccState {
             (None, _) => max,
         };
 
-        [max, ccl_voltage, ccl_temp, ccl_soc, ccl_comm, ccl_c, inputs.ccl_sop_da, inputs.ccl_cold_da, u16::MAX]
+        // 9. The top-cell curve, on the same highest cell as the taper (less
+        //    I x R when known, at most 30 mV; the raw voltage otherwise).
+        let ccl_top = top_cell_ccl(
+            config,
+            if inputs.ovp_taper_mv != 0 { inputs.ovp_taper_mv } else { inputs.max_cell_voltage_mv },
+        );
+        [max, ccl_voltage, ccl_temp, ccl_soc, ccl_comm, ccl_c, inputs.ccl_sop_da, inputs.ccl_cold_da, ccl_top]
     }
 
     /// Target DCL from cell voltage, temperature and SOC.
@@ -1890,8 +1917,8 @@ mod tests {
         state.init(&config);
         let mut inputs = default_inputs();
         inputs.soc_permille = 970;
-        inputs.max_cell_voltage_mv = 3505;
-        inputs.min_cell_voltage_mv = 3460; // 45 mV: not balanced
+        inputs.max_cell_voltage_mv = 3480; // the top-cell curve: 45 A
+        inputs.min_cell_voltage_mv = 3440; // 40 mV: not balanced
         // Weak PV: 10 A but the pack is at 54.5 V, well below CVL 56.0.
         let weak = inputs.with_pack(5450, 100);
         for _ in 0..TAIL_SECS * 3 {
@@ -1901,8 +1928,8 @@ mod tests {
         // At CVL with 10 A < 14.5 A: float after TAIL_SECS.
         let mut inputs = default_inputs();
         inputs.soc_permille = 970;
-        inputs.max_cell_voltage_mv = 3505;
-        inputs.min_cell_voltage_mv = 3460;
+        inputs.max_cell_voltage_mv = 3480; // the top-cell curve: 45 A
+        inputs.min_cell_voltage_mv = 3440;
         let tail = inputs.with_pack(5595, 100);
         for _ in 0..TAIL_SECS {
             state.update(&config, &tail);
@@ -1925,8 +1952,8 @@ mod tests {
             state.init(&config);
             let mut inputs = default_inputs();
             inputs.soc_permille = 970;
-            inputs.max_cell_voltage_mv = 3505;
-            inputs.min_cell_voltage_mv = 3460;
+            inputs.max_cell_voltage_mv = 3480;
+            inputs.min_cell_voltage_mv = 3440;
             inputs.ccl_sop_da = sop;
             inputs.ccl_cold_da = cold;
             let tail = inputs.with_pack(5595, 100);
@@ -2087,11 +2114,12 @@ mod tests {
         state.secs_since_full = 1000;
         let mut inputs = default_inputs();
         inputs.soc_permille = 950;
-        inputs.max_cell_voltage_mv = 3525; // C curve: 20 A, above the 14.5 A tail
+        inputs.max_cell_voltage_mv = 3525; // the top-cell curve: 0.8 A
         inputs.min_cell_voltage_mv = 3350;
         for _ in 0..TAIL_SECS + 5 {
             let pack = state.cvl * 10; // the charger holds the pack at CVL
-            state.update(&config, &inputs.with_pack(pack, 50));
+            // 0.3 A: below half the curve's CCL, a tail.
+            state.update(&config, &inputs.with_pack(pack, 3));
             if state.in_float {
                 break;
             }
@@ -2187,77 +2215,42 @@ mod tests {
         assert!(!state.full_charge_due);
     }
 
-    /// A due full charge, once the top cell is regulated: CCL at C/25 for
-    /// the rest of the absorption, also after the regulation lets go;
-    /// released at float. An everyday charge is not capped.
+    /// The top-cell curve: dbus-serialbattery's default fractions of the
+    /// configured current, measured from the top-cell target.
     #[test]
-    fn test_dvcc_due_regulated_absorption_caps_ccl() {
-        let cap = 116; // 290 Ah: C/20 14.5 A, C/25 11.6 A
-        for due in [true, false] {
-            let mut config = seplos_full_config();
-            config.cvl_ramp_per_sec = 0;
-            config.top_cell_target_mv = 3520;
-            assert_eq!(regulated_absorption_ccl(&config), cap);
-            let mut state = DvccState::new();
-            state.init(&config);
-            state.full_charge_due = due;
-            let mut inputs = default_inputs();
-            inputs.soc_permille = 950;
-            inputs.min_cell_voltage_mv = 3440;
-            // Absorbing at 30 A, the top cell below its target: no cap.
-            inputs.max_cell_voltage_mv = 3490;
-            for _ in 0..30 {
-                let pack = state.cvl * 10;
-                state.update(&config, &inputs.with_pack(pack - 10, 300));
-            }
-            assert!(!state.reg_capped);
-            assert_eq!(state.ccl_parts[ccl_part::REGULATED as usize], u16::MAX);
-            // The top cell past its target: the regulation, and in a due
-            // charge the cap with its first step.
-            inputs.max_cell_voltage_mv = 3526;
-            for _ in 0..30 {
-                let pack = state.cvl * 10;
-                state.update(&config, &inputs.with_pack(pack - 10, 300));
-                if state.regulating {
-                    break;
-                }
-            }
-            assert!(state.regulating);
-            assert_eq!(state.reg_capped, due);
-            // (Another limiter can be lower: the backstop on a 100 A board.)
-            if due {
-                assert_eq!(state.ccl_parts[ccl_part::REGULATED as usize], cap);
-                assert!(state.ccl <= cap, "{}", state.ccl);
-            } else {
-                assert_eq!(state.ccl_parts[ccl_part::REGULATED as usize], u16::MAX);
-                continue;
-            }
-            // The cell back below the target, the regulation lets go: the
-            // cap stays for the rest of the absorption.
-            inputs.max_cell_voltage_mv = 3480;
-            for _ in 0..600 {
-                let pack = state.cvl * 10;
-                state.update(&config, &inputs.with_pack(pack - 5, 100));
-            }
-            assert!(!state.regulating && !state.in_float);
-            assert_eq!(state.ccl_parts[ccl_part::REGULATED as usize], cap);
-            assert!(state.ccl <= cap);
-            // Capped below C/20, the current is no tail: the due charge
-            // does not end as a full one on it.
-            assert_eq!(state.tail_secs, 0);
-            // Float (balanced): the cap goes, CCL ramps up again.
-            inputs.max_cell_voltage_mv = 3500;
-            inputs.min_cell_voltage_mv = 3490;
-            for _ in 0..config.float_transition_secs + 5 {
-                let pack = state.cvl * 10;
-                state.update(&config, &inputs.with_pack(pack, 100));
-            }
-            assert!(state.in_float);
-            assert_eq!(state.float_reason, FloatReason::Balanced);
-            assert!(!state.reg_capped);
-            state.update(&config, &inputs.with_pack(state.cvl * 10, 0));
-            assert_eq!(state.ccl_parts[ccl_part::REGULATED as usize], u16::MAX);
+    fn test_dvcc_top_cell_curve() {
+        let mut config = seplos_full_config();
+        config.top_cell_target_mv = 3520;
+        config.max_charge_current = 1800;
+        let at = |mv| top_cell_ccl(&config, mv);
+        assert_eq!(at(3445), u16::MAX);
+        assert_eq!(at(3446), 1800 - 54); // 1000 - 750/25 ‰
+        assert_eq!(at(3470), 450);
+        assert_eq!(at(3476), 363); // 250 - 200 x 6/25 = 202 ‰
+        assert_eq!(at(3495), 90);
+        assert_eq!(at(3506), 55); // 50 - 45 x 11/25 = 31 ‰
+        assert_eq!(at(3520), 9);
+        assert_eq!(at(3545), 5); // 5 - 5 x 25/50 = 2.5 ‰ (rounds toward 5)
+        assert_eq!(at(3570), 0);
+        assert_eq!(at(3600), 0);
+        assert_eq!(at(0), u16::MAX);
+        let off = DvccConfig { top_cell_target_mv: 0, ..config };
+        assert_eq!(top_cell_ccl(&off, 3520), u16::MAX);
+        // In DVCC: the part, and the binding when it is the lowest.
+        let mut config = seplos_full_config();
+        config.top_cell_target_mv = 3520;
+        let mut state = DvccState::new();
+        state.init(&config);
+        let mut inputs = default_inputs();
+        inputs.soc_permille = 950;
+        inputs.min_cell_voltage_mv = 3440;
+        inputs.max_cell_voltage_mv = 3505;
+        for _ in 0..5 {
+            state.update(&config, &inputs.with_pack(state.cvl * 10 - 10, 100));
         }
+        let part = state.ccl_parts[ccl_part::TOP_CELL as usize];
+        assert_eq!(part, top_cell_ccl(&config, 3505));
+        assert!(state.ccl <= part);
     }
 
     /// In float the regulation still holds a high cell: CVL goes below the
