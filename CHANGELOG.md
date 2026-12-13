@@ -4,7 +4,10 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
-## Unreleased
+## 2.3.0
+
+Firmware 2.3.0, OpenSeplos bootloader 1.1.0 (unchanged). Four builds, one
+per board: `48200-v11`, `48200-v10`, `48100-v11` and `48100-v10`.
 
 - **The Victron connection information is "OpenSeplos" and the build**,
   the first 5 characters of the git commit ("OpenSeplos ab351"), no longer
@@ -24,6 +27,12 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 - **The SOC rises to 99.9 % without a full sync** (was 99.0 %), so the last
   percent of a charge shows; 100 % still needs the sync. The GX gets whole
   percent (99).
+- Batlog publishes its availability again after an MQTT reconnect (Home
+  Assistant showed the pack unavailable until a restart).
+- New guides for owners: connecting to a Victron GX
+  ([`docs/victron-gx.md`](docs/victron-gx.md)), how the state of charge is
+  estimated ([`docs/soc.md`](docs/soc.md)) and how the cells are balanced
+  ([`docs/balancing.md`](docs/balancing.md)).
 
 ## 2.2.2
 
