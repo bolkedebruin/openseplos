@@ -11,12 +11,12 @@ pub const SYSCLK_HZ: u32 = 48_000_000;
 /// `vX.Y.Z` must equal it, `.github/workflows/release.yml`). 2.0.0: the
 /// first public release.
 ///
-/// Where it goes: the boot log line and the Victron connection
-/// information (0x383/0x384, `comms::can::victron::CONNECTION_INFO`) carry
-/// this string; Modbus FC04 0xA00C-0xA00F ([`fw_version_words`]) the
-/// numbers; the GX's FirmwareVersion (0x35F) and the serial's first two
-/// characters (Modbus 0x1700) only [`FW_VERSION`]. The exact build is the
-/// build id in the log header (Modbus 0x8000, `build.rs`).
+/// Where it goes: the boot log line carries this string; Modbus FC04
+/// 0xA00C-0xA00F ([`fw_version_words`]) the numbers; the GX's
+/// FirmwareVersion (0x35F) and the serial's first two characters (Modbus
+/// 0x1700) only [`FW_VERSION`]. The exact build is the build id in the log
+/// header (Modbus 0x8000, `build.rs`) and in the Victron connection
+/// information (0x383/0x384, `comms::can::victron::CONNECTION_INFO`).
 pub const FW_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
 /// Major and minor version, reported where C reports its own: the GX's
@@ -66,8 +66,8 @@ pub const fn fw_flags() -> u16 {
 }
 
 /// The firmware's name: OpenSeplos (boot log, Home Assistant, docs; on the
-/// GX "OpenSeplos 2.0.0" as Connection information, CAN 0x383/0x384,
-/// `comms::can::victron::CONNECTION_INFO`).
+/// GX "OpenSeplos ab351", the name and the build id, as Connection
+/// information, CAN 0x383/0x384, `comms::can::victron::CONNECTION_INFO`).
 pub const FW_NAME: &str = "OpenSeplos";
 
 /// CPU cycles for `us` microseconds at [`SYSCLK_HZ`] (for

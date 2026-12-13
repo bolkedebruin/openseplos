@@ -4,6 +4,17 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
+## Unreleased
+
+- **The Victron connection information is "OpenSeplos" and the build**,
+  the first 5 characters of the git commit ("OpenSeplos ab351"), no longer
+  the version: a build between two releases carried the last release's
+  version there. The GX's Firmware version field keeps major and minor
+  (v2.2); the full version stays in the boot log, Modbus 0xA00C, the tools
+  and Home Assistant.
+- The release workflow also refuses a version that is not above the
+  release before it, or that has no CHANGELOG.md section.
+
 ## 2.2.2
 
 Firmware 2.2.2, OpenSeplos bootloader 1.1.0 (unchanged). Four builds, one

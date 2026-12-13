@@ -34,8 +34,10 @@ GX reads).
 - **Alarms and warnings** in 0x35A. The GX shows them and sends
   notifications; it does not stop charging or discharging on them. The
   BMS stops the current itself with CCL or DCL = 0.
-- **The version** as the connection information ("OpenSeplos X.Y.Z (build
-  …)") and as the firmware version (major and minor only).
+- **Which firmware:** the connection information shows "OpenSeplos" and
+  the start of the build's git commit ("OpenSeplos ab351"), the firmware
+  version shows major and minor (v2.2). The full version is in the boot
+  log, the tools and Home Assistant.
 - OpenSeplos does not identify as a Pylontech pack, so Victron's Pylontech
   workarounds and its own top-cell voltage loop stay off.
 

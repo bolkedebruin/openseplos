@@ -159,10 +159,11 @@ gh attestation verify openseplos-X.Y.Z.ehex --repo bolkedebruin/openseplos   # b
 ```
 
 The firmware reports its version as "OpenSeplos X.Y.Z": in the boot log,
-as the Victron GX's connection information, at Modbus FC04 0xA00C, and in
-the tools (`rust_log.py`, `osettings.py`, Home Assistant), next to the
-build id (the git commit): "OpenSeplos 2.0.0 (build a2ccc70)". The GX's
-Firmware version field shows major and minor only (v2.00). Images built
+at Modbus FC04 0xA00C, and in the tools (`rust_log.py`, `osettings.py`,
+Home Assistant), next to the build id (the git commit): "OpenSeplos 2.0.0
+(build a2ccc70)". A Victron GX shows major and minor as the Firmware
+version (v2.2) and the name with the start of the build id as the
+connection information ("OpenSeplos a2ccc"). Images built
 from a commit between releases (CI artifacts, your own builds) report the
 version in `Cargo.toml` and differ from the release by their build id.
 Changes per release: [`CHANGELOG.md`](CHANGELOG.md).

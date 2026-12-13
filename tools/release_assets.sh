@@ -80,14 +80,13 @@ for v in board-48200-v11 board-48200-v10 board-48100-v11 board-48100-v10 \
     cp target/thumbv7m-none-eabi/release/openseplos "$OUT/elf/$name.elf"
 done
 
-# The version the firmware reports (the boot log's FW_VERSION_STR; the
-# Victron connection information "OpenSeplos <version>" when it fits 16).
+# The version the firmware reports (the boot log's FW_VERSION_STR) and the
+# build in the Victron connection information ("OpenSeplos" and the first 5
+# characters of the build id, CAN 0x383/0x384).
 for elf in "$OUT"/elf/*.elf; do
     LC_ALL=C grep -a -q -F -- "$VERSION" "$elf" || fail "$(basename "$elf"): version $VERSION not in the ELF"
-    if [ $((11 + ${#VERSION})) -le 16 ]; then
-        LC_ALL=C grep -a -q -F -- "OpenSeplos $VERSION" "$elf" ||
-            fail "$(basename "$elf"): no \"OpenSeplos $VERSION\" (CAN 0x383/0x384)"
-    fi
+    LC_ALL=C grep -a -q -F -- "OpenSeplos ${BUILD:0:5}" "$elf" ||
+        fail "$(basename "$elf"): no \"OpenSeplos ${BUILD:0:5}\" (CAN 0x383/0x384)"
 done
 
 # --- Flash budget -------------------------------------------------------------
@@ -185,7 +184,7 @@ PREV="$(git describe --tags --abbrev=0 --match 'v*.*.*' HEAD^ 2>/dev/null || tru
     echo "| \`openseplos-bootloader-$BL_VERSION-*.elf\` | Their ELFs. |"
     echo "| \`SHA256SUMS\` | The checksums below: \`sha256sum -c SHA256SUMS\` (macOS: \`shasum -a 256 -c SHA256SUMS\`). |"
     echo
-    echo "The firmware reports its version as \"OpenSeplos $VERSION\" (boot log, Victron connection information, Modbus FC04 0xA00C); its build id is \`$BUILD\` (Modbus 0x8000, \`rust_log.py\`)."
+    echo "The firmware reports its version as \"OpenSeplos $VERSION\" (boot log, Modbus FC04 0xA00C; a Victron GX shows major and minor); its build id is \`$BUILD\` (Modbus 0x8000, \`rust_log.py\`; on a Victron GX the connection information \"OpenSeplos ${BUILD:0:5}\")."
     echo
     echo "## Checksums"
     echo

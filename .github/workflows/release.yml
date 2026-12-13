@@ -87,6 +87,24 @@ jobs:
             exit 1
           fi
           echo "tag $TAG = Cargo.toml $version"
+          # A release has its own version, above the release before it in
+          # its history (X.Y.Z may follow its own X.Y.Z-rc.N), and a
+          # CHANGELOG.md section.
+          core="${version%%-*}"
+          prev="$(git tag --list 'v[0-9]*' --merged "$TAG^" --sort=-v:refname | head -1)"
+          if [ -n "$prev" ]; then
+            pcore="${prev#v}"; pcore="${pcore%%-*}"
+            if [ "$core" = "$pcore" ]; then
+              case "$prev" in *-*) ;; *)
+                echo "::error::$TAG: version $pcore was released already ($prev): bump Cargo.toml"; exit 1 ;;
+              esac
+            elif [ "$(printf '%s\n%s\n' "$pcore" "$core" | sort -V | tail -1)" != "$core" ]; then
+              echo "::error::$TAG is below $prev, the release before it"; exit 1
+            fi
+            echo "previous release $prev"
+          fi
+          grep -q -x -F "## $version" CHANGELOG.md ||
+            { echo "::error::CHANGELOG.md has no \"## $version\" section"; exit 1; }
       - name: Host tests
         run: cargo test-host && cargo test -p bootimage
       - name: Build (tools/release_assets.sh)
