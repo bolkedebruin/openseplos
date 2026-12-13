@@ -817,13 +817,16 @@ pub mod binding {
     /// The CCL sent is below the target: it rises at its ramp, or holds
     /// after a decrease.
     pub const RAMP: u16 = 10;
+    /// C/25 for the rest of a due full charge's absorption, after the
+    /// top-cell regulation (`dvcc::regulated_absorption_ccl`).
+    pub const REGULATED: u16 = 11;
 }
 
 /// The report words: DVCC's limiters (`parts`, `dvcc::ccl_part` order),
 /// the CCL sent (after the hard stops), the runner's step, the learner's
 /// rejected windows, the modes, the bands' resistance in use and the
 /// baselines.
-pub fn report(r: &Runner, parts: &[u16; 8], sent: u16, l: &Learned, baseline: &[i16; MAX_CELLS]) -> [u16; REPORT_LEN] {
+pub fn report(r: &Runner, parts: &[u16; crate::charge::dvcc::CCL_PARTS], sent: u16, l: &Learned, baseline: &[i16; MAX_CELLS]) -> [u16; REPORT_LEN] {
     let mut w = [0u16; REPORT_LEN];
     let (k, target) = parts.iter().copied().enumerate().min_by_key(|&(_, v)| v).unwrap_or((0, 0));
     let o = &r.out;
@@ -832,6 +835,7 @@ pub fn report(r: &Runner, parts: &[u16; 8], sent: u16, l: &Learned, baseline: &[
         5 => binding::COMPENSATED,
         6 => binding::SOP,
         7 => binding::COLD,
+        8 => binding::REGULATED,
         k => k,
     };
     let code = if sent == 0 && target > 0 {
@@ -1306,7 +1310,7 @@ pub(crate) mod tests {
         let mut base = [UNKNOWN_I16; 16];
         base[1] = 30;
         // DVCC: max 180 A, the curve (compensated) 290 A, SoP 166.6 A binds.
-        let parts = [1800, 1800, 1800, 1800, 1800, r.out.curve, r.out.sop, u16::MAX];
+        let parts = [1800, 1800, 1800, 1800, 1800, r.out.curve, r.out.sop, u16::MAX, u16::MAX];
         let w = report(&r, &parts, 1666, &l, &base);
         assert_eq!(&w[..4], &[1, 1666, 1666, binding::SOP]);
         // The backstop on the raw and compensated voltage (229.1 / 290 A)
@@ -1323,9 +1327,12 @@ pub(crate) mod tests {
         // Sent below the target: ramp; 0 with a target: a hard stop.
         assert_eq!(report(&r, &parts, 900, &l, &base)[3], binding::RAMP);
         assert_eq!(report(&r, &parts, 0, &l, &base)[3], binding::HARD_STOP);
-        let raw = [1800, 1800, 1800, 1800, 1800, 1000, u16::MAX, u16::MAX];
+        let raw = [1800, 1800, 1800, 1800, 1800, 1000, u16::MAX, u16::MAX, u16::MAX];
         r.out.curve = r.out.raw;
         assert_eq!(report(&r, &raw, 1000, &l, &base)[3], binding::BACKSTOP);
+        // C/25 after the regulation in a due full charge.
+        let reg = [1800, 1800, 1800, 1800, 1800, 2900, u16::MAX, u16::MAX, 116];
+        assert_eq!(report(&r, &reg, 116, &l, &base)[3], binding::REGULATED);
     }
 
     /// The runner's deadband: a state-of-power decrease of up to 2 A is

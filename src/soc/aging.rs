@@ -385,7 +385,7 @@ mod tests {
         let (mut g, mut base) = (Growth::new(), [0u16; T_BANDS]);
         let mut step = |l: &Learned, g: &mut Growth, base: &mut [u16; T_BANDS]| {
             run.model.update(l, 29_000, Some(2), None);
-            let w = ccl::report(&run, &[1800; 8], 1800, l, &[crate::outputs::balance_learn::UNKNOWN_I16; 16]);
+            let w = ccl::report(&run, &[1800; crate::charge::dvcc::CCL_PARTS], 1800, l, &[crate::outputs::balance_learn::UNKNOWN_I16; 16]);
             g.update(base, &resistance_in(&w, l.r_abs_seq, l.r_abs_fresh, l.r_abs_count));
             g.report(base)
         };

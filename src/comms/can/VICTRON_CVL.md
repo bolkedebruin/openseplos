@@ -257,6 +257,21 @@ charges from the grid at 5 A.
    most 30 mV less.
 6. The state-of-power limit (below).
 7. The cold limit: a C-rate cap by the lowest cell temperature (below).
+8. While a full charge is due, once the top-cell regulation was active in
+   this absorption: C/25 (four fifths of the tail current, 11.6 A on the
+   development pack) until the charge ends (`dvcc::regulated_absorption_ccl`,
+   since 2026-12-13). On the development pack's first full-charge request
+   with this firmware (2026-12-13) the regulation cut CVL to the pack, the
+   cell relaxed, CVL rose and the charger came back at 20-30 A (CCL 50-90
+   A): four ~90 s cycles 0 <-> 30 A, the cell 16 mV past its target, a
+   cell stop after 16 min of absorption with the cells 60 mV apart, and the
+   SOC's full sync (3 min below C/20) never came. At C/25 the regulation
+   holds the cell, the balancer gets the long absorption and the current
+   is in the full sync's window. The cap also keeps the due charge from
+   ending on the tail current: it ends balanced, on the absorption time or
+   on a cell stop. Everyday charges are not capped. `dvcc_sim` does not
+   reproduce the cycling (its top-of-charge runs settle with and without
+   the cap; the cap changes their highest cell by at most 4 mV).
 
 CCL drops at once and rises at 5 A/s, but only after 30 s without another
 drop (`can::limits::CCL_RISE_HOLD_SECS`, since 2026-11-28). Near the top the

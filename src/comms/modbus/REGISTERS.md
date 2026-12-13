@@ -639,7 +639,7 @@ the curve changed.
 | 0xA060 | format (1) |
 | 0xA061 | the CCL sent in 0x351 (after the hard stops) |
 | 0xA062 | DVCC's target: the lowest limiter, before its ramp |
-| 0xA063 | what binds: 0 the configured current (cfg+0xCC), 1 the taper to the cell OVP, 2 the temperature window, 3 the SOC taper, 4 GX keepalive lost (half), 5 the backstop on the raw voltage, 6 the backstop on the compensated voltage (or 30 mV lower, state-of-power mode), 7 the state-of-power limit, 8 the cold limit, 9 a hard stop (protection, failure, cells-full latch, start-up, stale AFE: CCL 0), 10 the ramp (CCL rising, or held 30 s after a decrease) |
+| 0xA063 | what binds: 0 the configured current (cfg+0xCC), 1 the taper to the cell OVP, 2 the temperature window, 3 the SOC taper, 4 GX keepalive lost (half), 5 the backstop on the raw voltage, 6 the backstop on the compensated voltage (or 30 mV lower, state-of-power mode), 7 the state-of-power limit, 8 the cold limit, 9 a hard stop (protection, failure, cells-full latch, start-up, stale AFE: CCL 0), 10 the ramp (CCL rising, or held 30 s after a decrease), 11 C/25 for the rest of a due full charge's absorption once the top cell was regulated (since 2026-12-13) |
 | 0xA064-0xA068 | the limiters 0-4 above (configured current, OVP taper, temperature window, SOC taper, GX) |
 | 0xA069 | the backstop on the raw highest cell |
 | 0xA06A | the backstop on the compensated cells (= 0xA069 when not in force) |

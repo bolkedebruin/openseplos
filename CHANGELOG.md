@@ -14,6 +14,12 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   and Home Assistant.
 - The release workflow also refuses a version that is not above the
   release before it, or that has no CHANGELOG.md section.
+- **A due full charge holds the charge current at C/25 once the top cell
+  is regulated** (11.6 A on a 290 Ah pack), until the charge ends. On the
+  development pack's full-charge request the regulation and the charger
+  cycled 0 <-> 30 A every ~90 s and the charge ended on a cell stop after 16
+  minutes, unbalanced, with the SOC still at 99 %. Modbus 0xA063 code 11,
+  "regulated absorption (C/25)" in the tools and Home Assistant.
 
 ## 2.2.2
 
