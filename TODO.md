@@ -728,6 +728,12 @@ C line by line, and the FET/PE9/PC4/PC5/PD11 init matches. Open, by risk:
       CONF again after a timeout as C's state 4). To close: no more "AFE
       cell read failed" in the pack's log over a few cell stops after the
       next flash (each line names its kind: Nack, CrcError, AdcTimeout).
+      2026-12-13 (C's timing in place): none in 7 days, then 3 AdcTimeout
+      in 30 min (18:10, 18:16, 18:38) during a 6 h full-charge absorption:
+      the pack at the top, the evening load (~1 A) switching the balancer
+      on and off, the written mask 0000 at each. The reread and the CONF
+      after it worked every time. Compare with C's log over such an
+      evening before calling it hardware.
 - [ ] **DVCC limits from the cell model** (state of power): allowed current
       from the fitted R0/RC and the temperature factor instead of fixed curves.
 - [ ] **Cold charging** from the cell datasheet instead of the generic
