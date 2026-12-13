@@ -33,11 +33,13 @@ const REST_QUALIFY_MS: i32 = 1_800_000; // 30 minutes
 
 /// A rest voltage only anchors SOC where the OCV curve is steep enough
 /// (mV per ‰): with a few mV of OCV-table and hysteresis error, anchors in
-/// the flat 35–60 % and 70–100 % stretches were off by tens of percent and
+/// the flat 30–60 % and 70–100 % stretches were off by tens of percent and
 /// pulled the learned capacity of the real 290 Ah pack down to 216 Ah.
 const MIN_ANCHOR_SLOPE_MV_PER_PERMILLE: f32 = 0.3;
 
 /// Rest anchors only below this SOC (‰): the steep low end of the curve.
+/// With [`MIN_ANCHOR_SLOPE_MV_PER_PERMILLE`] and the OCV table they come at
+/// 0-25 % (the 25-30 % segment is 0.28 mV/‰).
 /// The 60-70 % step is steep enough too, but a few mV of temperature term,
 /// hysteresis or relaxation are 2-4 % of SOC there, and a 30-40 % span to
 /// full turns that into 5-10 % of capacity (a replay of the development pack,

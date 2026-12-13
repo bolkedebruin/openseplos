@@ -761,7 +761,7 @@ mod tests {
     /// charge: 290 Ah, the count at 81.5 % in the morning, 58.5 Ah of sun at
     /// about 20 A, the cells up to 3.43 V (below the full anchor). The count
     /// reached 100 % at 13:45 with the cells still charging; it holds at
-    /// 99 % now, the remaining capacity with it, until the cells-full latch
+    /// 99.9 % now, the remaining capacity with it, until the cells-full latch
     /// (or the full anchor) shows the pack full.
     #[test]
     fn a_count_that_runs_ahead_holds_at_99_until_the_pack_is_full() {
@@ -1033,7 +1033,7 @@ mod tests {
     /// the 3 min hold, and the capacity learning and the plateau step take
     /// their full anchor in the same charge. The fixed anchor (3450 mV, as
     /// before 2026-12-11) never sees a sample at 3450 and leaves SOC at the
-    /// 99 % hold. (The `c-limits` build charges to Seplos's 57.6 V: its
+    /// 99.9 % hold. (The `c-limits` build charges to Seplos's 57.6 V: its
     /// anchor is 3450, `limits::tests::full_anchor_from_c_cvl`.)
     #[cfg(not(feature = "c-limits"))]
     fn factory_cv_tail(anchor: Option<i16>) -> (SocSystem, bool, bool) {

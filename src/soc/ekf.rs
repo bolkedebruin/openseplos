@@ -60,10 +60,12 @@ const HYST_SOC_PERMILLE: f32 = 20.0;
 /// full charge (242 cycles, 0.3 % mean drift). Below 10 % the pack never
 /// rested in the data; those points are typical LFP values. Above 70 % the
 /// curve stays flat up to full: a rested full pack measured 3.33 V, so full
-/// can only be told from voltage while charging (the CV climb to 3.6 V shows
-/// up as a large positive innovation and drives SOC to 100 %).
+/// can only be told from voltage while charging: the full anchor (mean cell
+/// at `full_anchor_mv` below C/20 for [`FULL_HOLD_MS`]) or the cells-full
+/// latch sets 100 %; the voltage correction never does (it runs at rest and
+/// only where the curve is steep, [`MIN_CORRECTION_SLOPE`]).
 /// Strictly increasing so the inverse lookup stays unique; the 35–60 %
-/// stretch is nearly flat (9 mV), so voltage barely moves SOC there.
+/// stretch is nearly flat (10 mV), so voltage barely moves SOC there.
 pub const LIFEPO4_OCV_TABLE: [(i16, i16); 21] = [
     (0, 2900),    // typical, not measured
     (50, 3100),   // typical, not measured
@@ -241,7 +243,7 @@ pub const REST_MIN_MS: i32 = 30 * 60 * 1000;
 pub const REST_CURRENT_MA: i32 = 1000;
 
 /// Rest corrections only where the OCV curve is steep enough (mV per ‰):
-/// in the flat 35–60 % and 70–100 % stretches a few mV of table error is
+/// in the flat 30–60 % and 70–100 % stretches a few mV of table error is
 /// 10 % of SOC (a rested full pack at 3.341 V read as 85 %). With the
 /// measured table this allows corrections at 0–30 % and the 60–70 % step.
 pub const MIN_CORRECTION_SLOPE: f32 = 0.25;
