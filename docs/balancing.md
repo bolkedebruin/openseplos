@@ -102,6 +102,37 @@ balancing is held off (temperature, time limit). The cells that balance
 change as the voltages move; with passive balancing a spread of 30 mV can
 take many hours to close.
 
+## What a long absorption looks like
+
+During the absorption of a periodic full charge the pack sits at the top
+with almost no current, and the numbers move in ways that can look wrong:
+
+- **The current reads 0 A and the state flips between "standby" and
+  "charging".** The charger still holds the pack voltage and pushes a
+  fraction of an ampere, which is inside the current sensor's zero band.
+  Balancing goes on either way.
+- **One low cell stays low.** The balancer only bleeds high cells; it never
+  adds charge to a low one. A cell 20-30 mV below the others stays the
+  lowest, and the balancer works by bringing the others down to it.
+- **The spread can grow for a while.** When the current stops, a cell's
+  voltage settles toward its rest value. The low cell often settles a few
+  mV further, so the spread widens before it starts to close.
+- **The high cells creep up.** The charger holds the whole pack at its
+  charge voltage. When one cell settles lower, the others rise a little to
+  keep the same total. If the highest cell reaches its target, the top-cell
+  regulation lowers the charge voltage, so it stops there.
+- **The charge ends on time, not balanced.** The balancer moves far less
+  charge than a charger: a spread of 30 mV or more takes many hours, often
+  longer than the 6 hours of absorption. The periodic full charge then ends
+  on the absorption time and still counts as done. In standby the balancer
+  goes on (up to its static time limit), and every following charge picks
+  up where it left off.
+
+On a 290 Ah pack, a full charge that started with one cell 60 mV ahead
+reached 100 % two minutes into absorption with the cells 30 mV apart. An
+hour and a half later they were 38 mV apart: one low cell, the rest within
+about 25 mV of each other.
+
 OpenSeplos also learns, for information only, how much current the
 balancer moves and how fast each cell drifts (`--learned` in
 `tools/osettings.py`). Balancing itself does not use it.
