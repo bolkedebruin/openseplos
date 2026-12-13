@@ -362,6 +362,9 @@ def main():
             prev(c, u, f, rc, props)
             c.subscribe(f"{ha_bms.HA_PREFIX}/status")
             HA_BMS.discovery()
+            # The broker sent the will ("offline", retained) when the
+            # connection dropped: publish availability again on the next poll.
+            HA_BMS.online = None
         v.c.on_connect = on_connect
         prev_msg = v.c.on_message
 
