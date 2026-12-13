@@ -18,6 +18,7 @@ pack-to-pack protocol for several packs in parallel ("bank mode",
 [`src/bank/DESIGN.md`](src/bank/DESIGN.md)). Connecting a pack to a Victron
 GX, with the GX and ESS settings to use: [`docs/victron-gx.md`](docs/victron-gx.md).
 How the pack estimates its state of charge: [`docs/soc.md`](docs/soc.md).
+How the cells are balanced: [`docs/balancing.md`](docs/balancing.md).
 
 The repository also holds a small A/B **bootloader** in Rust
 ([`bootloader/`](bootloader/DESIGN.md)) that installs next to the Seplos
@@ -200,7 +201,7 @@ with another `CARGO_HOME`, or take them from CI.
 
 | Path | What |
 |---|---|
-| `docs/` | guides for owners: [`docs/victron-gx.md`](docs/victron-gx.md), connecting to a Victron GX; [`docs/soc.md`](docs/soc.md), how the state of charge is estimated |
+| `docs/` | guides for owners: [`docs/victron-gx.md`](docs/victron-gx.md), connecting to a Victron GX; [`docs/soc.md`](docs/soc.md), how the state of charge is estimated; [`docs/balancing.md`](docs/balancing.md), cell balancing |
 | `src/` | the firmware (`src/ARCHITECTURE.md`; Modbus map `src/comms/modbus/REGISTERS.md`; CAN `src/comms/can/PROTOCOLS.md`) |
 | `bootimage/`, `bootloader/` | the bootloader's shared formats (host-tested) and the bootloader itself (`bootloader/DESIGN.md`) |
 | `examples/` | host programs: replays of recorded data, the bank and pack simulators (`examples/pack_sim/README.md`), equivalence checks |
