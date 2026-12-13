@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" font-family="Helvetica, Arial, sans-serif" font-size="13">
+<title>LFP cell voltage against SOC (the OpenSeplos OCV table) and the SOC method in each region</title>
+<rect x="0" y="0" width="960" height="600" fill="#ffffff"/>
+<text x="80" y="28" font-size="17" font-weight="bold" fill="#222">Rest voltage of an LFP cell against SOC, and how OpenSeplos estimates SOC there</text>
+<text x="80" y="48" fill="#555">Curve: the OCV table in src/soc/ekf.rs (25 °C, mean cell). Green: counting, corrected by the rest voltage. Grey: counting only.</text>
+<rect x="80.0" y="70" width="252.0" height="380" fill="#d9f0d3"/>
+<rect x="332.0" y="70" width="252.0" height="380" fill="#ececec"/>
+<rect x="584.0" y="70" width="84.0" height="380" fill="#d9f0d3"/>
+<rect x="668.0" y="70" width="252.0" height="380" fill="#ececec"/>
+<rect x="911.6" y="70" width="8.4" height="380" fill="#fde0c5"/>
+<line x1="80" y1="437.3" x2="920" y2="437.3" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="441.3" text-anchor="end" fill="#333">2900</text>
+<line x1="80" y1="405.7" x2="920" y2="405.7" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="409.7" text-anchor="end" fill="#333">2950</text>
+<line x1="80" y1="374.0" x2="920" y2="374.0" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="378.0" text-anchor="end" fill="#333">3000</text>
+<line x1="80" y1="342.3" x2="920" y2="342.3" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="346.3" text-anchor="end" fill="#333">3050</text>
+<line x1="80" y1="310.7" x2="920" y2="310.7" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="314.7" text-anchor="end" fill="#333">3100</text>
+<line x1="80" y1="279.0" x2="920" y2="279.0" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="283.0" text-anchor="end" fill="#333">3150</text>
+<line x1="80" y1="247.3" x2="920" y2="247.3" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="251.3" text-anchor="end" fill="#333">3200</text>
+<line x1="80" y1="215.7" x2="920" y2="215.7" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="219.7" text-anchor="end" fill="#333">3250</text>
+<line x1="80" y1="184.0" x2="920" y2="184.0" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="188.0" text-anchor="end" fill="#333">3300</text>
+<line x1="80" y1="152.3" x2="920" y2="152.3" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="156.3" text-anchor="end" fill="#333">3350</text>
+<line x1="80" y1="120.7" x2="920" y2="120.7" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="124.7" text-anchor="end" fill="#333">3400</text>
+<line x1="80" y1="89.0" x2="920" y2="89.0" stroke="#ffffff" stroke-width="1"/>
+<text x="72" y="93.0" text-anchor="end" fill="#333">3450</text>
+<line x1="80.0" y1="450" x2="80.0" y2="455" stroke="#333"/>
+<text x="80.0" y="470" text-anchor="middle" fill="#333">0</text>
+<line x1="164.0" y1="450" x2="164.0" y2="455" stroke="#333"/>
+<text x="164.0" y="470" text-anchor="middle" fill="#333">10</text>
+<line x1="248.0" y1="450" x2="248.0" y2="455" stroke="#333"/>
+<text x="248.0" y="470" text-anchor="middle" fill="#333">20</text>
+<line x1="332.0" y1="450" x2="332.0" y2="455" stroke="#333"/>
+<text x="332.0" y="470" text-anchor="middle" fill="#333">30</text>
+<line x1="416.0" y1="450" x2="416.0" y2="455" stroke="#333"/>
+<text x="416.0" y="470" text-anchor="middle" fill="#333">40</text>
+<line x1="500.0" y1="450" x2="500.0" y2="455" stroke="#333"/>
+<text x="500.0" y="470" text-anchor="middle" fill="#333">50</text>
+<line x1="584.0" y1="450" x2="584.0" y2="455" stroke="#333"/>
+<text x="584.0" y="470" text-anchor="middle" fill="#333">60</text>
+<line x1="668.0" y1="450" x2="668.0" y2="455" stroke="#333"/>
+<text x="668.0" y="470" text-anchor="middle" fill="#333">70</text>
+<line x1="752.0" y1="450" x2="752.0" y2="455" stroke="#333"/>
+<text x="752.0" y="470" text-anchor="middle" fill="#333">80</text>
+<line x1="836.0" y1="450" x2="836.0" y2="455" stroke="#333"/>
+<text x="836.0" y="470" text-anchor="middle" fill="#333">90</text>
+<line x1="920.0" y1="450" x2="920.0" y2="455" stroke="#333"/>
+<text x="920.0" y="470" text-anchor="middle" fill="#333">100</text>
+<rect x="80" y="70" width="840" height="380" fill="none" stroke="#333"/>
+<text x="500.0" y="490" text-anchor="middle" fill="#222">State of charge (%)</text>
+<text transform="translate(22 260.0) rotate(-90)" text-anchor="middle" fill="#222">Cell voltage (mV)</text>
+<rect x="80" y="89.0" width="840" height="47.5" fill="#f4a261" fill-opacity="0.18"/>
+<line x1="80" y1="89.0" x2="920" y2="89.0" stroke="#c0392b" stroke-width="2" stroke-dasharray="7 4"/>
+<text x="96.8" y="82.0" fill="#a02a1d">Full anchor 3450 mV (development pack): mean cell while charging below C/20 for 3 min sets 100 %</text>
+<line x1="80" y1="136.5" x2="920" y2="136.5" stroke="#c0392b" stroke-width="1" stroke-dasharray="2 3"/>
+<text x="96.8" y="151.5" fill="#a02a1d">Lowest anchor 3375 mV (the anchor is 50 mV below the charge voltage, within 3375-3450 mV)</text>
+<polyline id="ocv" points="80.00,437.33 122.00,310.67 164.00,249.87 206.00,239.10 248.00,220.73 290.00,209.33 332.00,200.47 374.00,194.77 416.00,193.50 458.00,192.87 500.00,192.23 542.00,190.97 584.00,188.43 626.00,177.03 668.00,167.53 710.00,164.37 752.00,162.47 794.00,159.93 836.00,158.03 878.00,156.13 920.00,153.60" fill="none" stroke="#1f4e9c" stroke-width="2.5"/>
+<circle cx="80.00" cy="437.33" r="2.5" fill="#1f4e9c"/>
+<circle cx="122.00" cy="310.67" r="2.5" fill="#1f4e9c"/>
+<circle cx="164.00" cy="249.87" r="2.5" fill="#1f4e9c"/>
+<circle cx="206.00" cy="239.10" r="2.5" fill="#1f4e9c"/>
+<circle cx="248.00" cy="220.73" r="2.5" fill="#1f4e9c"/>
+<circle cx="290.00" cy="209.33" r="2.5" fill="#1f4e9c"/>
+<circle cx="332.00" cy="200.47" r="2.5" fill="#1f4e9c"/>
+<circle cx="374.00" cy="194.77" r="2.5" fill="#1f4e9c"/>
+<circle cx="416.00" cy="193.50" r="2.5" fill="#1f4e9c"/>
+<circle cx="458.00" cy="192.87" r="2.5" fill="#1f4e9c"/>
+<circle cx="500.00" cy="192.23" r="2.5" fill="#1f4e9c"/>
+<circle cx="542.00" cy="190.97" r="2.5" fill="#1f4e9c"/>
+<circle cx="584.00" cy="188.43" r="2.5" fill="#1f4e9c"/>
+<circle cx="626.00" cy="177.03" r="2.5" fill="#1f4e9c"/>
+<circle cx="668.00" cy="167.53" r="2.5" fill="#1f4e9c"/>
+<circle cx="710.00" cy="164.37" r="2.5" fill="#1f4e9c"/>
+<circle cx="752.00" cy="162.47" r="2.5" fill="#1f4e9c"/>
+<circle cx="794.00" cy="159.93" r="2.5" fill="#1f4e9c"/>
+<circle cx="836.00" cy="158.03" r="2.5" fill="#1f4e9c"/>
+<circle cx="878.00" cy="156.13" r="2.5" fill="#1f4e9c"/>
+<circle cx="920.00" cy="153.60" r="2.5" fill="#1f4e9c"/>
+<text x="336.0" y="216.5" fill="#1f4e9c" font-size="12">3274 mV</text>
+<text x="588.0" y="204.4" fill="#1f4e9c" font-size="12">3293 mV</text>
+<text x="672.0" y="183.5" fill="#1f4e9c" font-size="12">3326 mV</text>
+<text x="916.0" y="169.6" text-anchor="end" fill="#1f4e9c" font-size="12">full, rested: 3348 mV</text>
+<text x="206.0" y="260.0" text-anchor="middle" font-weight="bold" fill="#222">Steep low end</text>
+<text x="206.0" y="276.0" text-anchor="middle" font-weight="normal" fill="#222">count + rest voltage</text>
+<text x="206.0" y="292.0" text-anchor="middle" font-weight="normal" fill="#222">(30 min below 1 A)</text>
+<text x="458.0" y="260.0" text-anchor="middle" font-weight="bold" fill="#222">Lower plateau</text>
+<text x="458.0" y="276.0" text-anchor="middle" font-weight="normal" fill="#222">count only</text>
+<text x="626.0" y="361.3" text-anchor="middle" font-weight="bold" fill="#222">Step</text>
+<text x="626.0" y="377.3" text-anchor="middle" font-weight="normal" fill="#222">count +</text>
+<text x="626.0" y="393.3" text-anchor="middle" font-weight="normal" fill="#222">rest</text>
+<text x="626.0" y="409.3" text-anchor="middle" font-weight="normal" fill="#222">voltage</text>
+<text x="789.8" y="336.0" text-anchor="middle" font-weight="bold" fill="#222">Upper plateau</text>
+<text x="789.8" y="352.0" text-anchor="middle" font-weight="normal" fill="#222">count only</text>
+<line x1="80.0" y1="415.2" x2="290.0" y2="415.2" stroke="#2a7a2a" stroke-width="2"/>
+<line x1="80.0" y1="410.2" x2="80.0" y2="420.2" stroke="#2a7a2a" stroke-width="2"/>
+<line x1="290.0" y1="410.2" x2="290.0" y2="420.2" stroke="#2a7a2a" stroke-width="2"/>
+<text x="185.0" y="433.2" text-anchor="middle" fill="#2a7a2a" font-size="12">capacity rest anchors 0-25 %</text>
+<line x1="919.2" y1="70" x2="919.2" y2="450" stroke="#d35400" stroke-width="1.5"/>
+<text x="914.0" y="222.0" text-anchor="end" font-weight="bold" fill="#a04000">Top: 99.9 % hold</text>
+<text x="914.0" y="238.0" text-anchor="end" font-weight="normal" fill="#a04000">count stops at 99.9 %;</text>
+<text x="914.0" y="254.0" text-anchor="end" font-weight="normal" fill="#a04000">100 % only by a full sync</text>
+<text x="914.0" y="270.0" text-anchor="end" font-weight="normal" fill="#a04000">(full anchor or cells-full)</text>
+<line x1="860.0" y1="276.0" x2="917.2" y2="292.0" stroke="#a04000" stroke-width="1"/>
+<rect x="80" y="503" width="14" height="12" fill="#d9f0d3" stroke="#999"/>
+<text x="100" y="514" fill="#333">count + correction by the rest voltage (curve steep: at least 0.25 mV per 0.1 % of SOC)</text>
+<rect x="80" y="523" width="14" height="12" fill="#ececec" stroke="#999"/>
+<text x="100" y="534" fill="#333">count only (curve flat: a few mV of error would be many % of SOC)</text>
+<rect x="80" y="543" width="14" height="12" fill="#fde0c5" stroke="#999"/>
+<text x="100" y="554" fill="#333">the top (not to scale): the 99.9 % hold and the full sync. The anchor voltages are charging voltages, above the rest curve.</text>
+<text x="80" y="578" fill="#666" font-size="12">Below 10 % the table holds typical LFP values (the development pack never rested there).</text>
+</svg>
