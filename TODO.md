@@ -970,6 +970,38 @@ rated current.
     beside the terminals; V11 has 2 between them. The firmware has no way
     to tell them apart.
 
+- [ ] **Wake-up and restart after a switch-off: measure** (on the real
+      pack, with the user there; grid present, the pack well above empty).
+      Part A, the wake-up: switch the pack off with a long press and see
+      whether it powers off at all (the power-off waits for the activation
+      input PE11 to be released; with the Multi holding its DC bus it may
+      return to standby after 60 s instead), and whether the Multi on its
+      terminals brings it back within 10 minutes. Expected: no. With the
+      battery gone the GX stops the Multi and the solar chargers from
+      charging, so no charger voltage reaches the terminals. Part B, the
+      restart: the GX on "Keep batteries charged", press the button, and
+      from batlog's timestamps the times to the first Modbus reply, the
+      GX's battery service, the charge limit and the first charge current;
+      twice more for a spread. Compare with the 60 s a pack under an
+      under-voltage protection allows after a button press before it
+      switches off again (`power::shutdown`, FAULT_OFF_TICKS). 2026-12-17:
+      the pack answered and the GX had its limits within 1 s of the
+      restart; no charge came (no sun), so the time to charge current is
+      not known. Optional: the PE11 test build (the item on PE11 above).
+- [ ] **Switch-off and wake-up: design** (after the measurement above;
+      research first: Victron, Pylontech, BYD, foxBMS, industrial BMSs).
+      Seplos switches off on time alone (the standby time, now held while
+      an inverter is connected) or on a protection after 60 s; afterwards
+      only the button brings the pack back. Options: (1) switch off by how
+      long the remaining charge can carry the BMS's own drain (the SOC and
+      the learned standby drain, `soc::learn`) instead of after a fixed
+      time; (2) instead of the power-off, the Stop-mode sleep with an RTC
+      wake that Seplos has but never uses (`power::shutdown` module docs):
+      the pack wakes periodically, measures, and comes back when a charge
+      source shows; (3) a longer window after a button press under an
+      under-voltage protection, so the GX and the inverter have time to
+      start charging. Each as a documented difference
+      (`src/IMPROVEMENTS.md`), with host and emulator tests.
 - [ ] **Standby time in a bank.** The standby time waits while the pack
       hears an inverter's CAN keepalive (IMPROVEMENTS.md 54). In a bank on
       RS485 a pack whose CAN2 is not on the inverter's bus does not hear it

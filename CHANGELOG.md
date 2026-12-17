@@ -4,7 +4,10 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
-## Unreleased
+## 2.4.0
+
+Firmware 2.4.0, OpenSeplos bootloader 1.1.0 (unchanged). Four builds, one
+per board: `48200-v11`, `48200-v10`, `48100-v11` and `48100-v10`.
 
 - **The pack no longer switches itself off while an inverter is
   connected.** Seplos's standby time (48 h without charge or discharge,
@@ -12,6 +15,9 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
   arrives. A pack left at minimum SOC in winter, with the GX connected,
   switched off after 48 hours and needed its button. Under-voltage and
   failures still switch the pack off as before (IMPROVEMENTS.md 54).
+- The log says when the pack hears the inverter ("CAN: inverter
+  connected (keepalive), the standby time waits"), and Modbus 0xA02A shows
+  it (bit 0 connected, bit 1 heard since the start; `osettings.py`).
 
 ## 2.3.0
 
