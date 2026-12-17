@@ -111,7 +111,7 @@ winter and adds nothing that the full charge above does not do.
   its minimum SOC for days in winter stays connected and takes the next
   charge. Without an inverter for 10 minutes the count starts. An
   under-voltage protection that lasts 60 seconds still switches the pack
-  off; it then needs its button.
+  off; it then needs its button ([`power.md`](power.md)).
 - **The battery service drops after about 5 seconds without CAN frames.**
   The GX then ignores the bus for a while (longer after repeated
   timeouts).
