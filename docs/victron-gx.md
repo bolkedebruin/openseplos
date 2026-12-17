@@ -104,6 +104,14 @@ winter and adds nothing that the full charge above does not do.
 
 ## Things to know
 
+- **The pack stays on while the GX is connected.** Seplos switches a pack
+  off after its "Stand-by time" (48 hours in the factory config) without
+  charge or discharge. OpenSeplos does not count that time while the GX
+  (or another inverter) talks to the pack over CAN, so a pack that sits at
+  its minimum SOC for days in winter stays connected and takes the next
+  charge. Without an inverter for 10 minutes the count starts. An
+  under-voltage protection that lasts 60 seconds still switches the pack
+  off; it then needs its button.
 - **The battery service drops after about 5 seconds without CAN frames.**
   The GX then ignores the bus for a while (longer after repeated
   timeouts).

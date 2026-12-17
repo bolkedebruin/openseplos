@@ -1103,6 +1103,42 @@ voltage (57.6 V factory, 3.6 V per cell), so its anchor is 3.45 V.
 
 Code: `soc/ekf.rs` (`HOLD_BELOW_FULL_PERMILLE`, `SocEkf::hold_below_full`, `full_anchor_mv`), `soc/system.rs` (`full_anchor_mv`, `SocSystem::set_full_anchor`), `comms/can/limits.rs` (`dvcc_absorption_cell_mv`, `charge_cell_mv`) · Seplos: `coulomb_counter_update()`
 
+### 54. The standby time switched off a pack the inverter was using
+**Status:** Fixed · **Area:** Power · **Origin:** Seplos
+
+**What happened.** With "Stand-by sleep" on (factory config), Seplos
+switches the pack off after the "Stand-by time" (48 h) in standby, with no
+charge or discharge, whatever is connected. On the development pack in
+December the system had discharged the pack to its minimum SOC (9 %) and
+the sun was too weak to charge it: no current for 48 hours. At 00:31 on
+2026-12-17 the pack switched itself off, with the lowest cell at 3.187 V
+and the GX connected over CAN the whole time. The GX lost the battery, the
+pack could not take the next charge, and it needed someone to press its
+button.
+
+**What others do.** foxBMS 2 has no idle timer: a controller connected
+over CAN decides when the contactors open, and the BMS opens them itself
+when that controller goes silent (its state request missing for about
+200 ms is a fatal error) or a safety limit is passed. Its electronics run
+on an external supply and are never switched off by the BMS. BYD's HVM
+switches off after 30 minutes without inverter communication (a seller's
+listing, not BYD's manual). Victron's Lynx Smart BMS switches off at its
+discharge floor, after 5 minutes without a charge voltage. In each case
+the reason to switch off is an empty pack or a missing inverter, not
+time alone.
+
+**What OpenSeplos does.** The standby time does not count while an
+inverter is connected, that is while its CAN keepalive (0x305 or 0x307,
+sent by a Victron GX and by Pylon inverters about once a second) arrives;
+it is lost after 10 minutes without one. Once the inverter has gone, the
+standby time counts from zero. A pack without an inverter (on a shelf, or
+a protocol with no keepalive) switches off after the standby time as
+before. The protections are unchanged: an under-voltage protection or a
+failure for 60 seconds still switches the pack off, inverter or not, so
+the BMS does not drain empty cells.
+
+Code: `power/shutdown.rs` (`INVERTER_PRESENT`, `PowerState::off_checks`), `comms/can/task.rs`, `comms/can/bank_task.rs` · Seplos: `power_off_checks()`
+
 ## Seplos functions named in this file
 
 The names are OpenSeplos's: the binary has none. Addresses are in the
@@ -1165,6 +1201,7 @@ cited, or not located.
 | `ocv_table_lifepo4` (data) | 0x0801DCB6 | — | LiFePO4 voltage-to-SOC table |
 | `ocv_to_soc` | 0x08010D18 | — | interpolates the SOC from a cell voltage |
 | `parameter_reset` | 0x08014614 | — | Modbus 0x151B factory reset |
+| `power_off_checks` | 0x0800D798 | — | switches the pack off after a protection or failure for 60 s, or after the standby time |
 | `power_off_or_sleep` | 0x08014238 | — | ends the shutdown sequence: power off, or Stop-mode sleep |
 | `process_adc_readings` | 0x08008B98; 0x08008BDC (inside) | — | ADC channels to raw temperatures and the output voltage ratio |
 | `protocol_scheduler` | 0x0801172C | 0x08011E64 (inside) | runs the inverter protocol; answers the LCD's protocol-list query |

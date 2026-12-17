@@ -617,6 +617,9 @@ mod hal_task {
             if feedback.tick(protocol.slot_ms as u32) {
                 defmt::warn!("CAN: inverter keepalive lost (count={})", feedback.comm_loss_count);
             }
+            // The standby time waits while an inverter is connected
+            // (`power::shutdown`).
+            crate::power::shutdown::INVERTER_PRESENT.store(feedback.gx_alive, Ordering::Relaxed);
 
             let full_charge_request = limits.full_charge_request();
             let enables = limits.enables();

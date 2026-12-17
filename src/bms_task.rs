@@ -384,7 +384,8 @@ impl BmsProcessor {
     /// task carries it out, `power::shutdown::POWER_OFF`).
     fn run_power_state(&mut self, runtime: &mut BmsRuntimeState, config: &BmsConfig) {
         let mut r = regs(runtime, config);
-        self.power.off_checks(&mut r);
+        let inverter = crate::power::shutdown::INVERTER_PRESENT.load(Ordering::Relaxed);
+        self.power.off_checks(&mut r, inverter);
         #[cfg(feature = "hal")]
         let keys = crate::power::shutdown::read_inputs();
         #[cfg(not(feature = "hal"))]

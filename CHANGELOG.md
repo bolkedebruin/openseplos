@@ -4,6 +4,15 @@ The firmware's version is the `openseplos` package version in `Cargo.toml`
 (README, "Releases"). The OpenSeplos bootloader has its own version
 (`bootloader/Cargo.toml`); each entry names the one released with it.
 
+## Unreleased
+
+- **The pack no longer switches itself off while an inverter is
+  connected.** Seplos's standby time (48 h without charge or discharge,
+  "Stand-by sleep") now counts only while no inverter's CAN keepalive
+  arrives. A pack left at minimum SOC in winter, with the GX connected,
+  switched off after 48 hours and needed its button. Under-voltage and
+  failures still switch the pack off as before (IMPROVEMENTS.md 54).
+
 ## 2.3.0
 
 Firmware 2.3.0, OpenSeplos bootloader 1.1.0 (unchanged). Four builds, one

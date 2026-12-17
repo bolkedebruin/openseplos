@@ -970,6 +970,13 @@ rated current.
     beside the terminals; V11 has 2 between them. The firmware has no way
     to tell them apart.
 
+- [ ] **Standby time in a bank.** The standby time waits while the pack
+      hears an inverter's CAN keepalive (IMPROVEMENTS.md 54). In a bank on
+      RS485 a pack whose CAN2 is not on the inverter's bus does not hear it
+      and still switches off after the standby time while the master
+      stays on. Carry "inverter present" in the bank status, or let the
+      master's state hold the others.
+
 ## Multi-pack (later)
 
 C supports up to 16 packs in parallel. The pack in master mode polls the

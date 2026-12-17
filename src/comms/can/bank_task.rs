@@ -405,6 +405,10 @@ pub async fn bank_can_task(
             if feedback.tick(DVCC_MS as u32) {
                 defmt::warn!("CAN: inverter keepalive lost (count={})", feedback.comm_loss_count);
             }
+            // The standby time waits while an inverter is connected
+            // (`power::shutdown`); a pack that does not hear it counts as
+            // before (TODO.md).
+            crate::power::shutdown::INVERTER_PRESENT.store(feedback.gx_alive, Ordering::Relaxed);
             own = limits.own(&rt, feedback);
             next_dvcc += Duration::from_millis(DVCC_MS);
             if next_dvcc <= now {

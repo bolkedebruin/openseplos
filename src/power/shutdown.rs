@@ -10,6 +10,16 @@
 //!   - With cfg+0xDA bit3, standby (state 0x10) longer than rt+0x81 ticks
 //!     ("Stand-by time", 48 h in the factory config, `config::apply`) also
 //!     switches it off.
+//!
+//!     Deliberate difference (OpenSeplos, 2026-12-17, IMPROVEMENTS.md 54):
+//!     the standby time does not count while an inverter is connected, that
+//!     is while its CAN keepalive (0x305/0x307) arrives
+//!     ([`INVERTER_PRESENT`], `InverterFeedback::gx_alive`: lost after 10
+//!     minutes without one). The count starts again from zero once the
+//!     inverter has gone. Seplos counts it whatever is connected: on the
+//!     development pack, idle at minimum SOC in winter with the GX
+//!     connected, it switched off after 48 h (2026-12-17 00:31) and needed
+//!     the button.
 //!   - 50 ticks (5 s) in state 0x20 set runtime+0xDE bit0 ("shut down").
 //! - **0x08014900** ([`PowerState::shutdown_sequence`]), while 0xDE bit0 is
 //!   set:
@@ -85,6 +95,11 @@ pub struct Inputs {
     pub activation_released: bool,
 }
 
+/// An inverter is connected: its CAN keepalive arrived within the
+/// keepalive timeout (`InverterFeedback::gx_alive`). Written by the CAN
+/// task (single pack and bank mode), read by the BMS task's off checks.
+pub static INVERTER_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 const FAULT_OFF_TICKS: u16 = 600;
 const OFF_TO_SHUTDOWN_TICKS: u16 = 50;
 const SEQUENCE_TICKS: u16 = 600;
@@ -110,8 +125,10 @@ impl PowerState {
         Self { fault_ticks: 0, standby_ticks: 0, off_ticks: 0, seq_ticks: 0, released_ticks: 0 }
     }
 
-    /// C 0x0800D798.
-    pub fn off_checks(&mut self, r: &mut Regs) {
+    /// C 0x0800D798. `inverter_present`: an inverter's CAN keepalive
+    /// arrives ([`INVERTER_PRESENT`]); the standby time does not count then
+    /// (not in C, module docs).
+    pub fn off_checks(&mut self, r: &mut Regs, inverter_present: bool) {
         if r.rt.voltage_flags & (voltage::CELL_UNDER_VOLTAGE | voltage::PACK_UNDER_VOLTAGE) != 0 || r.rt.failure_flags != 0 {
             if self.fault_ticks < FAULT_OFF_TICKS {
                 self.fault_ticks += 1;
@@ -123,8 +140,12 @@ impl PowerState {
             self.fault_ticks = 0;
         }
 
-        // 0x0800D7CE: standby timeout.
-        if r.cfg.function_switches & switches::function::STANDBY_SLEEP != 0 && r.rt.pack_state & state::IDLE != 0 {
+        // 0x0800D7CE: standby timeout; not while an inverter is connected
+        // (OpenSeplos, module docs).
+        if r.cfg.function_switches & switches::function::STANDBY_SLEEP != 0
+            && r.rt.pack_state & state::IDLE != 0
+            && !inverter_present
+        {
             let limit = r.rt.standby_timeout_ticks;
             if limit > self.standby_ticks {
                 self.standby_ticks += 1;
@@ -286,8 +307,12 @@ mod tests {
     use crate::config::types::{BmsConfig, BmsRuntimeState};
 
     fn off(p: &mut PowerState, rt: &mut BmsRuntimeState, cfg: &BmsConfig, n: u32) {
+        off_with(p, rt, cfg, n, false);
+    }
+
+    fn off_with(p: &mut PowerState, rt: &mut BmsRuntimeState, cfg: &BmsConfig, n: u32, inverter: bool) {
         for _ in 0..n {
-            p.off_checks(&mut Regs { rt: &mut *rt, cfg });
+            p.off_checks(&mut Regs { rt: &mut *rt, cfg }, inverter);
         }
     }
 
@@ -326,6 +351,40 @@ mod tests {
         off(&mut p, &mut rt, &cfg, 1);
         assert_eq!(rt.pack_state, 0x20);
         // A zero timeout (unset) would switch off at once: config::apply fills it.
+    }
+
+    #[test]
+    fn standby_timeout_waits_while_an_inverter_is_connected() {
+        let (mut rt, mut cfg) = structs();
+        let mut p = PowerState::new();
+        cfg.function_switches = switches::function::STANDBY_SLEEP;
+        rt.pack_state = 0x10;
+        rt.standby_timeout_ticks = 100;
+        off_with(&mut p, &mut rt, &cfg, 90, false);
+        // The inverter appears: no count, and what was counted is dropped.
+        off_with(&mut p, &mut rt, &cfg, 10_000, true);
+        assert_eq!(rt.pack_state, 0x10);
+        // It goes: the full standby time from zero.
+        off_with(&mut p, &mut rt, &cfg, 100, false);
+        assert_eq!(rt.pack_state, 0x10);
+        off_with(&mut p, &mut rt, &cfg, 1, false);
+        assert_eq!(rt.pack_state, 0x20);
+    }
+
+    #[test]
+    fn inverter_does_not_hold_off_the_protection_switch_off() {
+        let (mut rt, cfg) = structs();
+        let mut p = PowerState::new();
+        rt.pack_state = 0x10;
+        rt.voltage_flags = voltage::CELL_UNDER_VOLTAGE;
+        off_with(&mut p, &mut rt, &cfg, 601, true);
+        assert_eq!(rt.pack_state, 0x20);
+        let mut p = PowerState::new();
+        rt.pack_state = 0x10;
+        rt.voltage_flags = 0;
+        rt.failure_flags = failure::NTC;
+        off_with(&mut p, &mut rt, &cfg, 601, true);
+        assert_eq!(rt.pack_state, 0x20);
     }
 
     fn seq(p: &mut PowerState, rt: &mut BmsRuntimeState, cfg: &BmsConfig, keys: Inputs, n: u32) -> PowerAction {
