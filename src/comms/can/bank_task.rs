@@ -408,7 +408,9 @@ pub async fn bank_can_task(
             // The standby time waits while an inverter is connected
             // (`power::shutdown`); a pack that does not hear it counts as
             // before (TODO.md).
-            crate::power::shutdown::INVERTER_PRESENT.store(feedback.gx_alive, Ordering::Relaxed);
+            if crate::power::shutdown::set_inverter(feedback.gx_alive, feedback.has_received_keepalive) == Some(true) {
+                defmt::info!("CAN: inverter connected (keepalive), the standby time waits");
+            }
             own = limits.own(&rt, feedback);
             next_dvcc += Duration::from_millis(DVCC_MS);
             if next_dvcc <= now {

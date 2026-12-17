@@ -363,7 +363,8 @@ number and CRC-32: the map in `src/storage/history.rs`), reader / writer
 | 0xA00B | W | write 1: forget the learned resistances (relative per cell, the average cell's per band, their spread, the baselines), e.g. after a busbar repair; logged; reads 0 (`--reset-resistance`) |
 | 0xA00C-0xA00F | R | the firmware's version (since 2.0.0; older builds read 0): major, minor, patch, flags (bit 0 a pre-release, e.g. 2.1.0-rc.1; bit 1 a V10 board's build, bit 2 a 48100 build: neither the 48200-v11 build, bit 1 the 48200-v10, bit 2 the 48100-v11 (also 2.2.1's single 48100 build), both the 48100-v10; `src/board.rs`). The `openseplos` package version in `Cargo.toml` (`FW_VERSION_STR`, `src/lib.rs`); the exact build is the build id in the log header (FC04 0x8000). batlog reads 0xA000 x 16 to get it with the settings; `rust_log.py`, `osettings.py` and `install_openseplos.py` print it with the build's board as "2.2.1 48200-v11 (build a2ccc70)" |
 | 0xA010-0xA029 | R | bank status, below (all 0 with bank mode off) |
-| 0xA02A-0xA02F | R | 0 |
+| 0xA02A | R | the inverter on CAN: bit 0 connected (its keepalive, 0x305 or 0x307, within 10 minutes; the standby time does not count then, IMPROVEMENTS.md 54), bit 1 heard since the start; also outside bank mode (`power::shutdown::inverter_word`) |
+| 0xA02B-0xA02F | R | 0 |
 | 0xA030-0xA03C | R/W | the bank's system block, below (bank mode only) |
 
 FC10 writes one register: 0xA000, 0xA003, 0xA006, 0xA007, 0xA008, 0xA009, 0xA00A,

@@ -17,6 +17,7 @@
 //! | 0xA00B | W | 1: forget the learned resistances (after a busbar repair); reads 0 |
 //! | 0xA00C..0xA00F | R | this firmware's version: major, minor, patch, flags (bit 0 pre-release, bit 1 a V10 board's build, bit 2 a 48100 build) (`crate::fw_version_words`; Cargo.toml) |
 //! | 0xA010..0xA029 | R | bank status (`comms::can::bank_link::STATUS`; layout at [`reg::BANK_STATUS`]) |
+//! | 0xA02A | R | the inverter on CAN: bit 0 connected (keepalive within 10 min; the standby time waits), bit 1 heard since the start (`power::shutdown::inverter_word`) |
 //! | 0xA030..0xA03C | R/W | the bank's system block (`bank::sysconfig`); writes go to the master. Bank mode only |
 //! | 0xA040..0xA04F | R | what the SOC estimator learned: standby drain, the open interval, capacity estimates and anchor (`soc::learn`; layout at [`reg::SOC_LEARNED`]) |
 //! | 0xA050..0xA05F | R | the state of health: SOH, its source, the measured capacity, the qualified estimates (`soc::soh`; layout at [`reg::SOH`]) |
@@ -106,6 +107,7 @@ pub fn read(addr: u16, count: u16, data: &mut [u8]) -> Result<usize, u8> {
             reg::IR_MODE => crate::charge::ccl::IR_MODE.load(Ordering::Relaxed) as u16,
             reg::COLD_MODE => crate::charge::ccl::COLD_MODE.load(Ordering::Relaxed) as u16,
             a @ reg::FW_VERSION..=0xA00F => crate::fw_version_words()[(a - reg::FW_VERSION) as usize],
+            reg::INVERTER => crate::power::shutdown::inverter_word(),
             a if a >= reg::BANK_STATUS => bank.as_ref().map_or(0, |s| bank_word(s, a - reg::BANK_STATUS)),
             _ => 0,
         };

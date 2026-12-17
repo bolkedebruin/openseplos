@@ -127,6 +127,12 @@ def show(link):
         print(f"manual trigger: {'started (until the full charge ends)' if manual else 'no'}")
     if phase is not None:
         print(f"DVCC phase: {PHASES.get(phase, phase)}, last float: {REASONS.get(reason, reason)}")
+    try:
+        inv = read(link, BASE + 0x2A, 1)[0]  # 0 in older builds
+        state = "connected (the standby time waits)" if inv & 1 else ("gone" if inv & 2 else "not heard since the start")
+        print(f"inverter on CAN: {state}")
+    except PermissionError:
+        pass
 
 
 BANK_MODE = BASE + 6

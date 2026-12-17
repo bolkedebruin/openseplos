@@ -100,6 +100,27 @@ pub struct Inputs {
 /// task (single pack and bank mode), read by the BMS task's off checks.
 pub static INVERTER_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// An inverter's CAN keepalive arrived at least once since the start
+/// (`InverterFeedback::has_received_keepalive`).
+pub static INVERTER_HEARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The CAN task's keepalive state into [`INVERTER_PRESENT`] and
+/// [`INVERTER_HEARD`]: `Some(present)` when "present" changed (the caller
+/// logs it).
+pub fn set_inverter(present: bool, heard: bool) -> Option<bool> {
+    use core::sync::atomic::Ordering::Relaxed;
+    INVERTER_HEARD.store(heard, Relaxed);
+    let was = INVERTER_PRESENT.swap(present, Relaxed);
+    (was != present).then_some(present)
+}
+
+/// Modbus 0xA02A: bit 0 an inverter is connected (its keepalive within the
+/// timeout), bit 1 one was heard since the start.
+pub fn inverter_word() -> u16 {
+    use core::sync::atomic::Ordering::Relaxed;
+    INVERTER_PRESENT.load(Relaxed) as u16 | (INVERTER_HEARD.load(Relaxed) as u16) << 1
+}
+
 const FAULT_OFF_TICKS: u16 = 600;
 const OFF_TO_SHUTDOWN_TICKS: u16 = 50;
 const SEQUENCE_TICKS: u16 = 600;
@@ -369,6 +390,19 @@ mod tests {
         assert_eq!(rt.pack_state, 0x10);
         off_with(&mut p, &mut rt, &cfg, 1, false);
         assert_eq!(rt.pack_state, 0x20);
+    }
+
+    #[test]
+    fn inverter_state_changes_and_word() {
+        let _l = crate::shared::test_statics();
+        set_inverter(false, false);
+        assert_eq!(inverter_word(), 0);
+        assert_eq!(set_inverter(true, true), Some(true));
+        assert_eq!(set_inverter(true, true), None);
+        assert_eq!(inverter_word(), 3);
+        assert_eq!(set_inverter(false, true), Some(false));
+        assert_eq!(inverter_word(), 2);
+        set_inverter(false, false);
     }
 
     #[test]

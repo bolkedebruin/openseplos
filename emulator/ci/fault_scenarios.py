@@ -738,7 +738,11 @@ def chk_keepalive(tr, sc):
     CCL and DCL (src/charge/dvcc.rs)."""
     started(tr)
     expect(tr.keepalives, "no keepalive sent")
-    last = tr.keepalives[-1]
+    first, last = tr.keepalives[0], tr.keepalives[-1]
+    # The first keepalive: the inverter counts as connected, the standby
+    # time waits (power::shutdown, IMPROVEMENTS.md 54).
+    t_conn = tr.log_first(r"CAN: inverter connected \(keepalive\)", 0, ("INFO",))
+    expect(t_conn is not None and 0 <= t_conn - first <= 1500, f"'inverter connected' at {ms(t_conn)}")
     t_lost = tr.log_first(r"CAN: inverter keepalive lost \(count=1\)", 0, ("WARN",))
     expect(t_lost is not None and 600000 <= t_lost - last <= 601500, f"keepalive lost at {ms(t_lost)}")
     before = [limits(d) for t, d in tr.frames(0x351, t_lost - 30000, t_lost)]
@@ -747,7 +751,7 @@ def chk_keepalive(tr, sc):
     expect(t_half is not None and t_half - t_lost <= 1100, f"CCL/DCL 40 A at {ms(t_half)}")
     no_protection(tr, STARTUP_MS, tr.end)
     fets_on(tr, STARTUP_MS, tr.end)
-    return f"comm loss {ms(t_lost - last)} after the last keepalive, CCL/DCL 80 -> 40 A"
+    return f"connected {ms(t_conn - first)} after the first keepalive, comm loss {ms(t_lost - last)} after the last, CCL/DCL 80 -> 40 A"
 
 
 def chk_oc_charge(tr, sc):

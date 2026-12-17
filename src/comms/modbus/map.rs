@@ -190,6 +190,10 @@ pub mod openseplos {
     /// (`bank_link::write_code`), the bank's CVL (10 mV), CCL, DCL (0.1 A)
     /// and SOC (0.1 %), alarms (`bank_link::alarm_bit`).
     pub const BANK_STATUS: u16 = 0xA010;
+    /// R: the inverter on CAN (`power::shutdown::inverter_word`): bit 0
+    /// connected (its keepalive 0x305/0x307 within 10 minutes; the standby
+    /// time waits), bit 1 heard since the start.
+    pub const INVERTER: u16 = 0xA02A;
     /// R/W: the system block's fields 0-12 (`bank::sysconfig::field`; 0 the
     /// layout version, read only). A write goes to the bank's master
     /// (`Inputs::write`); its result shows in 0xA020. Bank mode only.
